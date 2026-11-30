@@ -1,0 +1,253 @@
+package com.mcgillij.dorf
+
+import java.io.InterruptedIOException
+import java.net.InetAddress
+import java.nio.ByteBuffer
+import java.nio.ByteOrder.LITTLE_ENDIAN
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.HttpsURLConnection
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import okio.Buffer
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class DorfApiTest {
+    @get:Rule val files = TemporaryFolder()
+
+    @Test
+    fun `server settings require HTTPS and a valid token`() {
+        assertEquals(Server("https://pet.example", TOKEN), Server.fromInput(" https://pet.example/ ", " $TOKEN "))
+        for (url in listOf("http://pet.example", "https://user@pet.example", "https://pet.example?key=secret")) {
+            assertThrows(IllegalArgumentException::class.java) { Server.fromInput(url, TOKEN) }
+        }
+        assertThrows(IllegalArgumentException::class.java) { Server.fromInput("https://pet.example", "two words") }
+    }
+
+    @Test
+    fun `connection check uses the authenticated readiness endpoint`() {
+        withServer({ Reply(200) }) { api, requests ->
+            api.checkConnection(ApiCall())
+            assertEquals(listOf(Request("GET", "/api/pet/status", TOKEN, null, "")), requests.toList())
+        }
+    }
+
+    @Test
+    fun `restart before acknowledgement resends the original key and prompt`() {
+        val request = PendingRequest("Hello", "retry-key", System.currentTimeMillis())
+        val saved = files.newFile().apply { writeText(request.encode()) }
+        val attempts = AtomicInteger()
+        withServer({
+            if (attempts.incrementAndGet() == 1) Reply(200, "") else Reply(200, """{"unique_id":"dorf-123"}""")
+        }) { api, requests ->
+            val lost = assertThrows(ApiFailure::class.java) { api.advanceRequest(ApiCall(), request) }
+            assertTrue(lost.retryable)
+            val restored = PendingRequest.decode(saved.readText())
+            val progress = api.advanceRequest(ApiCall(), restored)
+            assertEquals(RequestProgress.Acknowledged(request.copy(id = "dorf-123")), progress)
+            assertEquals(2, requests.size)
+            val (first, retry) = requests.toList()
+            assertEquals(Request("POST", "/api/process_query", TOKEN, "retry-key", first.body), first)
+            assertEquals("Hello", JSONObject(first.body).getString("query"))
+            assertEquals(first, retry)
+        }
+    }
+
+    @Test
+    fun `restart after acknowledgement fetches the saved ID only`() {
+        val request = PendingRequest("Hello", "retry-key", System.currentTimeMillis())
+        withServer({ incoming ->
+            when (incoming.path) {
+                "/api/process_query" -> Reply(200, """{"unique_id":"dorf-123"}""")
+                "/api/fetch_response" -> Reply(200, """{"response":"Hello!"}""")
+                else -> Reply(404)
+            }
+        }) { api, requests ->
+            val accepted = api.advanceRequest(ApiCall(), request) as RequestProgress.Acknowledged
+            val saved = files.newFile().apply { writeText(accepted.request.encode()) }
+            val progress = api.advanceRequest(ApiCall(), PendingRequest.decode(saved.readText()))
+            assertEquals(RequestProgress.Completed(Answer("dorf-123", "Hello!")), progress)
+            assertEquals(listOf("/api/process_query", "/api/fetch_response"), requests.map { it.path })
+            val fetch = requests.last()
+            assertEquals(Request("POST", "/api/fetch_response", TOKEN, null, fetch.body), fetch)
+            assertEquals("dorf-123", JSONObject(fetch.body).getString("unique_id"))
+        }
+    }
+
+    @Test
+    fun `expired restored requests make no network calls`() {
+        withServer({ Reply(200) }) { api, requests ->
+            val expired = PendingRequest("Hello", "retry-key", System.currentTimeMillis() - 3_600_000)
+            for (request in listOf(expired, expired.copy(id = "dorf-123"))) {
+                val restored = PendingRequest.decode(request.encode())
+                val failure = assertThrows(ApiFailure::class.java) { api.advanceRequest(ApiCall(), restored) }
+                assertFalse(failure.retryable)
+            }
+            assertTrue(requests.isEmpty())
+        }
+    }
+
+    @Test
+    fun `restart preserves retry settings and rejects malformed saved IDs`() {
+        val paused = PendingRequest("Hello", "retry-key", System.currentTimeMillis(), resume = false)
+        for (request in listOf(paused, paused.copy(retryable = false))) {
+            assertEquals(request, PendingRequest.decode(request.encode()))
+        }
+        for (invalid in listOf(123, "../escape")) {
+            val corrupt = JSONObject(paused.encode()).put("id", invalid).toString()
+            assertThrows(IllegalArgumentException::class.java) { PendingRequest.decode(corrupt) }
+        }
+    }
+
+    @Test
+    fun `malformed acknowledgements stay retryable`() {
+        for (body in listOf("{}", """{"unique_id":123}""", """{"unique_id":"../escape"}""")) {
+            withServer({ Reply(200, body) }) { api, _ ->
+                val failure = assertThrows(ApiFailure::class.java) {
+                    api.submit(ApiCall(), "Hello", "retry-key")
+                }
+                assertTrue(failure.retryable)
+            }
+        }
+    }
+
+    @Test
+    fun `authentication errors are terminal and service timeouts are retryable`() {
+        val cases = mapOf(401 to false, 403 to false, 409 to false, 503 to true, 504 to true)
+        for ((status, retryable) in cases) {
+            withServer({ Reply(status) }) { api, _ ->
+                val failure = assertThrows(ApiFailure::class.java) { api.checkConnection(ApiCall()) }
+                assertEquals("HTTP $status", retryable, failure.retryable)
+            }
+        }
+    }
+
+    @Test
+    fun `redirects do not forward requests with the API token`() {
+        withServer({ Reply(307, headers = mapOf("Location" to "/redirected")) }) { api, requests ->
+            assertThrows(ApiFailure::class.java) { api.checkConnection(ApiCall()) }
+            assertEquals(listOf("/api/pet/status"), requests.map { it.path })
+        }
+    }
+
+    @Test
+    fun `a cancelled call never reaches the server`() {
+        withServer({ Reply(200) }) { api, requests ->
+            val call = ApiCall()
+            call.cancel()
+            assertThrows(InterruptedIOException::class.java) { api.checkConnection(call) }
+            assertTrue(requests.isEmpty())
+        }
+    }
+
+    @Test
+    fun `pending speech is retried and the WAV is preserved byte for byte`() {
+        val polls = AtomicInteger()
+        val wav = pcmWav()
+        val destination = files.newFile()
+        withServer({
+            if (polls.incrementAndGet() == 1) {
+                Reply(404, headers = mapOf("X-Dorf-TTS-State" to "pending"))
+            } else {
+                Reply(200, wav)
+            }
+        }) { api, requests ->
+            assertTrue(api.fetchSpeech(ApiCall(), "dorf-123", destination))
+            assertArrayEquals(wav, destination.readBytes())
+            assertEquals(List(2) { Request("GET", "/api/tts/dorf-123", TOKEN, null, "") }, requests.toList())
+        }
+    }
+
+    @Test
+    fun `terminal speech states stop polling immediately`() {
+        for (state in listOf("failed", "unavailable")) {
+            val destination = files.newFile()
+            withServer({ Reply(404, headers = mapOf("X-Dorf-TTS-State" to state)) }) { api, requests ->
+                assertFalse(api.fetchSpeech(ApiCall(), "dorf-123", destination))
+                assertEquals(1, requests.size)
+                assertEquals(0L, destination.length())
+            }
+        }
+    }
+
+    @Test
+    fun `non WAV and truncated audio never become replayable`() {
+        val wav = pcmWav()
+        val invalid = listOf("<html>Proxy error</html>".repeat(5).toByteArray(), wav.copyOf(wav.size - 1))
+        for (body in invalid) {
+            withServer({ Reply(200, body) }) { api, requests ->
+                assertFalse(api.fetchSpeech(ApiCall(), "dorf-123", files.newFile()))
+                assertEquals(1, requests.size)
+            }
+        }
+    }
+
+    private data class Request(
+        val method: String,
+        val path: String,
+        val token: String?,
+        val key: String?,
+        val body: String,
+    )
+
+    private data class Reply(val status: Int, val body: ByteArray, val headers: Map<String, String> = emptyMap()) {
+        constructor(status: Int, body: String = "{}", headers: Map<String, String> = emptyMap()) :
+            this(status, body.toByteArray(Charsets.UTF_8), headers)
+    }
+
+    private fun withServer(respond: (Request) -> Reply, test: (DorfApi, List<Request>) -> Unit) {
+        MockWebServer().use { server ->
+            val requests = CopyOnWriteArrayList<Request>()
+            server.useHttps(serverCertificates.sslSocketFactory(), false)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val recorded = Request(
+                        checkNotNull(request.method),
+                        checkNotNull(request.path),
+                        request.getHeader("X-Dorf-Token"),
+                        request.getHeader("Idempotency-Key"),
+                        request.body.readUtf8(),
+                    )
+                    requests.add(recorded)
+                    val reply = respond(recorded)
+                    return MockResponse().setResponseCode(reply.status).setBody(Buffer().write(reply.body)).apply {
+                        for ((name, value) in reply.headers) setHeader(name, value)
+                    }
+                }
+            }
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            val api = DorfApi(Server.fromInput("https://127.0.0.1:${server.port}", TOKEN)) { uri ->
+                (uri.toURL().openConnection() as HttpsURLConnection).apply {
+                    sslSocketFactory = clientCertificates.sslSocketFactory()
+                }
+            }
+            test(api, requests)
+        }
+    }
+
+    companion object {
+        private const val TOKEN = "test-token"
+
+        private val certificate = HeldCertificate.Builder().addSubjectAlternativeName("127.0.0.1").build()
+        private val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+        private val clientCertificates = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
+
+        private fun pcmWav(): ByteArray = ByteBuffer.allocate(52).order(LITTLE_ENDIAN)
+            .put("RIFF".toByteArray()).putInt(44).put("WAVE".toByteArray())
+            .put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(1)
+            .putInt(8_000).putInt(16_000).putShort(2).putShort(16)
+            .put("data".toByteArray()).putInt(8).putLong(0).array()
+    }
+}

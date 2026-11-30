@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Dorf" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">#161C19</item>
+        <item name="android:colorAccent">#C6E3A0</item>
+        <item name="android:statusBarColor">#161C19</item>
+        <item name="android:navigationBarColor">#161C19</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <string name="app_name">Dorf</string>
+</resources>

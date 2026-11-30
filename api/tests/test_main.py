@@ -32,6 +32,18 @@ def test_health_ok(api):
     assert resp.json() == {"status": "ok", "redis": True}
 
 
+def test_pet_status_checks_token_and_queue_without_submitting(api, monkeypatch):
+    client, fake = api
+    assert client.get("/api/pet/status").status_code == 503
+    monkeypatch.setattr(main, "DORF_API_TOKEN", "test-pet-token")
+    assert client.get("/api/pet/status").status_code == 401
+    headers = {"X-Dorf-Token": "test-pet-token"}
+    assert client.get("/api/pet/status", headers=headers).json() == {"status": "ok"}
+    monkeypatch.setattr(fake, "ping", lambda: False)
+    assert client.get("/api/pet/status", headers=headers).status_code == 503
+    assert fake.llen(main.RESPONSE_QUEUE) == 0
+
+
 def test_process_query_pushes_plain_text(api):
     """The old code pushed f"godot_dwarf:{query}" — the LLM received the whole
     request dict's repr. The payload must be the bare query text. The

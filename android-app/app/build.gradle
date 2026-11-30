@@ -1,0 +1,48 @@
+plugins {
+    id 'com.android.application' version '8.6.1'
+    id 'org.jetbrains.kotlin.android' version '2.1.21'
+}
+
+def petResources = layout.buildDirectory.dir('generated/pet-resources')
+def syncPetAssets = tasks.register('syncPetAssets', Sync) {
+    from(rootProject.file('../assets/images')) {
+        include 'dorf.png', 'dorf_thinking.png', 'dorf_talking.png'
+    }
+    into(petResources.map { it.dir('drawable-nodpi') })
+}
+
+android {
+    namespace 'com.mcgillij.dorf'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+
+    defaultConfig {
+        applicationId 'com.mcgillij.dorf'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0'
+    }
+
+    sourceSets.main.res.srcDirs += [petResources]
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20250517'
+    testImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
+    testImplementation 'com.squareup.okhttp3:okhttp-tls:4.12.0'
+}
+
+tasks.named('preBuild').configure { dependsOn(syncPetAssets) }

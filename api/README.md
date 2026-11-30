@@ -16,6 +16,8 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
 - `GET /api/avatar_state` reads the avatar state from Redis and defaults to `"idle"`.
 - `GET /api/health` reports whether the API is running and whether its Redis ping
   succeeds. `just check` requires `redis: true` in the response.
+- `GET /api/pet/status` checks the configured API token and Redis readiness for
+  Android’s **Test & save**. It returns HTTP 503 when the token is unset or Redis is unavailable.
 
 ## Configuration
 

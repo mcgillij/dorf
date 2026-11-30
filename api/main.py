@@ -57,11 +57,7 @@ app = FastAPI()
 
 
 async def require_token(request: Request) -> None:
-    """Reject requests without the shared token when one is configured.
-
-    Without this, any local process could inject prompts that get spoken in
-    a Discord voice channel and posted in chat.
-    """
+    """Require the shared pet API token when configured."""
     if DORF_API_TOKEN and request.headers.get("x-dorf-token") != DORF_API_TOKEN:
         raise HTTPException(status_code=401, detail="Invalid or missing token")
 
@@ -83,11 +79,20 @@ async def avatar_state() -> dict:
 @app.get("/api/health")
 async def health() -> dict:
     try:
-        await asyncio.to_thread(redis_client.ping)
-        redis_ok = True
+        redis_ok = bool(await asyncio.to_thread(redis_client.ping))
     except Exception:
         redis_ok = False
     return {"status": "ok", "redis": redis_ok}
+
+
+@app.get("/api/pet/status")
+async def pet_status(_: None = Depends(require_token)) -> dict:
+    """Check mobile credentials and queue readiness without submitting work."""
+    if not DORF_API_TOKEN:
+        raise HTTPException(status_code=503, detail="The server has no pet API token configured")
+    if not (await health())["redis"]:
+        raise HTTPException(status_code=503, detail="The request queue is unavailable")
+    return {"status": "ok"}
 
 
 def generate_unique_id() -> str:

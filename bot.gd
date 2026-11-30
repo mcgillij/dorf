@@ -7,6 +7,7 @@ extends Control
 
 @onready var dorf: AnimatedSprite2D = %dorf
 @onready var timer: Timer = $Timer
+@onready var prompt_window = $TextInputWindow
 
 var window_out := false
 var fastapi_endpoint := ""
@@ -24,11 +25,20 @@ var current_state := "idle"
 # the tts wav the response worker synthesized (source "godot" → pet_tts:{uid}).
 const TTS_POLL_INTERVAL_S := 2.0
 const TTS_BUDGET_S := 30.0  # synthesis takes seconds; give it room
+const REQUEST_RETRY_WINDOW_MS := 60 * 60 * 1000
 
 var _tts_player: AudioStreamPlayer
 var _tts_http: AwaitableHTTPRequest
 # A newly submitted query invalidates an older audio download.
 var _tts_fetch_seq := 0
+var _tts_loading := false
+var _play_when_ready := false
+var _audio_muted := false
+var _request_in_progress := false
+var _submitted_prompt := ""
+var _request_key := ""
+var _response_id := ""
+var _retry_deadline_ms := 0
 
 func _ready() -> void:
 	# Endpoint/token come from the environment so the pet can point at a
@@ -43,10 +53,12 @@ func _ready() -> void:
 	# reuse swaps .stream and plays again.
 	_tts_player = AudioStreamPlayer.new()
 	add_child(_tts_player)
+	_tts_player.finished.connect(_update_audio_controls)
 	_tts_http = AwaitableHTTPRequest.new()
 	_tts_http.timeout = 5.0
 	add_child(_tts_http)
 	connect_signals()
+	_update_audio_controls()
 	$Timer.timeout.connect(back_to_idle)
 	$Timer.start()
 
@@ -74,6 +86,10 @@ func _poll_state() -> void:
 	state_machine(current_state)
 
 func state_machine(state: String) -> void:
+	if _tts_player.playing:
+		state = "talking"
+	elif _request_in_progress:
+		state = "thinking"
 	match state:
 		"idle":
 			dorf.play(&"idle")
@@ -95,11 +111,15 @@ func _process(delta: float) -> void:
 		_poll_state()
 
 func back_to_idle():
-	dorf.play(&"idle")
+	state_machine("idle")
 
 func connect_signals() -> void:
 	EventBus.input_window_send.connect(_on_input_window_send)
+	EventBus.input_window_retry.connect(_on_input_window_retry)
 	EventBus.dorf_clicked.connect(dorf_clicked)
+	prompt_window.audio_mute_toggled.connect(_set_audio_muted)
+	prompt_window.audio_stop_requested.connect(_stop_answer_audio)
+	prompt_window.audio_replay_requested.connect(_replay_answer_audio)
 
 func _api_headers() -> PackedStringArray:
 	var headers := PackedStringArray(["Content-Type: application/json"])
@@ -107,110 +127,184 @@ func _api_headers() -> PackedStringArray:
 		headers.append("X-Dorf-Token: " + api_token)
 	return headers
 
-func _show_send_error(message: String) -> void:
-	push_warning(message)
-	dorf.play(&"idle")
-	$Timer.start()
+func _show_send_error(message: String, retryable: bool) -> void:
+	_request_in_progress = false
+	if not retryable:
+		_request_key = ""
+	prompt_window.show_error(message, retryable)
+	_update_audio_controls()
+	timer.start()
 
 func _on_input_window_send(query: String) -> void:
+	if _request_in_progress or query.strip_edges().is_empty():
+		return
+	_submitted_prompt = query
+	_request_key = Crypto.new().generate_random_bytes(16).hex_encode()
+	_response_id = ""
+	_retry_deadline_ms = Time.get_ticks_msec() + REQUEST_RETRY_WINDOW_MS
 	_tts_fetch_seq += 1
-	var speech_seq := _tts_fetch_seq
+	_tts_loading = false
+	_play_when_ready = not _audio_muted
 	_tts_player.stop()
-	dorf.play(&"thinking")
-	var result := await do_http_query(query)
-	if result.is_empty() or not result.has("unique_id"):
-		# One failed request used to wedge the avatar in "talking" forever.
-		_show_send_error("dorf api: process_query failed (is the api running?)")
+	_run_prompt_request()
+
+func _on_input_window_retry() -> void:
+	if _request_in_progress or _request_key.is_empty():
 		return
-	var unique_id := str(result["unique_id"])
-	var text_response := await do_http_get_unique_id(unique_id)
-	if text_response.is_empty() or not text_response.has("response"):
-		_show_send_error("dorf api: no response (is the bot process running?)")
+	if Time.get_ticks_msec() >= _retry_deadline_ms:
+		_show_send_error("The retry window expired. Choose Ask again.", false)
 		return
-	# Surface the answer in the pet's window — it used to be write-only.
-	$TextInputWindow.show_response(str(text_response["response"]))
-	_fetch_and_play_tts(unique_id, speech_seq)  # Show the text while audio is pending.
-	dorf.play(&"talking")
-	$Timer.start()  # Restart the timer for next poll
+	_run_prompt_request()
+
+func _run_prompt_request() -> void:
+	_request_in_progress = true
+	_update_audio_controls()
+	if _response_id.is_empty():
+		prompt_window.show_pending("Sending prompt…", _submitted_prompt)
+		var submission := await _post_prompt_request("process_query", {"query": _submitted_prompt}, _request_key)
+		if not submission.success() or not submission.status_ok():
+			_show_http_failure(submission)
+			return
+		var accepted: Variant = submission.body_as_json()
+		if not accepted is Dictionary or not accepted.get("unique_id") is String or accepted["unique_id"].is_empty():
+			_show_send_error("The pet API returned an incomplete acknowledgement. Retry to recover it.", true)
+			return
+		_response_id = accepted["unique_id"]
+
+	prompt_window.show_pending("Waiting for reply…", _submitted_prompt)
+	var result := await _post_prompt_request("fetch_response", {"unique_id": _response_id})
+	if not result.success() or not result.status_ok():
+		_show_http_failure(result)
+		return
+	var reply: Variant = result.body_as_json()
+	if not reply is Dictionary or not reply.get("response") is String:
+		_show_send_error("The pet API returned an incomplete reply. Retry to fetch it again.", true)
+		return
+	if reply["response"].strip_edges().is_empty():
+		_show_send_error("Dorf couldn’t generate an answer. Choose Ask again to try a new request.", false)
+		return
+
+	_request_in_progress = false
+	_request_key = ""
+	_tts_player.stop()
+	_tts_player.stream = null
+	prompt_window.show_response(reply["response"])
+	_fetch_and_play_tts(_response_id, _tts_fetch_seq)
+	timer.start()
+
+func _show_http_failure(result: HTTPResult) -> void:
+	if not result.success():
+		_show_send_error("Couldn’t reach the pet API. Retry to resume this request.", true)
+		return
+	match result.status:
+		401, 403:
+			_show_send_error("The pet API rejected the access token. Check your API settings.", false)
+		409:
+			_show_send_error("The pet API rejected this request key. Choose Ask again.", false)
+		504:
+			if not _response_id.is_empty():
+				_show_send_error("The reply is taking longer than expected. Retry to keep waiting.", true)
+			else:
+				_show_send_error("The pet API took too long to accept the prompt. Retry to recover it.", true)
+		_:
+			if result.status >= 500:
+				_show_send_error("The pet API couldn’t finish the request. Try Retry in a moment.", true)
+			else:
+				_show_send_error("The pet API rejected the request (HTTP %d)." % result.status, false)
 
 func _sleep_s(seconds: float) -> void:
 	await get_tree().create_timer(seconds).timeout
 
 func _fetch_and_play_tts(unique_id: String, seq: int) -> void:
+	if seq != _tts_fetch_seq:
+		return
+	_tts_loading = true
+	_update_audio_controls()
+	var stream := await _download_answer_audio(unique_id, seq)
+	if seq != _tts_fetch_seq:
+		return
+	_tts_loading = false
+	var autoplay := _play_when_ready and not _audio_muted
+	_play_when_ready = false
+	if stream != null:
+		_tts_player.stream = stream
+		if autoplay:
+			_tts_player.play()
+	_update_audio_controls()
+
+func _download_answer_audio(unique_id: String, seq: int) -> AudioStreamWAV:
 	var url := fastapi_endpoint + "/api/tts/" + unique_id
 	var deadline_ms := Time.get_ticks_msec() + int(TTS_BUDGET_S * 1000.0)
 	while Time.get_ticks_msec() < deadline_ms:
 		if seq != _tts_fetch_seq:
-			return  # a newer query owns the fetch channel
+			return null  # A newer query owns the fetch channel.
 		if not await _wait_http_ready(_tts_http, 2.0):
 			await _sleep_s(TTS_POLL_INTERVAL_S)
 			continue
 		if seq != _tts_fetch_seq:
-			return
+			return null
 		var resp := await _tts_http.async_request(url, _api_headers())
 		if seq != _tts_fetch_seq:
-			return
+			return null
 		if resp.success():
 			if resp.status_ok():
-				_play_tts_bytes(resp.bytes)
-				return
+				return null if resp.bytes.is_empty() else AudioStreamWAV.load_from_buffer(resp.bytes)
 			var state: String = resp.headers.get("x-dorf-tts-state", "")
 			if state in ["failed", "unavailable"] or resp.status in [401, 403]:
-				return
+				return null
 		await _sleep_s(TTS_POLL_INTERVAL_S)
+	return null
 
-func _play_tts_bytes(bytes: PackedByteArray) -> void:
-	# PCM_16 wav from the provider contract; the buffer parse reads the
-	# RIFF header (mix rate / channels) itself.
-	if bytes.is_empty():
+func _set_audio_muted(muted: bool) -> void:
+	_audio_muted = muted
+	if muted:
+		_stop_answer_audio()
+	else:
+		_update_audio_controls()
+
+func _stop_answer_audio() -> void:
+	_play_when_ready = false
+	_tts_player.stop()
+	_update_audio_controls()
+
+func _replay_answer_audio() -> void:
+	if _audio_muted or _tts_player.stream == null:
 		return
-	var stream := AudioStreamWAV.load_from_buffer(bytes)
-	if stream == null:
-		return
-	_tts_player.stream = stream
 	_tts_player.play()
+	_update_audio_controls()
 
-func do_http_get_unique_id(unique_id: String) -> Dictionary:
-	var json_data := JSON.stringify({"unique_id": unique_id})
-	for attempt in range(2):
-		if not await _wait_http_ready(http):
-			return {}
-		var resp := await http.async_request(
-			fastapi_endpoint + "/api/fetch_response",
-			_api_headers(),
-			HTTPClient.METHOD_POST,
-			json_data
-		)
-		if resp.success() and resp.status_ok():
-			return resp.body_as_json()
-		# A fetch can reuse the same request ID after a transport error.
-		if resp.success() and resp.status != 502 and resp.status != 503:
-			break
-		if attempt == 0:
-			await _sleep_s(0.5)
-	return {}
+func _update_audio_controls() -> void:
+	var pending := _play_when_ready and (_tts_loading or _request_in_progress)
+	prompt_window.show_audio_controls(
+		_audio_muted,
+		_tts_player.playing or pending,
+		not _audio_muted and _tts_player.stream != null,
+	)
+	state_machine(current_state)
 
-func do_http_query(query: String) -> Dictionary:
-	var json_data := JSON.stringify({"query": query})
+func _post_prompt_request(endpoint: String, payload: Dictionary, retry_key := "") -> HTTPResult:
+	var json_data := JSON.stringify(payload)
 	var headers := _api_headers()
-	var retry_key := Crypto.new().generate_random_bytes(16).hex_encode()
-	headers.append("Idempotency-Key: " + retry_key)
+	var submitting := not retry_key.is_empty()
+	if submitting:
+		headers.append("Idempotency-Key: " + retry_key)
+	var retry_statuses := [502, 503, 504] if submitting else [502, 503]
+	var result := HTTPResult._from_error(ERR_BUSY)
 	for attempt in range(2):
 		if not await _wait_http_ready(http):
-			return {}
-		var resp := await http.async_request(
-			fastapi_endpoint + "/api/process_query",
+			return result
+		http.timeout = 10.0 if submitting else 135.0
+		result = await http.async_request(
+			fastapi_endpoint + "/api/" + endpoint,
 			headers,
 			HTTPClient.METHOD_POST,
 			json_data
 		)
-		if resp.success() and resp.status_ok():
-			return resp.body_as_json()
-		if resp.success() and resp.status not in [502, 503, 504]:
+		if result.success() and result.status not in retry_statuses:
 			break
 		if attempt == 0:
 			await _sleep_s(0.5)
-	return {}
+	return result
 
 func toggle_window() -> void:
 	var dorf_pos = get_window().position
