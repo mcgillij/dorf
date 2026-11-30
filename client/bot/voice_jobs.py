@@ -70,6 +70,7 @@ class TTSJob:
     line_number: int
     text: str
     speech: SpeechRequest
+    attempt: int = 1
 
     def encode(self) -> str:
         return json.dumps(
@@ -78,6 +79,7 @@ class TTSJob:
                 "unique_id": self.unique_id,
                 "line_number": self.line_number,
                 "text": self.text,
+                "attempt": self.attempt,
             }
         )
 
@@ -85,14 +87,27 @@ class TTSJob:
     def decode(cls, raw, *, room, persona):
         if raw.startswith("{"):
             data = json.loads(raw)
-            return cls(
+            job = cls(
                 data["unique_id"],
                 data["line_number"],
                 data["text"],
                 SpeechRequest.from_payload(data),
+                data.get("attempt", 1),
             )
-        unique_id, line_number, text = raw.split("|", 2)
-        return cls(unique_id, int(line_number), text, SpeechRequest(room, persona, unique_id, 0))
+        else:
+            unique_id, line_number, text = raw.split("|", 2)
+            job = cls(unique_id, int(line_number), text, SpeechRequest(room, persona, unique_id, 0))
+        if (
+            not isinstance(job.unique_id, str)
+            or not job.unique_id
+            or type(job.line_number) is not int
+            or not isinstance(job.text, str)
+            or not job.text.strip()
+            or type(job.attempt) is not int
+            or job.attempt < 1
+        ):
+            raise ValueError("Invalid TTS job")
+        return job
 
 
 @dataclass(frozen=True)
@@ -114,6 +129,12 @@ class PlaybackJob:
     def decode(cls, raw, *, room, persona):
         if raw.startswith("{"):
             data = json.loads(raw)
-            return cls(data["unique_id"], data["opus_path"], SpeechRequest.from_payload(data))
-        unique_id, opus_path = raw.split("|", 1)
-        return cls(unique_id, opus_path, SpeechRequest(room, persona, unique_id, 0))
+            job = cls(data["unique_id"], data["opus_path"], SpeechRequest.from_payload(data))
+        else:
+            unique_id, opus_path = raw.split("|", 1)
+            job = cls(unique_id, opus_path, SpeechRequest(room, persona, unique_id, 0))
+        if not isinstance(job.unique_id, str) or not job.unique_id:
+            raise ValueError("Invalid playback job ID")
+        if not isinstance(job.opus_path, str) or not job.opus_path or "\x00" in job.opus_path:
+            raise ValueError("Invalid playback path")
+        return job

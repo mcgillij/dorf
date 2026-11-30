@@ -7,7 +7,12 @@ import dice
 import discord
 from discord.ext import commands
 from bot.utilities import get_random_image_path, split_message
-from bot.constants import FRIEREN_DIR, WHISPER_DEAD_QUEUE, VOICE_RESPONSE_DEAD_QUEUE
+from bot.constants import (
+    FRIEREN_DIR,
+    VOICE_RESPONSE_DEAD_QUEUE,
+    VOICE_SPEECH_DEAD_QUEUE,
+    WHISPER_DEAD_QUEUE,
+)
 from bot.redis_client import redis_client
 from rapidfuzz import fuzz
 
@@ -45,7 +50,8 @@ class MiscCog(commands.Cog):
             out = []
             for name, queue in (
                 ("whisper (STT)", WHISPER_DEAD_QUEUE),
-                ("voice (TTS/playback)", VOICE_RESPONSE_DEAD_QUEUE),
+                ("voice responses", VOICE_RESPONSE_DEAD_QUEUE),
+                ("speech (TTS/playback)", VOICE_SPEECH_DEAD_QUEUE),
             ):
                 depth = redis_client.llen(queue)
                 samples = redis_client.lrange(queue, 0, 4)
@@ -63,6 +69,7 @@ class MiscCog(commands.Cog):
                     continue
                 lines.append(
                     f"> `{str(job.get('trace_id') or job.get('unique_id') or '?')[:12]}` "
+                    f"{job.get('stage', '')} "
                     f"reason={job.get('dead_reason', '?')} "
                     f"attempts={job.get('attempt', '?')}"
                 )

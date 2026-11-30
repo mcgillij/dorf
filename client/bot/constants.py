@@ -28,6 +28,7 @@ VOICE_NIC_RESPONSE_QUEUE = "voice_nic_response_queue"
 # Items that keep failing after retries go here for postmortem instead of
 # vanishing.
 VOICE_RESPONSE_DEAD_QUEUE = "voice_response_dead_queue"
+VOICE_SPEECH_DEAD_QUEUE = "voice_speech_dead_queue"
 # Per-bot control queues: a shared control queue plus competing BLPOP consumers
 # meant a "stop" could be consumed by the wrong bot and leave the other talking.
 VOICE_CONTROL_DERF_QUEUE = "voice_control_derf_queue"

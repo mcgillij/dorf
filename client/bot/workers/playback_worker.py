@@ -4,11 +4,16 @@ import time
 import discord
 import logging
 from bot.constants import DERF_PLAYBACK_QUEUE, NIC_PLAYBACK_QUEUE
-from bot.redis_client import redis_client
-from bot.voice_jobs import PlaybackJob
+from bot.redis_client import async_redis_client
+from bot.voice_jobs import PlaybackJob, voice_time_us
+from bot.workers.speech_queue import SpeechQueue
 from bot.workers.stop_flags import stop_requested
 
 logger = logging.getLogger(__name__)
+
+
+class PlaybackError(RuntimeError):
+    pass
 
 
 class VoiceOpusAudio(discord.FFmpegOpusAudio):
@@ -76,9 +81,8 @@ async def _play_in_room(bot_instance, job: PlaybackJob) -> bool:
         try:
             await bot_instance.voice_session.reconcile()
             voice_client = guild.voice_client
-        except discord.ClientException as e:
-            logger.error(f"Error connecting to voice channel: {e}")
-            return False
+        except discord.ClientException as error:
+            raise PlaybackError("voice_connect_failed") from error
 
     if not _can_play_in_channel(voice_client, channel, unique_id):
         return False
@@ -111,7 +115,7 @@ async def _play_in_room(bot_instance, job: PlaybackJob) -> bool:
                 "playback_worker.leftover_player_still_playing unique_id=%s (dropping item)",
                 unique_id,
             )
-            return False
+            raise PlaybackError("player_busy")
 
         # from_probe is an async classmethod; it must be awaited, not run
         # via to_thread (which would return an un-awaited coroutine).
@@ -143,11 +147,15 @@ async def _play_in_room(bot_instance, job: PlaybackJob) -> bool:
         played = session.start_playback(voice_client, audio_source, speech, after=_after)
         if not played:
             return False
+        request_age_ms = (
+            max(0, voice_time_us() - speech.started_at_us) // 1000 if speech.started_at_us else None
+        )
         logger.info(
-            "playback.started trace_id=%s unique_id=%s persona=%s",
+            "playback.started trace_id=%s unique_id=%s persona=%s request_age_ms=%s",
             speech.trace_id,
             unique_id,
             speech.persona,
+            request_age_ms,
         )
 
         timeout_s = float(os.getenv("PLAYBACK_TIMEOUT_S", "300"))
@@ -160,7 +168,7 @@ async def _play_in_room(bot_instance, job: PlaybackJob) -> bool:
                 unique_id,
                 timeout_s,
             )
-            return False
+            raise PlaybackError("playback_timeout")
         if playback_error is not None:
             logger.error(
                 "playback.player_error trace_id=%s unique_id=%s error=%s",
@@ -168,7 +176,7 @@ async def _play_in_room(bot_instance, job: PlaybackJob) -> bool:
                 unique_id,
                 playback_error,
             )
-            return False
+            raise PlaybackError("player_error") from playback_error
         logger.info("playback.finished trace_id=%s unique_id=%s", speech.trace_id, unique_id)
     finally:
         try:
@@ -189,44 +197,50 @@ async def _play_in_room(bot_instance, job: PlaybackJob) -> bool:
 
 
 async def playback_task(bot_instance, queue_name):
-    """
-    Base function to process playback requests from a Redis queue.
-    """
+    """Play each claimed request once and record interrupted or failed playback."""
+    queue = SpeechQueue(async_redis_client, queue_name, "playback")
     while True:
         try:
-            playback_data = await asyncio.to_thread(redis_client.rpop, queue_name)
-            if not playback_data:
-                await asyncio.sleep(1)
+            raw, interrupted = await queue.receive()
+            if raw is None:
+                continue
+            try:
+                job = PlaybackJob.decode(
+                    raw, room=bot_instance.voice_session.room, persona=bot_instance.persona
+                )
+            except (ValueError, KeyError, TypeError):
+                await queue.dead_letter(raw, "invalid_job")
                 continue
 
-            # Parse the playback data
-            job = PlaybackJob.decode(
-                playback_data, room=bot_instance.voice_session.room, persona=bot_instance.persona
-            )
-            unique_id, opus_path = job.unique_id, job.opus_path
+            reason = None
             try:
-                ok = await _play_item(bot_instance, job)
-                if not ok:
-                    logger.info(
-                        "playback_worker.item_dropped unique_id=%s opus_path=%s",
-                        unique_id,
-                        opus_path,
-                    )
+                if interrupted:
+                    raise PlaybackError("playback_interrupted")
+                if not os.path.isfile(job.opus_path):
+                    raise PlaybackError("missing_audio")
+                await _play_item(bot_instance, job)
+            except PlaybackError as error:
+                reason = str(error)
+            except Exception:
+                logger.exception("playback_worker.failed trace_id=%s", job.speech.trace_id)
+                reason = "playback_failed"
             finally:
-                # The opus file is removed on every path (played, skipped,
-                # or errored) so nothing leaks in /tmp or output/.
-                if os.path.exists(opus_path):
-                    try:
-                        os.remove(opus_path)
-                    except OSError:
-                        logger.warning(
-                            "playback_worker.opus_cleanup_failed opus_path=%s",
-                            opus_path,
-                            exc_info=True,
-                        )
-
-        except Exception as e:
-            logger.exception(f"Error in playback_task_base: {e}")
+                try:
+                    os.remove(job.opus_path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logger.warning(
+                        "playback_worker.opus_cleanup_failed opus_path=%s",
+                        job.opus_path,
+                        exc_info=True,
+                    )
+            if reason is None:
+                await queue.settle(raw)
+            else:
+                await queue.dead_letter(raw, reason, job)
+        except Exception:
+            logger.exception("playback_worker.loop_error queue=%s", queue_name)
             await asyncio.sleep(1)  # Avoid spamming on continuous errors
 
 

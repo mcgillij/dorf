@@ -6,7 +6,7 @@ from bot.constants import (
     NIC_SUMMARIZER_QUEUE,
     SUMMARIZER_RESPONSE_KEY,
 )
-from bot.redis_client import redis_client
+from bot.redis_client import async_redis_client, redis_client
 
 logger = logging.getLogger(__name__)
 
@@ -17,10 +17,10 @@ async def process_queue(queue_name, response_key_prefix, bot):
     """
     while True:
         try:
-            task_data = await asyncio.to_thread(redis_client.rpop, queue_name)
-            if not task_data:
-                await asyncio.sleep(1)
+            result = await async_redis_client.brpop(queue_name, timeout=30)
+            if result is None:
                 continue
+            _, task_data = result
             logger.info(f"{queue_name} item found, processing")
             # Parse task data
             task = json.loads(task_data)
@@ -49,6 +49,7 @@ async def process_queue(queue_name, response_key_prefix, bot):
             )
         except Exception as e:
             logger.exception(f"Error processing {queue_name}: {e}")
+            await asyncio.sleep(1)
 
 
 async def process_derf_summarizer_queue(bot):

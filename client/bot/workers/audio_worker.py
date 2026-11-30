@@ -3,10 +3,14 @@ import tempfile
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from hashlib import sha256
+from time import perf_counter
 from pydub import AudioSegment
 
-from bot.redis_client import redis_client
+from bot.redis_client import async_redis_client
 from bot.voice_jobs import PlaybackJob, TTSJob
+from bot.workers.speech_queue import SpeechQueue
 from bot.workers.stop_flags import stop_requested
 from bot.tts import synthesize
 from bot.constants import (
@@ -41,77 +45,46 @@ def _remove_opus(path):
         logger.warning("audio_worker.opus_cleanup_failed opus_path=%s", path, exc_info=True)
 
 
-def _synthesize_opus(text, tts_voice, output_dir) -> str:
-    with tempfile.TemporaryDirectory(dir=output_dir) as workdir:
+def _synthesize_opus(text, tts_voice, opus_path) -> None:
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(opus_path)) as workdir:
         wav_path = os.path.join(workdir, "speech.wav")
+        temporary_opus = os.path.join(workdir, "speech.opus")
         synthesize(text, tts_voice, wav_path)
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".opus") as output:
-            opus_path = output.name
-        try:
-            convert_wav_to_opus(wav_path, opus_path)
-        except BaseException:
-            _remove_opus(opus_path)
-            raise
-    return opus_path
+        convert_wav_to_opus(wav_path, temporary_opus)
+        os.replace(temporary_opus, opus_path)
 
 
-def _discard_synthesis_result(future):
-    if not future.cancelled() and future.exception() is None:
-        _remove_opus(future.result())
-
-
-def _publish_playback(queue, job: PlaybackJob) -> None:
-    try:
-        redis_client.lpush(queue, job.encode())
-    except Exception:
-        _remove_opus(job.opus_path)
-        logger.exception("audio_worker.publish_failed trace_id=%s", job.speech.trace_id)
-        return
-    logger.info(
-        "audio_worker.enqueued_playback trace_id=%s unique_id=%s",
-        job.speech.trace_id,
-        job.unique_id,
-    )
-
-
-async def _synthesize_job(job: TTSJob, bot, playback_queue_name, tts_voice, output_dir) -> None:
+async def _synthesize_job(job: TTSJob, bot, tts_voice, opus_path) -> bool:
     speech = job.speech
     session = bot.voice_session
     if speech.persona != bot.persona or not session.has_listeners(speech.room):
         logger.info("audio_worker.no_destination_listeners trace_id=%s", speech.trace_id)
-        return
+        return False
     if speech.is_expired() or session.speech_cancelled(speech) or await stop_requested(speech):
-        return
+        return False
 
-    loop = asyncio.get_running_loop()
-    synthesis = loop.run_in_executor(
-        _TTS_EXECUTOR, _synthesize_opus, job.text, tts_voice, output_dir
+    if not os.path.isfile(opus_path):
+        started = perf_counter()
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(_TTS_EXECUTOR, _synthesize_opus, job.text, tts_voice, opus_path)
+        logger.info(
+            "audio_worker.synthesis_ready trace_id=%s unique_id=%s elapsed_ms=%d",
+            speech.trace_id,
+            job.unique_id,
+            (perf_counter() - started) * 1000,
+        )
+
+    return not (
+        speech.is_expired() or await stop_requested(speech) or session.speech_cancelled(speech)
     )
-    try:
-        opus_path = await asyncio.shield(synthesis)
-    except asyncio.CancelledError:
-        # A running executor task can finish after its worker is cancelled.
-        synthesis.add_done_callback(_discard_synthesis_result)
-        raise
-
-    transferred = False
-    try:
-        if speech.is_expired() or await stop_requested(speech) or session.speech_cancelled(speech):
-            logger.info("audio_worker.cancelled trace_id=%s", speech.trace_id)
-            return
-        playback = PlaybackJob(job.unique_id, opus_path, speech)
-        publication = loop.run_in_executor(None, _publish_playback, playback_queue_name, playback)
-        # The publisher owns the artifact until Redis accepts it, even if the worker is cancelled.
-        transferred = True
-        await asyncio.shield(publication)
-    finally:
-        if not transferred:
-            _remove_opus(opus_path)
 
 
 async def audio_task(queue_name, playback_queue_name, tts_voice, bot_instance):
-    output_dir = os.getenv("AUDIO_OUTPUT_DIR", "output")
+    output_dir = os.path.abspath(
+        os.path.join(os.getenv("AUDIO_OUTPUT_DIR", "output"), "discord-speech")
+    )
     os.makedirs(output_dir, exist_ok=True)
+    queue = SpeechQueue(async_redis_client, queue_name, "synthesis")
     logger.info(
         "audio_worker.start queue=%s playback_queue=%s voice=%s provider=%s output_dir=%s",
         queue_name,
@@ -122,14 +95,48 @@ async def audio_task(queue_name, playback_queue_name, tts_voice, bot_instance):
     )
     while True:
         try:
-            task_data = await asyncio.to_thread(redis_client.rpop, queue_name)
-            if not task_data:
-                await asyncio.sleep(1)
+            raw, _ = await queue.receive()
+            if raw is None:
                 continue
-            job = TTSJob.decode(
-                task_data, room=bot_instance.voice_session.room, persona=bot_instance.persona
+            try:
+                job = TTSJob.decode(
+                    raw, room=bot_instance.voice_session.room, persona=bot_instance.persona
+                )
+            except (ValueError, KeyError, TypeError):
+                await queue.dead_letter(raw, "invalid_job")
+                continue
+
+            # Keep a complete artifact available if Redis loses a reply to the handoff.
+            identity = f"{queue_name}\0{job.speech.trace_id}\0{job.unique_id}\0{job.line_number}"
+            digest = sha256(identity.encode()).hexdigest()
+            marker = f"voice_speech_published:{digest}"
+            if await queue.redis.exists(marker):
+                await queue.settle(raw)
+                continue
+            opus_path = os.path.join(output_dir, f"{digest}.opus")
+            try:
+                ready = await _synthesize_job(job, bot_instance, tts_voice, opus_path)
+            except Exception:
+                logger.exception("audio_worker.synthesis_failed trace_id=%s", job.speech.trace_id)
+                _remove_opus(opus_path)
+                if job.attempt == 1 and not job.speech.is_expired():
+                    retry = replace(job, attempt=2)
+                    await queue.settle(raw, queue_name, retry.encode())
+                else:
+                    await queue.dead_letter(raw, "synthesis_failed", job)
+                continue
+
+            if not ready:
+                _remove_opus(opus_path)
+                await queue.settle(raw)
+                continue
+            playback = PlaybackJob(job.unique_id, opus_path, job.speech)
+            await queue.settle(raw, playback_queue_name, playback.encode(), marker=marker)
+            logger.info(
+                "audio_worker.enqueued_playback trace_id=%s unique_id=%s",
+                job.speech.trace_id,
+                job.unique_id,
             )
-            await _synthesize_job(job, bot_instance, playback_queue_name, tts_voice, output_dir)
         except Exception:
             logger.exception("audio_worker.loop_error queue=%s", queue_name)
             await asyncio.sleep(1)

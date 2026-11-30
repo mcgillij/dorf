@@ -112,47 +112,102 @@ def test_all_stop_reaches_both_bots_without_forwarding_twice(monkeypatch):
     nic.voice_session.stop_speech.assert_called_once_with(ROOM, 100)
 
 
-@pytest.mark.parametrize("outcome", ["queued", "stopped", "publish_failed"])
-def test_synthesis_transfers_or_cleans_up_audio(monkeypatch, tmp_path, outcome):
+@pytest.mark.parametrize("cached", [False, True])
+def test_synthesis_reuses_a_completed_artifact_after_restart(monkeypatch, tmp_path, cached):
     from bot.workers import audio_worker
 
     output = tmp_path / "speech.opus"
-    redis = Mock()
-    if outcome == "publish_failed":
-        redis.lpush.side_effect = ConnectionError("Redis unavailable")
+    if cached:
+        output.write_bytes(b"opus")
     session = SimpleNamespace(
         has_listeners=Mock(return_value=True), speech_cancelled=Mock(return_value=False)
     )
     bot = SimpleNamespace(persona="derf", voice_session=session)
-    monkeypatch.setattr(audio_worker, "redis_client", redis)
-    monkeypatch.setattr(
-        audio_worker, "stop_requested", AsyncMock(side_effect=[False, outcome == "stopped"])
-    )
-
-    def synthesize(*args):
-        output.write_bytes(b"opus")
-        return str(output)
-
+    monkeypatch.setattr(audio_worker, "stop_requested", AsyncMock(return_value=False))
+    synthesize = Mock(side_effect=lambda *args: output.write_bytes(b"opus"))
     monkeypatch.setattr(audio_worker, "_synthesize_opus", synthesize)
-    asyncio.run(
-        audio_worker._synthesize_job(
-            TTSJob("id", 1, "say it", SPEECH), bot, "playback", "voice", tmp_path
-        )
+    ready = asyncio.run(
+        audio_worker._synthesize_job(TTSJob("id", 1, "say it", SPEECH), bot, "voice", output)
     )
 
-    if outcome == "stopped":
-        assert not output.exists()
-        redis.lpush.assert_not_called()
-    elif outcome == "publish_failed":
-        assert not output.exists()
-        redis.lpush.assert_called_once()
+    assert ready is True
+    assert output.exists()
+    assert synthesize.call_count == int(not cached)
+
+
+@pytest.mark.parametrize("outcome", ["queued", "retry", "exhausted", "stopped", "duplicate"])
+def test_synthesis_job_settlement(monkeypatch, tmp_path, outcome):
+    from bot.workers import audio_worker
+
+    bot = SimpleNamespace(persona="derf", voice_session=SimpleNamespace(room=ROOM))
+    job = TTSJob("id", 1, "say it", SPEECH, attempt=2 if outcome == "exhausted" else 1)
+    raw = job.encode()
+    redis = SimpleNamespace(
+        lindex=AsyncMock(return_value=None),
+        blmove=AsyncMock(side_effect=[None, raw, asyncio.CancelledError()]),
+        exists=AsyncMock(return_value=outcome == "duplicate"),
+        eval=AsyncMock(return_value=1),
+    )
+
+    async def synthesize(job, bot, voice, path):
+        if outcome in ("retry", "exhausted"):
+            raise RuntimeError("engine failed")
+        with open(path, "wb") as output:
+            output.write(b"opus")
+        return outcome != "stopped"
+
+    handler = AsyncMock(side_effect=synthesize)
+    monkeypatch.setenv("AUDIO_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(audio_worker, "async_redis_client", redis)
+    monkeypatch.setattr(audio_worker, "_synthesize_job", handler)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(audio_worker.audio_task("input", "playback", "voice", bot))
+
+    redis.blmove.assert_awaited_with("input", "input:inflight", 30, src="RIGHT", dest="LEFT")
+    redis.eval.assert_awaited_once()
+    _, count, *args = redis.eval.await_args.args
+    keys, (settled, payload, _) = args[:count], args[count:]
+    assert settled == raw and keys[0] == "input:inflight"
+    if outcome == "queued":
+        assert keys[1] == "playback"
+        assert PlaybackJob.decode(payload, room=ROOM, persona="derf").speech == SPEECH
+        assert list(tmp_path.rglob("*.opus"))
+    elif outcome == "retry":
+        assert keys[1] == "input"
+        assert TTSJob.decode(payload, room=ROOM, persona="derf").attempt == 2
+    elif outcome == "exhausted":
+        assert json.loads(payload)["dead_reason"] == "synthesis_failed"
     else:
-        assert output.exists()
-        queue, raw = redis.lpush.call_args.args
-        assert queue == "playback"
-        assert PlaybackJob.decode(raw, room=ROOM, persona="derf") == PlaybackJob(
-            "id", str(output), SPEECH
-        )
+        assert keys == ["input:inflight"]
+        assert not list(tmp_path.rglob("*.opus"))
+    assert handler.await_count == int(outcome != "duplicate")
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_playback_cleans_up_and_never_replays_interrupted_job(monkeypatch, tmp_path, interrupted):
+    from bot.workers import playback_worker
+
+    path = tmp_path / "speech.opus"
+    path.touch()
+    job = PlaybackJob("id", str(path), SPEECH)
+    bot = SimpleNamespace(persona="derf", voice_session=SimpleNamespace(room=ROOM))
+    fresh = [] if interrupted else [job.encode()]
+    redis = SimpleNamespace(
+        lindex=AsyncMock(side_effect=[job.encode() if interrupted else None, None]),
+        blmove=AsyncMock(side_effect=[*fresh, asyncio.CancelledError()]),
+        eval=AsyncMock(return_value=1),
+    )
+    play = AsyncMock(return_value=True)
+    monkeypatch.setattr(playback_worker, "async_redis_client", redis)
+    monkeypatch.setattr(playback_worker, "_play_item", play)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(playback_worker.playback_task(bot, "playback"))
+
+    assert not path.exists()
+    assert play.await_count == int(not interrupted)
+    redis.eval.assert_awaited_once()
+    if interrupted:
+        assert json.loads(redis.eval.await_args.args[-2])["dead_reason"] == "playback_interrupted"
 
 
 def test_text_command_keeps_text_channel_separate_from_speech_room(monkeypatch):
