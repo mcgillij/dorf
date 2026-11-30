@@ -1,8 +1,9 @@
 import os
 from enum import Enum
+from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 AUTH_TOKEN = os.getenv("AUTH_TOKEN", "")  # To LLM
 if not AUTH_TOKEN:
@@ -22,6 +23,7 @@ if not DISCORD_BOT_TOKEN:
 # Configure Redis
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
+REDIS_DB = int(os.getenv("REDIS_DB", 0))
 REDIS_PASSWORD = os.getenv("REDIS_PASSWORD") or None
 
 # Constants for LLM API interaction
@@ -44,6 +46,7 @@ def _require_int(name: str) -> int:
 
 # Voice Channel id
 VOICE_CHANNEL_ID = _require_int("VOICE_CHANNEL_ID")
+CAPTURE_PERSONA = os.getenv("CAPTURE_PERSONA", "derf").strip().lower()
 # Chat channel id
 CHAT_CHANNEL_ID = _require_int("CHAT_CHANNEL_ID")
 WHEREAMI = os.getenv("WHEREAMI", "")

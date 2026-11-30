@@ -1,7 +1,24 @@
-"""Tests for bot.utilities.split_message and bot.constants.level_threshold."""
+"""Tests for utility functions and level thresholds."""
 
+import asyncio
+
+from bot import utilities
 from bot.constants import LEVEL_THRESHOLDS, level_threshold
 from bot.utilities import split_message
+
+
+def test_response_poll_preserves_or_consumes_the_value():
+    key = "response:test"
+    utilities.redis_client.set(key, b"")
+
+    async def read():
+        assert (
+            await utilities.poll_redis_for_key_with_timeout(key, max_wait_s=0, delete=False) == ""
+        )
+        assert await utilities.poll_redis_for_key_with_timeout(key, max_wait_s=0) == ""
+        assert await utilities.poll_redis_for_key_with_timeout(key, max_wait_s=0) is None
+
+    asyncio.run(read())
 
 
 def test_short_message_is_single_chunk():

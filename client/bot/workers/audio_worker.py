@@ -5,7 +5,8 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from pydub import AudioSegment
 
-from bot.processing import redis_client
+from bot.redis_client import redis_client
+from bot.voice_jobs import PlaybackJob, TTSJob
 from bot.workers.stop_flags import stop_requested
 from bot.tts import synthesize
 from bot.constants import (
@@ -31,17 +32,88 @@ def convert_wav_to_opus(wav_path, opus_path):
     audio_segment.export(opus_path, format="opus", parameters=["-b:a", "128k"])
 
 
+def _remove_opus(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.warning("audio_worker.opus_cleanup_failed opus_path=%s", path, exc_info=True)
+
+
+def _synthesize_opus(text, tts_voice, output_dir) -> str:
+    with tempfile.TemporaryDirectory(dir=output_dir) as workdir:
+        wav_path = os.path.join(workdir, "speech.wav")
+        synthesize(text, tts_voice, wav_path)
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".opus") as output:
+            opus_path = output.name
+        try:
+            convert_wav_to_opus(wav_path, opus_path)
+        except BaseException:
+            _remove_opus(opus_path)
+            raise
+    return opus_path
+
+
+def _discard_synthesis_result(future):
+    if not future.cancelled() and future.exception() is None:
+        _remove_opus(future.result())
+
+
+def _publish_playback(queue, job: PlaybackJob) -> None:
+    try:
+        redis_client.lpush(queue, job.encode())
+    except Exception:
+        _remove_opus(job.opus_path)
+        logger.exception("audio_worker.publish_failed trace_id=%s", job.speech.trace_id)
+        return
+    logger.info(
+        "audio_worker.enqueued_playback trace_id=%s unique_id=%s",
+        job.speech.trace_id,
+        job.unique_id,
+    )
+
+
+async def _synthesize_job(job: TTSJob, bot, playback_queue_name, tts_voice, output_dir) -> None:
+    speech = job.speech
+    session = bot.voice_session
+    if speech.persona != bot.persona or not session.has_listeners(speech.room):
+        logger.info("audio_worker.no_destination_listeners trace_id=%s", speech.trace_id)
+        return
+    if speech.is_expired() or session.speech_cancelled(speech) or await stop_requested(speech):
+        return
+
+    loop = asyncio.get_running_loop()
+    synthesis = loop.run_in_executor(
+        _TTS_EXECUTOR, _synthesize_opus, job.text, tts_voice, output_dir
+    )
+    try:
+        opus_path = await asyncio.shield(synthesis)
+    except asyncio.CancelledError:
+        # A running executor task can finish after its worker is cancelled.
+        synthesis.add_done_callback(_discard_synthesis_result)
+        raise
+
+    transferred = False
+    try:
+        if speech.is_expired() or await stop_requested(speech) or session.speech_cancelled(speech):
+            logger.info("audio_worker.cancelled trace_id=%s", speech.trace_id)
+            return
+        playback = PlaybackJob(job.unique_id, opus_path, speech)
+        publication = loop.run_in_executor(None, _publish_playback, playback_queue_name, playback)
+        # The publisher owns the artifact until Redis accepts it, even if the worker is cancelled.
+        transferred = True
+        await asyncio.shield(publication)
+    finally:
+        if not transferred:
+            _remove_opus(opus_path)
+
+
 async def audio_task(queue_name, playback_queue_name, tts_voice, bot_instance):
-    # Repo-root relative by default; override for deploys that run elsewhere.
     output_dir = os.getenv("AUDIO_OUTPUT_DIR", "output")
     os.makedirs(output_dir, exist_ok=True)
-    loop = asyncio.get_event_loop()  # Reuse the same event loop
-    # Log the configured provider name (not get_provider(), which would
-    # eagerly import the backend — torch weight — at worker start; the lazy
-    # import must happen on the first real synth instead).
     logger.info(
-        "audio_worker.start queue=%s playback_queue=%s voice=%s provider=%s "
-        "output_dir=%s",
+        "audio_worker.start queue=%s playback_queue=%s voice=%s provider=%s output_dir=%s",
         queue_name,
         playback_queue_name,
         tts_voice,
@@ -50,142 +122,16 @@ async def audio_task(queue_name, playback_queue_name, tts_voice, bot_instance):
     )
     while True:
         try:
-            task_data = await loop.run_in_executor(None, redis_client.rpop, queue_name)
-
+            task_data = await asyncio.to_thread(redis_client.rpop, queue_name)
             if not task_data:
                 await asyncio.sleep(1)
                 continue
-
-            logger.info(
-                "audio_worker.dequeue queue=%s playback_queue=%s bytes=%s",
-                queue_name,
-                playback_queue_name,
-                len(task_data) if isinstance(task_data, str) else -1,
+            job = TTSJob.decode(
+                task_data, room=bot_instance.voice_session.room, persona=bot_instance.persona
             )
-
-            unique_id, line_number, line_text = task_data.split("|", 2)
-
-            # If a recent stop/shutup was issued for this channel, drop pending speech.
-            persona = "nic" if queue_name == NIC_AUDIO_QUEUE else "derf"
-            if await stop_requested(bot_instance, persona):
-                logger.info(
-                    "audio_worker.dropped_due_to_stop unique_id=%s persona=%s queue=%s",
-                    unique_id,
-                    persona,
-                    queue_name,
-                )
-                continue
-
-            if bot_instance.voice_clients and bot_instance.voice_clients[0].channel:
-                channel = bot_instance.voice_clients[0].channel
-                member_count = len(channel.members)
-                # Both bots sit in the channel; counting `member_count - 1`
-                # assumed one bot and reported one too many humans.
-                num_users = sum(1 for m in channel.members if not m.bot)
-            else:
-                channel = None
-                member_count = 0
-                num_users = 0
-
-            if num_users < 1:
-                logger.info(
-                    "audio_worker.skip_no_humans unique_id=%s users=%s member_count=%s channel=%s queue=%s",
-                    unique_id,
-                    num_users,
-                    member_count,
-                    getattr(channel, "name", None),
-                    queue_name,
-                )
-                continue
-
-            # Ensure unique artifacts per request to avoid cross-talk / overwrites.
-            wav_path = os.path.join(output_dir, f"{unique_id}-{line_number}.wav")
-
-            try:
-                await loop.run_in_executor(
-                    _TTS_EXECUTOR,
-                    synthesize,
-                    line_text,
-                    tts_voice,
-                    wav_path,
-                )
-            except Exception as e:
-                logger.exception(
-                    "audio_worker.tts_error unique_id=%s voice=%s err=%s",
-                    unique_id,
-                    tts_voice,
-                    e,
-                )
-                continue
-
-            if not os.path.exists(wav_path):
-                logger.error(f"WAV missing: {wav_path}")
-                continue
-
-            # Convert to OPUS
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".opus") as tmp_opus:
-                opus_path = tmp_opus.name
-
-                try:
-                    await loop.run_in_executor(
-                        _TTS_EXECUTOR, convert_wav_to_opus, wav_path, opus_path
-                    )
-                except Exception:
-                    # Don't leak the empty temp file if conversion failed.
-                    try:
-                        if os.path.exists(opus_path):
-                            os.remove(opus_path)
-                    except OSError:
-                        logger.warning(
-                            "audio_worker.opus_cleanup_failed opus_path=%s",
-                            opus_path,
-                            exc_info=True,
-                        )
-                    raise
-
-                # Best-effort cleanup of intermediate wav
-                try:
-                    if os.path.exists(wav_path):
-                        os.remove(wav_path)
-                except Exception:
-                    pass
-
-                # Re-check stop before enqueuing playback (covers in-flight TTS).
-                if await stop_requested(bot_instance, persona):
-                    logger.info(
-                        "audio_worker.skip_enqueue_due_to_stop unique_id=%s persona=%s opus_path=%s",
-                        unique_id,
-                        persona,
-                        opus_path,
-                    )
-                    try:
-                        if os.path.exists(opus_path):
-                            os.remove(opus_path)
-                    except OSError:
-                        logger.warning(
-                            "audio_worker.opus_cleanup_failed opus_path=%s",
-                            opus_path,
-                            exc_info=True,
-                        )
-                    continue
-
-                # Push to playback queue without blocking
-                await loop.run_in_executor(
-                    None,
-                    redis_client.lpush,
-                    playback_queue_name,
-                    f"{unique_id}|{opus_path}",
-                )
-
-                logger.info(
-                    "audio_worker.enqueued_playback unique_id=%s playback_queue=%s opus_path=%s",
-                    unique_id,
-                    playback_queue_name,
-                    opus_path,
-                )
-
-        except Exception as e:
-            logger.exception("audio_worker.loop_error queue=%s err=%s", queue_name, e)
+            await _synthesize_job(job, bot_instance, playback_queue_name, tts_voice, output_dir)
+        except Exception:
+            logger.exception("audio_worker.loop_error queue=%s", queue_name)
             await asyncio.sleep(1)
 
 

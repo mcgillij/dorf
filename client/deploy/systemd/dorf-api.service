@@ -2,8 +2,8 @@
 # OPT-IN (replaces ./startup's api launch). Install with `just
 # install-services`, enable with:
 #   systemctl --user enable --now dorf-api.service
-# Requires a one-time `cd api && poetry install` (uvicorn comes from the
-# fastapi[standard] extra). Reads api/.env relative to WorkingDirectory.
+# Install the API dependencies with `cd api && poetry install` first.
+# Reads api/.env relative to WorkingDirectory.
 
 [Unit]
 Description=dorf api (Godot pet <-> redis shim)

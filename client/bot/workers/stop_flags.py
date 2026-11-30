@@ -1,55 +1,38 @@
-"""Shared stop/shutup flag checks for the voice workers.
-
-Keys: VOICE_STOP_KEY_PREFIX:<guild_id>:<channel_id>:<all|persona>
-"""
+"""Persist the latest stop cutoff for each room and persona."""
 
 import asyncio
 import logging
 
-from bot.redis_client import redis_client
 from bot.constants import VOICE_STOP_KEY_PREFIX
+from bot.redis_client import redis_client
+from bot.voice_jobs import SpeechRequest, VoiceRoom
 
 logger = logging.getLogger(__name__)
 
+# Compare on Redis so late or concurrent control messages cannot lower the cutoff.
+_STORE_CUTOFF = """
+local previous = redis.call('GET', KEYS[1])
+if not previous or tonumber(previous) < tonumber(ARGV[1]) then
+    redis.call('SET', KEYS[1], ARGV[1])
+end
+"""
 
-async def stop_requested(
-    bot_instance, persona: str, guild=None, channel=None
-) -> bool:
-    """True if a stop/shutup flag is set for this channel/persona.
 
-    Resolves the voice channel from the bot's connected voice client when
-    not supplied. Fails open on Redis errors, but logged loudly: dropping
-    the item on a transient blip would randomly mute the bot, and a real
-    stop is additionally covered by re-checks immediately before play().
-    """
-    if guild is None or channel is None:
-        vc = next(
-            (
-                v
-                for v in bot_instance.voice_clients
-                if getattr(v, "channel", None)
-            ),
-            None,
-        )
-        if vc is None:
-            return False
-        guild = vc.channel.guild
-        channel = vc.channel
+def _stop_key(room: VoiceRoom, target: str) -> str:
+    return f"{VOICE_STOP_KEY_PREFIX}:{room.guild_id}:{room.channel_id}:{target}"
 
-    gid = guild.id
-    cid = channel.id
+
+async def record_stop(room: VoiceRoom, target: str, stopped_at_us: int) -> None:
+    await asyncio.to_thread(
+        redis_client.eval, _STORE_CUTOFF, 1, _stop_key(room, target), stopped_at_us
+    )
+
+
+async def stop_requested(speech: SpeechRequest) -> bool:
     try:
-        for target in ("all", persona):
-            key = f"{VOICE_STOP_KEY_PREFIX}:{gid}:{cid}:{target}"
-            if await asyncio.to_thread(redis_client.get, key):
-                return True
-        return False
+        keys = [_stop_key(speech.room, target) for target in ("all", speech.persona)]
+        cutoffs = await asyncio.to_thread(redis_client.mget, keys)
+        return any(cutoff is not None and speech.started_at_us <= int(cutoff) for cutoff in cutoffs)
     except Exception:
-        logger.warning(
-            "stop_flags.check_failed guild=%s channel=%s persona=%s (fail-open)",
-            gid,
-            cid,
-            persona,
-            exc_info=True,
-        )
+        logger.warning("stop_flags.check_failed trace_id=%s", speech.trace_id, exc_info=True)
         return False

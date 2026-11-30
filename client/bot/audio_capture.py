@@ -6,7 +6,9 @@ import wave
 import time
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from typing import Dict
+from contextlib import suppress
+from dataclasses import dataclass
+from typing import Callable
 import asyncio
 import logging
 import uuid
@@ -15,11 +17,11 @@ from pydub import AudioSegment
 from discord.ext.voice_recv import AudioSink, VoiceData
 from bot.redis_client import redis_client
 from bot.constants import WHISPER_QUEUE
+from bot.voice_jobs import voice_time_us
 
 logger = logging.getLogger(__name__)
 
-# Capture flushes (WAV write + ffmpeg convert) get a dedicated executor so long
-# TTS/redis jobs on the default executor can't starve them and stall flushes.
+# Keep capture conversion and queue writes off the event loop.
 _FLUSH_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="capture-flush")
 
 
@@ -103,317 +105,182 @@ class RingBuffer:
             self.available = 0
 
 
+@dataclass
+class _UserAudio:
+    buffer: RingBuffer
+    started_at: float | None = None
+    last_packet_at: float = 0.0
+    last_packet_at_us: int = 0
+
+
 class RingBufferAudioSink(AudioSink):
     def __init__(
         self,
-        bot,
+        voice_client,
+        channel,
         buffer_size=1024 * 1024,
         output_dir="user_audio",
         silence_seconds: float = 0.5,
         max_chunk_seconds: float = 10.0,
+        *,
+        audible_persona: Callable[[], str | None],
     ):
-        self.bot = bot  # Store bot instance for access to the loop
-        self.ring_buffers = {}
+        super().__init__()
+        self._state_lock = threading.Lock()
+        self._closed = False
+        self._users: dict[tuple[int, str | None], _UserAudio] = {}
+        self._flush_task = None
+        self._loop = asyncio.get_running_loop()
+        self._client = voice_client
+        self._guild_id = channel.guild.id
+        self._channel_id = channel.id
         self.buffer_size = buffer_size
         self.output_dir = output_dir
         self.silence_seconds = silence_seconds
         self.max_chunk_seconds = max_chunk_seconds
-        self.last_audio_time: Dict[int, float] = {}
-        self.last_packet_time: float = 0.0
-        self.chunk_start_time: Dict[int, float] = {}
-        self.user_context: Dict[int, Dict[str, int]] = {}
-        self.processing_locks: Dict[int, asyncio.Lock] = {}
-        self.save_task = None
-        # Guards every shared dict below: write() runs on the voice-recv
-        # packet thread while check_for_silence()/forget_user() run on the
-        # event loop — unsynchronized mutation killed the flusher with
-        # "dictionary changed size during iteration".
-        self._state_lock = threading.Lock()
-        # Room-echo suppression: while the bot's TTS is playing, drop captured
-        # packets (open mics pick up our own speaker) plus a short tail.
-        self._echo_until = 0.0
+        self._audible_persona = audible_persona
         os.makedirs(self.output_dir, exist_ok=True)
-        logger.info("RingBufferAudioSink initialized")
-
-    _ECHO_TAIL_S = 0.5
-
-    def _bot_is_playing(self, member) -> bool:
-        """True while this bot is playing audio (plus a small echo tail)."""
-        try:
-            guild = getattr(member, "guild", None)
-            vc = None
-            for v in self.bot.voice_clients:
-                if getattr(v, "channel", None) and (
-                    guild is None or v.channel.guild.id == guild.id
-                ):
-                    vc = v
-                    break
-            if vc is None:
-                return False
-            now = time.monotonic()
-            if vc.is_playing():
-                self._echo_until = max(self._echo_until, now + self._ECHO_TAIL_S)
-                return True
-            return now < self._echo_until
-        except Exception:
-            logger.debug("capture.playback_state_check_failed", exc_info=True)
-            return False
+        self._flush_task = self._loop.create_task(
+            self._flush_audio(), name=f"voice-capture:{self._channel_id}"
+        )
 
     def write(self, member, data: VoiceData):
-        try:
-            current_time = time.monotonic()
-            self.last_packet_time = current_time
-            # Never record bots (prevents bots recording each other / themselves).
-            if member is not None and getattr(member, "bot", False):
-                return
-            user_id = member.id if member else None
-            if not user_id:
-                return
+        if member is None or member.bot or not data.pcm:
+            return
+        member_channel = getattr(getattr(member, "voice", None), "channel", None)
+        if getattr(member_channel, "id", None) != self._channel_id:
+            return
 
-            # Suppress room echo of our own TTS — otherwise the bot can
-            # transcribe its own voice (via a user's open mic) and answer
-            # itself.
-            if self._bot_is_playing(member):
+        now = time.monotonic()
+        with self._state_lock:
+            # The receive thread can outlive stop_listening() or a channel move.
+            if self._closed or getattr(self._client.channel, "id", None) != self._channel_id:
                 return
+            # Keep ordinary speech apart from audio that could contain a reply.
+            key = (member.id, self._audible_persona())
+            state = self._users.get(key)
+            if state is None:
+                state = self._users[key] = _UserAudio(RingBuffer(self.buffer_size))
+            if state.started_at is None:
+                state.started_at = now
+            state.buffer.write(data.pcm)
+            state.last_packet_at = now
+            state.last_packet_at_us = voice_time_us()
 
-            # Capture context for downstream routing/observability
-            try:
-                if member and member.guild and member.voice and member.voice.channel:
-                    with self._state_lock:
-                        self.user_context[user_id] = {
-                            "guild_id": member.guild.id,
-                            "channel_id": member.voice.channel.id,
-                        }
-            except Exception:
-                # Best-effort only
-                pass
-
+    async def _flush_audio(self) -> None:
+        while True:
+            await asyncio.sleep(0.1)
             with self._state_lock:
-                if user_id not in self.processing_locks:
-                    self.processing_locks[user_id] = asyncio.Lock()
-
-                if user_id not in self.ring_buffers:
-                    logger.info(f"Creating new buffer for user {user_id}")
-                    self.ring_buffers[user_id] = RingBuffer(self.buffer_size)
-                    self.chunk_start_time[user_id] = current_time
-
-                self.ring_buffers[user_id].write(data.pcm)
-                self.last_audio_time[user_id] = current_time
-
-            # Use the bot's loop
-            if not self.save_task or self.save_task.done():
-                self.save_task = asyncio.run_coroutine_threadsafe(
-                    self.check_for_silence(), self.bot.loop
-                )
-
-        except Exception as e:
-            logger.exception(f"Error in write method: {e}")
-
-    async def check_for_silence(self):
-        """Background task to check for silence periods and save audio"""
-        try:
-            while True:
-                current_time = time.monotonic()
-                # Snapshot under the state lock: the packet thread mutates
-                # this dict concurrently.
+                users = list(self._users)
+            for key in users:
+                now = time.monotonic()
                 with self._state_lock:
-                    items = list(self.last_audio_time.items())
-                for user_id, last_time in items:
-                    silence_elapsed = current_time - last_time
-                    chunk_elapsed = current_time - self.chunk_start_time.get(
-                        user_id, last_time
+                    state = self._users.get(key)
+                    if state is None or state.started_at is None:
+                        continue
+                    if (
+                        now - state.last_packet_at < self.silence_seconds
+                        and now - state.started_at < self.max_chunk_seconds
+                    ):
+                        continue
+                    pcm = state.buffer.drain()
+                    captured_at_us = state.last_packet_at_us
+                    state.started_at = None
+                if pcm:
+                    user_id, playing_persona = key
+                    await self._loop.run_in_executor(
+                        _FLUSH_EXECUTOR,
+                        self._save_user_audio,
+                        user_id,
+                        pcm,
+                        captured_at_us,
+                        playing_persona,
                     )
 
-                    # Flush on silence or on max duration (handles continuous speech)
-                    if (
-                        silence_elapsed > self.silence_seconds
-                        or chunk_elapsed > self.max_chunk_seconds
-                    ):
-                        lock = self.processing_locks.get(user_id)
-                        if lock is None or lock.locked():
-                            # A flush is already running for this user; retry
-                            # on the next tick instead of racing it.
-                            continue
-                        async with lock:
-                            await self.bot.loop.run_in_executor(
-                                _FLUSH_EXECUTOR, self.save_user_audio, user_id
-                            )
-                        # New chunks start from now, regardless of how long the
-                        # save took.
-                        self.chunk_start_time[user_id] = time.monotonic()
-                        # Only stop tracking the user when no audio arrived while
-                        # we were saving; otherwise their new packets are still
-                        # pending in a fresh buffer and must be flushed later.
-                        # (pop: the user may have left voice and been forgotten
-                        # while the save was running.) Check-and-pop must be
-                        # atomic: the packet thread refreshes the timestamp
-                        # between get() and pop() would otherwise delete the
-                        # fresh value.
-                        with self._state_lock:
-                            if self.last_audio_time.get(user_id) == last_time:
-                                self.last_audio_time.pop(user_id, None)
-
-                # If no active audio streams, end the task
-                if not self.last_audio_time:
-                    return
-
-                await asyncio.sleep(0.1)  # Small delay to prevent CPU overuse
-        except Exception as e:
-            logger.exception(f"Error in check_for_silence: {e}")
-
-    def forget_user(self, user_id) -> None:
-        """Drop all per-user state when a member leaves the voice channel.
-
-        Without this, every departed user leaks a full-size ring buffer and a
-        lock for the lifetime of the sink.
-        """
+    def forget_user(self, user_id: int) -> None:
         with self._state_lock:
-            self.ring_buffers.pop(user_id, None)
-            self.processing_locks.pop(user_id, None)
-            self.user_context.pop(user_id, None)
-            self.last_audio_time.pop(user_id, None)
-            self.chunk_start_time.pop(user_id, None)
-        logger.info(f"Forgot capture state for user {user_id}")
+            for persona in (None, "derf", "nic"):
+                self._users.pop((user_id, persona), None)
 
-    def save_user_audio(self, user_id):
+    def _save_user_audio(
+        self, user_id: int, pcm: bytes, captured_at_us: int, playing_persona: str | None
+    ) -> None:
         try:
-            logger.info(f"Attempting to save audio for user {user_id}")
-            ring_buffer = self.ring_buffers.get(user_id)
-            if not ring_buffer:
-                logger.info(f"No ring buffer found for user {user_id}")
-                return
-            # Atomic drain: packets that arrive during the conversion below are
-            # written to a fresh buffer and survive for the next flush.
-            pcm_data = ring_buffer.drain()
-            if not pcm_data:
-                logger.info(f"No PCM data to save for user {user_id}")
-                return
-            logger.info(f"Got PCM data of length {len(pcm_data)}")
-            converted_path = save_audio(user_id, pcm_data, self.output_dir)
+            with self._state_lock:
+                if self._closed:
+                    return
+            converted_path = save_audio(user_id, pcm, self.output_dir)
             if not converted_path:
-                logger.error("Failed to save/convert audio; skipping enqueue.")
+                return
+            with self._state_lock:
+                closed = self._closed
+            if closed:
+                os.remove(converted_path)
                 return
 
-            payload = {
-                "user_id": user_id,
-                "audio_path": converted_path,
-                "trace_id": str(uuid.uuid4()),
-            }
-            payload.update(self.user_context.get(user_id, {}))
-            payload_json = json.dumps(payload)
-            try:
-                new_len = redis_client.lpush(WHISPER_QUEUE, payload_json)
-            except Exception as e:
-                logger.error(
-                    "whisper.enqueue_failed user_id=%s path=%s error=%s",
-                    user_id,
-                    converted_path,
-                    e,
-                )
-                return
-
+            # A flushed chunk keeps its capture room if the speaker subsequently moves.
+            trace_id = str(uuid.uuid4())
+            payload = json.dumps(
+                {
+                    "user_id": user_id,
+                    "audio_path": converted_path,
+                    "trace_id": trace_id,
+                    "guild_id": self._guild_id,
+                    "channel_id": self._channel_id,
+                    "captured_at_us": captured_at_us,
+                    "playing_persona": playing_persona,
+                }
+            )
+            new_len = redis_client.lpush(WHISPER_QUEUE, payload)
             logger.info(
                 "whisper.enqueue_ok user_id=%s trace_id=%s guild_id=%s channel_id=%s queue=%s new_len=%s payload_bytes=%s path=%s",
                 user_id,
-                payload.get("trace_id"),
-                payload.get("guild_id"),
-                payload.get("channel_id"),
+                trace_id,
+                self._guild_id,
+                self._channel_id,
                 WHISPER_QUEUE,
                 new_len,
-                len(payload_json.encode("utf-8")),
+                len(payload.encode("utf-8")),
                 converted_path,
             )
+        except Exception:
+            logger.exception(
+                "capture.flush_failed user_id=%s channel_id=%s", user_id, self._channel_id
+            )
 
-            logger.info(f"Saved audio to {converted_path}")
-        except Exception as e:
-            logger.error(f"Error in save_user_audio: {e}")
-
-    def cleanup(self):
-        pass
+    def cleanup(self) -> None:
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._users.clear()
+        if self._flush_task is not None:
+            try:
+                self._loop.call_soon_threadsafe(self._flush_task.cancel)
+            except RuntimeError:
+                # The reader can finish after its event loop has closed.
+                pass
 
     def wants_opus(self):
         return False
 
 
-def save_audio(user_id: int, pcm_data, output_dir: str) -> str:
+def save_audio(user_id: int, pcm_data: bytes, output_dir: str) -> str | None:
+    user_dir = os.path.join(output_dir, str(user_id))
+    chunk_id = f"{int(time.time() * 1000)}-{uuid.uuid4().hex}"
+    path = os.path.join(user_dir, f"chunk-{chunk_id}.wav")
     try:
-        os.makedirs(output_dir, exist_ok=True)
-        user_dir = os.path.join(output_dir, str(user_id))
         os.makedirs(user_dir, exist_ok=True)
-
-        chunk_id = f"{int(time.time() * 1000)}-{uuid.uuid4().hex}"
-        original_path = os.path.join(user_dir, f"chunk-{chunk_id}-original.wav")
-        converted_path = os.path.join(user_dir, f"chunk-{chunk_id}.wav")
-
-        logger.info(
-            "save_audio: user_id=%s pcm_bytes=%s original_path=%s converted_path=%s",
-            user_id,
-            len(pcm_data) if pcm_data else 0,
-            original_path,
-            converted_path,
-        )
-
-        logger.info(f"Saving original audio to {original_path}")
-        with wave.open(original_path, "wb") as wav_file:
-            wav_file.setnchannels(2)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(48000)
-            wav_file.writeframes(pcm_data)
-
-        try:
-            original_size = os.path.getsize(original_path)
-        except OSError:
-            original_size = None
-
-        logger.info(
-            "save_audio: wrote original wav size_bytes=%s channels=%s sample_width=%s framerate=%s",
-            original_size,
-            2,
-            2,
-            48000,
-        )
-
-        logger.info(
-            "Converting audio to Whisper format (pydub converter=%s ffmpeg=%s)",
-            getattr(AudioSegment, "converter", None),
-            getattr(AudioSegment, "ffmpeg", None),
-        )
-        audio = AudioSegment.from_file(original_path, format="wav")
-        logger.info(
-            "save_audio: decoded original duration_ms=%s channels=%s frame_rate=%s sample_width=%s dBFS=%s rms=%s",
-            len(audio),
-            audio.channels,
-            audio.frame_rate,
-            audio.sample_width,
-            getattr(audio, "dBFS", None),
-            getattr(audio, "rms", None),
-        )
-
-        converted_audio = audio.set_channels(1).set_frame_rate(16000)
-        logger.info(
-            "save_audio: converted target duration_ms=%s channels=%s frame_rate=%s sample_width=%s",
-            len(converted_audio),
-            converted_audio.channels,
-            converted_audio.frame_rate,
-            converted_audio.sample_width,
-        )
-
-        converted_audio.export(converted_path, format="wav", codec="pcm_s16le")
-
-        try:
-            converted_size = os.path.getsize(converted_path)
-        except OSError:
-            converted_size = None
-
-        logger.info(
-            "save_audio: wrote converted wav size_bytes=%s path=%s",
-            converted_size,
-            converted_path,
-        )
-
-        os.remove(original_path)
-        logger.info(f"Successfully saved and converted audio to {converted_path}")
-        return converted_path
-    except Exception as e:
-        logger.exception(f"Error in save_audio: {e}")
+        audio = AudioSegment(pcm_data, sample_width=2, frame_rate=48000, channels=2)
+        audio = audio.set_channels(1).set_frame_rate(16000)
+        with wave.open(path, "wb") as wav_file:
+            wav_file.setnchannels(audio.channels)
+            wav_file.setsampwidth(audio.sample_width)
+            wav_file.setframerate(audio.frame_rate)
+            wav_file.writeframes(audio.raw_data)
+        return path
+    except Exception:
+        logger.exception("capture.wav_write_failed path=%s", path)
+        with suppress(OSError):
+            os.remove(path)
         return None

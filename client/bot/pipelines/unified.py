@@ -2,17 +2,25 @@ import asyncio
 import logging
 import time
 import json
+import re
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional
 
 from bot.constants import LONG_RESPONSE_THRESHOLD, SUMMARIZER_RESPONSE_KEY
 from bot.redis_client import redis_client
 from bot.utilities import split_message, poll_redis_for_key_with_timeout
+from bot.voice_jobs import SpeechRequest, TTSJob
 
 logger = logging.getLogger(__name__)
 
 
 SUMMARIZER_MAX_WAIT_S = 15.0
+NIC_VOICE_MAX_CHARS = 180
+NIC_VOICE_INSTRUCTION = (
+    "Reply for a live voice conversation. Answer directly in one or two short sentences, "
+    "using at most 25 words. Skip tangents and follow-up questions."
+)
+SENTENCE_END = re.compile(r"[.!?][\"'”’)]*(?=\s|$)")
 
 
 SendCallable = Callable[[str], Awaitable[None]]
@@ -26,6 +34,7 @@ class RequestContext:
     user_id: Optional[int] = None
     source: str = "unknown"  # voice|text|other
     persona: Optional[str] = None  # derf|nic|...
+    speech: SpeechRequest | None = None
 
 
 async def _redis_lpush(key: str, value: str) -> None:
@@ -102,14 +111,13 @@ async def enqueue_tts(
     audio_queue_name: str,
     unique_id: str,
     messages: list[str],
-    ctx: RequestContext,
+    speech: SpeechRequest,
 ) -> None:
-    index = 1
-    for msg in messages:
-        payload = f"{unique_id}|{index}|{msg}"
+    for index, msg in enumerate(messages, start=1):
+        payload = TTSJob(unique_id, index, msg, speech).encode()
         logger.info(
             "tts.enqueue trace_id=%s unique_id=%s queue=%s index=%s text_len=%s payload_bytes=%s",
-            ctx.trace_id,
+            speech.trace_id,
             unique_id,
             audio_queue_name,
             index,
@@ -117,7 +125,27 @@ async def enqueue_tts(
             len(payload),
         )
         await _redis_lpush(audio_queue_name, payload)
-        index += 1
+
+
+def _spoken_response(text: str, speech: SpeechRequest) -> str:
+    if speech.persona != "nic":
+        return text
+    text = " ".join(text.split())
+    if len(text) <= NIC_VOICE_MAX_CHARS:
+        return text
+
+    end = max(
+        (
+            match.end()
+            for match in SENTENCE_END.finditer(text, 0, NIC_VOICE_MAX_CHARS + 1)
+            if match.end() <= NIC_VOICE_MAX_CHARS
+        ),
+        default=0,
+    )
+    if end:
+        return text[:end]
+    end = text.rfind(" ", 0, NIC_VOICE_MAX_CHARS + 1)
+    return text[:end] if end > 0 else text[:NIC_VOICE_MAX_CHARS]
 
 
 async def run_unified_response_pipeline(
@@ -128,7 +156,6 @@ async def run_unified_response_pipeline(
     unique_id: str,
     summarizer_queue_name: str,
     audio_queue_name: str,
-    human_in_voice_channel: bool,
     ctx: RequestContext,
     echo_prompt_to_chat: bool = True,
     progress: Optional[dict] = None,
@@ -149,6 +176,7 @@ async def run_unified_response_pipeline(
     """
 
     progress = progress if progress is not None else {}
+    nic_voice = ctx.source == "voice" and ctx.persona == "nic"
     started = time.time()
     logger.info(
         "pipeline.start source=%s persona=%s trace_id=%s unique_id=%s guild_id=%s channel_id=%s user_id=%s",
@@ -173,7 +201,8 @@ async def run_unified_response_pipeline(
             len(response_text),
         )
     else:
-        response_text = await bot_instance.llm.get_response(prompt_text)
+        llm_prompt = f"{NIC_VOICE_INSTRUCTION}\n\n{prompt_text}" if nic_voice else prompt_text
+        response_text = await bot_instance.llm.get_response(llm_prompt)
         response_text = response_text or ""
         progress["llm_response"] = response_text
 
@@ -181,7 +210,9 @@ async def run_unified_response_pipeline(
         await send_text(send, response_text)
         progress["chat_sent"] = True
 
-    if "final_for_voice" in progress:
+    if nic_voice:
+        final_for_voice = response_text
+    elif "final_for_voice" in progress:
         final_for_voice = progress["final_for_voice"]
     else:
         final_for_voice = await summarize_if_needed(
@@ -196,8 +227,8 @@ async def run_unified_response_pipeline(
         await send_text(send, final_for_voice)
         progress["summary_sent"] = True
 
-    spoken = final_for_voice if final_for_voice else response_text
-    if human_in_voice_channel:
+    if ctx.speech is not None:
+        spoken = _spoken_response(final_for_voice or response_text, ctx.speech)
         if progress.get("tts_enqueued"):
             logger.info(
                 "pipeline.resume_skip_tts trace_id=%s unique_id=%s", ctx.trace_id, unique_id
@@ -207,7 +238,7 @@ async def run_unified_response_pipeline(
                 audio_queue_name=audio_queue_name,
                 unique_id=unique_id,
                 messages=[spoken],
-                ctx=ctx,
+                speech=ctx.speech,
             )
             progress["tts_enqueued"] = True
         else:
@@ -237,7 +268,6 @@ async def deliver_existing_response(
     unique_id: str,
     summarizer_queue_name: str,
     audio_queue_name: str,
-    human_in_voice_channel: bool,
     ctx: RequestContext,
 ) -> None:
     """Deliver a response that was computed elsewhere (e.g., via response worker).
@@ -257,14 +287,14 @@ async def deliver_existing_response(
     if final_for_voice != response_text:
         await send_text(send, final_for_voice)
 
-    spoken = final_for_voice if final_for_voice else response_text
-    if human_in_voice_channel:
+    if ctx.speech is not None:
+        spoken = _spoken_response(final_for_voice or response_text, ctx.speech)
         if spoken and spoken.strip():
             await enqueue_tts(
                 audio_queue_name=audio_queue_name,
                 unique_id=unique_id,
                 messages=[spoken],
-                ctx=ctx,
+                speech=ctx.speech,
             )
         else:
             logger.info(

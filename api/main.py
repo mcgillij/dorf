@@ -145,10 +145,8 @@ async def poll_redis_for_key(
     redis_key = f"{RESPONSE_KEY_PREFIX}:{key}"
     deadline = asyncio.get_running_loop().time() + max_wait_s
     while True:
-        response = await asyncio.to_thread(redis_client.get, redis_key)
+        response = await asyncio.to_thread(redis_client.getdel, redis_key)
         if response is not None:
-            # Consume the key so repeat polls don't replay a stale answer.
-            await asyncio.to_thread(redis_client.delete, redis_key)
             return {"response": response}
         if asyncio.get_running_loop().time() >= deadline:
             raise HTTPException(

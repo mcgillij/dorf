@@ -26,9 +26,8 @@ from bot.constants import (
 )
 from bot.utilities import get_random_image_path
 
-# dir for ComfyUI input images; env-driven (was a hardcoded /home/j path).
-COMFY_INPUT_DIR = Path(os.getenv("COMFY_INPUT_DIR", "/home/j/ComfyUI/input"))
-COMFY_INPUT_DIR.mkdir(parents=True, exist_ok=True)
+# Attachments must be written to the input directory used by ComfyUI.
+COMFY_INPUT_DIR = Path(os.getenv("COMFY_INPUT_DIR") or Path.home() / "ComfyUI/input").expanduser()
 
 WAIFU_PROMPTS = "waifu_prompts.json"
 _cached_prompts = ""
@@ -37,11 +36,11 @@ MAX_IMAGE_HEIGHT = 1024
 
 
 CHECKPOINTS_FILE = "checkpoints.json"
-YARA_PROMPT = "dndchars/yara.json"
-ALVYS_PROMPT = "dndchars/alvys.json"
-CRUMB_PROMPT = "dndchars/crumb.json"
-HALBERD_PROMPT = "dndchars/halberd.json"
-IANCAN_PROMPT = "dndchars/iancan.json"
+TEXT_WORKFLOW = "war_waifus.json"
+ATTACHMENT_WORKFLOW = "input_spack.json"
+CHARACTER_PROMPTS = {
+    name: f"dndchars/{name}.json" for name in ("alvys", "iancan", "crumb", "halberd", "yara")
+}
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +60,24 @@ def _spawn_logged(coro):
 def _read_json(path):
     with open(path, "r") as f:
         return json.load(f)
+
+
+def _missing_image_assets(task_type, data) -> list[str]:
+    if task_type in ("spack", "spork", "dnd"):
+        files = [TEXT_WORKFLOW, CHECKPOINTS_FILE]
+        if task_type == "spack":
+            files.append(WAIFU_PROMPTS)
+        elif task_type == "dnd":
+            files.append(CHARACTER_PROMPTS[data["character"].lower()])
+        return [name for name in files if not Path(name).is_file()]
+
+    files = [ATTACHMENT_WORKFLOW]
+    if task_type == "reaction" and not data["photo"]:
+        files.append(WAIFU_PROMPTS)
+    missing = [name for name in files if not Path(name).is_file()]
+    if not COMFY_INPUT_DIR.is_dir() or not os.access(COMFY_INPUT_DIR, os.W_OK):
+        missing.append("a writable COMFY_INPUT_DIR")
+    return missing
 
 
 class ImageGen(commands.Cog):
@@ -98,8 +115,21 @@ class ImageGen(commands.Cog):
         while True:
             task_type, data = await self.unified_queue.get()
             logger.info(f"Processing task of type: {task_type}, {data}")
+            drawing = False
             try:
+                missing = _missing_image_assets(task_type, data)
+                if missing:
+                    names = ", ".join(missing)
+                    logger.info("image workflow unavailable task=%s missing=%s", task_type, names)
+                    if task_type == "spack" and Path(SPACK_DIR).is_dir():
+                        await self.spack_old(data["ctx"])
+                    else:
+                        ctx = data.get("ctx")
+                        send = ctx.send if ctx is not None else data["message"].channel.send
+                        await send(f"Image generation needs {names}. Ask the bot operator to set up ComfyUI.")
+                    continue
                 if statemanager:
+                    drawing = True
                     # sync sqlite on the shared loop stalls the voice pipeline
                     await asyncio.to_thread(statemanager.update_state_thinking)
                 # Actually generating now (ComfyUI can take minutes) — the
@@ -183,7 +213,7 @@ class ImageGen(commands.Cog):
             except Exception as e:
                 logger.error(f"Error processing unified queue task: {e}")
             finally:
-                if statemanager:
+                if drawing:
                     await asyncio.to_thread(statemanager.update_state_idle)
                 self.unified_queue.task_done()
 
@@ -319,7 +349,7 @@ class ImageGen(commands.Cog):
             f"Generating images for {file_name} with user prompt: {user_prompt}"
         )
         try:
-            prompt = await asyncio.to_thread(_read_json, "input_spack.json")
+            prompt = await asyncio.to_thread(_read_json, ATTACHMENT_WORKFLOW)
             self.update_prompt(prompt, file_name, user_prompt, photo)
 
             images = await self.get_images(prompt)
@@ -342,14 +372,13 @@ class ImageGen(commands.Cog):
             }
         )
 
-        base_text = (
-            "Hot anime version of the people in the image"
-            if photo
-            else get_random_prompt()
-        )
-        prompt["3"]["inputs"]["text"] = (
-            f"{user_prompt}," if user_prompt else base_text
-        ) + ",".join(QUALITY_PROMPT_SUFFIX)
+        if user_prompt:
+            base_text = f"{user_prompt},"
+        elif photo:
+            base_text = "Hot anime version of the people in the image"
+        else:
+            base_text = get_random_prompt()
+        prompt["3"]["inputs"]["text"] = base_text + ",".join(QUALITY_PROMPT_SUFFIX)
 
         if photo:
             prompt["5"]["inputs"]["denoise"] = 0.4000000000000001
@@ -468,16 +497,8 @@ class ImageGen(commands.Cog):
         """Generates Image based on, !spack, !dnd <character>:str, !spork <prompt>:str"""
         invoked_alias = ctx.invoked_with  # Get the alias or command name used
         if invoked_alias == "dnd":
-            if parameter == "" or parameter.lower() not in [
-                "alvys",
-                "iancan",
-                "crumb",
-                "halberd",
-                "yara",
-            ]:
-                await ctx.send(
-                    "Character must be one of: alvys, iancan, crumb, halberd, yara"
-                )
+            if parameter.lower() not in CHARACTER_PROMPTS:
+                await ctx.send(f"Character must be one of {', '.join(CHARACTER_PROMPTS)}.")
                 return
             try:
                 self.unified_queue.put_nowait(
@@ -519,18 +540,7 @@ class ImageGen(commands.Cog):
         )
         async with ctx.typing():
             logger.info(f"Processing DnD image request for character: {character}")
-            character_prompt = None
-            match character.lower():
-                case "alvys":
-                    character_prompt = ALVYS_PROMPT
-                case "iancan":
-                    character_prompt = IANCAN_PROMPT
-                case "crumb":
-                    character_prompt = CRUMB_PROMPT
-                case "halberd":
-                    character_prompt = HALBERD_PROMPT
-                case "yara":
-                    character_prompt = YARA_PROMPT
+            character_prompt = CHARACTER_PROMPTS[character.lower()]
             logger.info(f"Character prompt file: {character_prompt}")
 
             try:
@@ -539,7 +549,7 @@ class ImageGen(commands.Cog):
                 )
                 logger.info(f"Character prompt content: {dnd_char_prompt}")
 
-                prompt = await asyncio.to_thread(_read_json, "war_waifus.json")
+                prompt = await asyncio.to_thread(_read_json, TEXT_WORKFLOW)
                 checkpoint = await asyncio.to_thread(get_random_checkpoints)
                 ckpt_name, ckpt_data = next(iter(checkpoint.items()))
                 logger.info(f"Selected checkpoint: {ckpt_name}")
@@ -652,7 +662,7 @@ class ImageGen(commands.Cog):
         logger.info(f"passed in custom prompt: {user_prompt}")
         async with ctx.typing():  # have derf look like he's typing
             try:
-                prompt = await asyncio.to_thread(_read_json, "war_waifus.json")
+                prompt = await asyncio.to_thread(_read_json, TEXT_WORKFLOW)
                 checkpoint = await asyncio.to_thread(get_random_checkpoints)
                 ckpt_name, ckpt_data = next(iter(checkpoint.items()))
                 prompt["4"]["inputs"]["ckpt_name"] = ckpt_name

@@ -2,7 +2,6 @@ import json
 import logging
 import asyncio
 import os
-import uuid
 
 from bot.utilities import (
     generate_unique_id,
@@ -12,6 +11,7 @@ from bot.utilities import (
 )
 from bot.redis_client import redis_client
 from bot.pipelines.unified import RequestContext, deliver_existing_response
+from bot.voice_jobs import SpeechRequest
 from bot.constants import (
     DERF_SUMMARIZER_QUEUE,
     NIC_SUMMARIZER_QUEUE,
@@ -64,7 +64,7 @@ async def process_response(
     unique_id: str,
     response_key_prefix: str,
     summarizer_queue: str,
-    audio_queue_func,
+    started_at_us: int,
 ):
     # Poll Redis for the result (bounded: a dead response worker must not hang
     # the command forever).
@@ -97,16 +97,11 @@ async def process_response(
     logger.debug(
         f"{response_key_prefix.capitalize()}: Response after replacing userids: {response}"
     )
-    # Check for voice channel users (ctx.guild is None in DMs)
-    human_in_voice_channel = bool(
-        ctx.guild
-        and ctx.guild.voice_client
-        and ctx.guild.voice_client.channel
-        and any(not member.bot for member in ctx.guild.voice_client.channel.members)
-    )
-    logger.info(
-        f"{response_key_prefix.capitalize()}: Are there users in voice chat?: {human_in_voice_channel}"
-    )
+    session = ctx.bot.voice_session
+    speech = None
+    # The text channel stays in RequestContext. Speech uses the configured room.
+    if getattr(ctx.guild, "id", None) == session.room.guild_id and session.has_listeners(session.room):
+        speech = SpeechRequest(session.room, ctx.bot.persona, str(unique_id), started_at_us)
     await deliver_existing_response(
         send=ctx.send,
         response_text=response,
@@ -117,54 +112,34 @@ async def process_response(
             if response_key_prefix == DERF_RESPONSE_KEY
             else NIC_AUDIO_QUEUE
         ),
-        human_in_voice_channel=human_in_voice_channel,
         ctx=RequestContext(
-            trace_id=str(uuid.uuid4()),
+            trace_id=str(unique_id),
             guild_id=getattr(ctx.guild, "id", None),
             channel_id=getattr(ctx.channel, "id", None),
             user_id=getattr(ctx.author, "id", None),
             source="text",
             persona="derf" if response_key_prefix == DERF_RESPONSE_KEY else "nic",
+            speech=speech,
         ),
     )
 
 
 # Wrappers for specific response processing
-async def process_derf_response(ctx, unique_id: str):
+async def process_derf_response(ctx, unique_id: str, started_at_us: int):
     await process_response(
         ctx,
         unique_id,
         DERF_RESPONSE_KEY,
         DERF_SUMMARIZER_QUEUE,
-        process_derf_audio_queue,
+        started_at_us,
     )
 
 
-async def process_nic_response(ctx, unique_id: str):
+async def process_nic_response(ctx, unique_id: str, started_at_us: int):
     await process_response(
         ctx,
         unique_id,
         NIC_RESPONSE_KEY,
         NIC_SUMMARIZER_QUEUE,
-        process_nic_audio_queue,
+        started_at_us,
     )
-
-
-# Generalized function to process audio queue
-async def process_audio_queue(unique_id: str, messages: list[str], queue_name: str):
-    """Queues messages for audio generation if users are in the voice channel."""
-    index = 1
-    for msg in messages:
-        await asyncio.to_thread(
-            redis_client.lpush, queue_name, f"{unique_id}|{index}|{msg}"
-        )
-        index += 1
-
-
-# Wrappers for specific audio queues
-async def process_derf_audio_queue(unique_id: str, messages: list[str]):
-    await process_audio_queue(unique_id, messages, DERF_AUDIO_QUEUE)
-
-
-async def process_nic_audio_queue(unique_id: str, messages: list[str]):
-    await process_audio_queue(unique_id, messages, NIC_AUDIO_QUEUE)

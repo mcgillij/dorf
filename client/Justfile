@@ -1,5 +1,4 @@
-# Bootstrap / setup / run tasks for the dorf client stack.
-# Docs: docs/modernize_justfile_tasks.md
+# Bootstrap / setup / run tasks for the DORF client stack. See README.md.
 
 set shell := ["bash", "-uc"]
 
@@ -37,11 +36,11 @@ pull:
 
 # Start redis (persistent volume)
 redis-up:
-    docker compose up -d redis
+    python scripts/manage_stack.py dependency-up redis
 
 # Stop redis
 redis-down:
-    docker compose stop redis
+    python scripts/manage_stack.py dependency-down redis
 
 # One-time: download the whisper model (~148MB) into ./models
 @model:
@@ -56,7 +55,7 @@ redis-down:
 
 # Stop the whisper.cpp server
 @whisper-down:
-    docker compose stop whisper
+    python scripts/manage_stack.py dependency-down whisper
 
 # Run the whisper worker (STT queue consumer) in the foreground
 whisper-worker:
@@ -74,10 +73,10 @@ bot:
 
 # Lint (ruff; same paths as CI)
 @lint:
-    poetry run ruff check bot/ whisper_worker.py derfbot.py tests/
+    poetry run ruff check bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py
 
 @lint-fix:
-    poetry run ruff check --fix bot/ whisper_worker.py derfbot.py tests/
+    poetry run ruff check --fix bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py
 
 # Run the bot with auto-restart on *.py changes (dev only; never with `up`)
 bot-watch:
@@ -87,23 +86,17 @@ bot-watch:
 up:
     ./startup
 
-# Stop everything the stack started
+# Stop the background stack and its Compose containers. Keep the Redis volume.
 stop:
     ./kill
 
-# Restart the full stack. Returns immediately — it does NOT tail logs (the
-# old `tail -f` made `just restart` look hung; follow with `just up-logs`).
-restart: stop && up
-    @echo "stack restarted. follow with: just up-logs"
+# Restart the app processes while Redis and Whisper keep running.
+restart:
+    ./restart --apps-only
 
-# Sanity check the stack: redis, whisper server, model file
+# Check the local services, model, and client processes.
 @check:
-    @echo -n "redis:     "; poetry run python -c "from bot.redis_client import redis_client; print('OK' if redis_client.ping() else 'FAIL')" 2>/dev/null || echo "FAIL"
-    @echo -n "whisper :  "; curl -s -o /dev/null --max-time 2 http://127.0.0.1:9191/ && echo "OK (:9191)" || echo "FAIL (:9191)"
-    @echo -n "model:     "; test -f {{whisper_model}} && echo "OK" || echo "MISSING (run: just model)"
-    @echo -n "bot proc:  "; pgrep -af "[d]erfbot.py" > /dev/null && echo "running" || echo "not running"
-    @echo -n "worker:    "; pgrep -af "[w]hisper_worker.py" > /dev/null && echo "running" || echo "not running"
-    @echo -n "api:       "; curl -s -o /dev/null --max-time 2 http://127.0.0.1:8100/api/health && echo "OK (:8100)" || echo "FAIL (:8100)"
+    poetry run python -m scripts.check_stack
 
 # Tail the bot log
 logs:

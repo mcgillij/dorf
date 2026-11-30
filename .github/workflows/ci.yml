@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+env:
+  POETRY_VERSION: "2.2.1"
+
 jobs:
   lint-test:
     runs-on: ubuntu-latest
@@ -15,21 +18,23 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version-file: .python-version
 
       # GitHub only reads .github/workflows at the repo root — this workflow
       # previously lived under client/ and never ran. It needs the project's
       # real dependencies (tests import bot.audio_capture -> discord.py,
       # discord-ext-voice-recv, pydub), not just ruff+pytest.
-      - name: Install poetry
-        run: pipx install poetry
+      - name: Install Poetry
+        run: python -m pip install "poetry==$POETRY_VERSION"
+
+      - name: Check lockfile
+        run: poetry check --lock
 
       - name: Cache poetry
         uses: actions/cache@v4
         with:
           path: ~/.cache/pypoetry
-          key: poetry-${{ runner.os }}-${{ hashFiles('client/poetry.lock') }}
-          restore-keys: poetry-${{ runner.os }}-
+          key: poetry-${{ runner.os }}-${{ env.POETRY_VERSION }}-${{ hashFiles('.python-version', 'client/poetry.lock') }}
 
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y portaudio19-dev
@@ -38,7 +43,7 @@ jobs:
         run: poetry install --no-interaction
 
       - name: Lint
-        run: poetry run ruff check bot/ whisper_worker.py derfbot.py tests/
+        run: poetry run ruff check bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py
 
       - name: Tests
         run: poetry run python -m pytest tests/ -q
@@ -60,16 +65,44 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
-      - name: Install poetry
-        run: pipx install poetry
+          python-version-file: .python-version
+      - name: Install Poetry
+        run: python -m pip install "poetry==$POETRY_VERSION"
+      - name: Check lockfile
+        run: poetry check --lock
       - name: Cache poetry
         uses: actions/cache@v4
         with:
           path: ~/.cache/pypoetry
-          key: poetry-api-${{ runner.os }}-${{ hashFiles('api/poetry.lock') }}
-          restore-keys: poetry-api-${{ runner.os }}-
+          key: poetry-api-${{ runner.os }}-${{ env.POETRY_VERSION }}-${{ hashFiles('.python-version', 'api/poetry.lock') }}
       - name: Install dependencies
         run: poetry install --no-interaction
       - name: Contract tests
         run: poetry run python -m pytest tests/ -q
+
+  godot-smoke:
+    runs-on: ubuntu-latest
+    env:
+      GODOT_VERSION: "4.7.2"
+      GODOT_SHA256: cadd3204e728a35d3f13adb7fd0d7902636b79f6b95c40c265eb73b6c35329e4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Godot
+        run: |
+          archive="Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/$archive" \
+            "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable/$archive"
+          printf '%s  %s\n' "$GODOT_SHA256" "$RUNNER_TEMP/$archive" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP/godot"
+      - name: Import project and run the main scene
+        run: |
+          set -o pipefail
+          export XDG_DATA_HOME="$RUNNER_TEMP/godot-data"
+          # On a clean runner the editor profiler checks its storage before the game creates it.
+          mkdir -p "$XDG_DATA_HOME/godot/app_userdata/DORF/objectdb_snapshots"
+          godot="$RUNNER_TEMP/godot/Godot_v${GODOT_VERSION}-stable_linux.x86_64"
+          "$godot" --headless --path . --import 2>&1 | tee "$RUNNER_TEMP/godot-import.log"
+          "$godot" --headless --path . --quit-after 5 2>&1 | tee "$RUNNER_TEMP/godot-run.log"
+          if grep -Eq '^(SCRIPT ERROR|ERROR):' "$RUNNER_TEMP/godot-import.log" "$RUNNER_TEMP/godot-run.log"; then
+            exit 1
+          fi

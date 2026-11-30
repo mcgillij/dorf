@@ -30,6 +30,9 @@ class _FakeRedis:
     def get(self, name):
         return self._data.get(name)
 
+    def getdel(self, name):
+        return self._data.pop(name, None)
+
     def delete(self, *names):
         for name in names:
             self._data.pop(name, None)

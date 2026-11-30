@@ -11,6 +11,8 @@ import fnmatch
 import aiohttp
 from bot.db import SQLiteDB, ensure_sqlite_pragmas, sweep_voice_responses
 from bot.redis_client import redis_client
+from bot.config import GUILD_ID, VOICE_CHANNEL_ID
+from bot.voice_jobs import VoiceRoom
 from bot.constants import (
     WHISPER_QUEUE,
     WHISPER_INFLIGHT_QUEUE,
@@ -22,17 +24,52 @@ from bot.constants import (
 )
 
 logger = logging.getLogger(__name__)
+VOICE_ROOM = VoiceRoom.from_payload({"guild_id": GUILD_ID, "channel_id": VOICE_CHANNEL_ID})
 
-# Atomically move a job from the inflight list back onto the main queue,
-# replacing it with an updated payload (bumped attempt counter). Doing
-# LPUSH+LREM separately left a duplicated job in both lists if the worker
-# died between the two calls.
-_RETRY_MOVE_LUA = """
-if redis.call('LREM', KEYS[1], 1, ARGV[1]) == 1 then
-  return redis.call('LPUSH', KEYS[2], ARGV[2])
-end
-return 0
+# Queue writes are fenced by the worker lease. Push before removing the source
+# so an invalid destination key cannot lose the job even if the script errors.
+_MOVE_JOB_LUA = """
+if redis.call('GET', KEYS[3]) ~= ARGV[3] then return -1 end
+if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
+redis.call('LPUSH', KEYS[2], ARGV[2])
+redis.call('LREM', KEYS[1], 1, ARGV[1])
+return 1
 """
+
+_ACK_JOB_LUA = """
+if redis.call('GET', KEYS[2]) ~= ARGV[2] then return -1 end
+return redis.call('LREM', KEYS[1], 1, ARGV[1])
+"""
+
+_REAP_JOB_LUA = """
+if redis.call('GET', KEYS[3]) ~= ARGV[1] then return -1 end
+return redis.call('RPOPLPUSH', KEYS[1], KEYS[2])
+"""
+
+_PREPARE_DISPATCH_LUA = """
+if redis.call('GET', KEYS[2]) ~= ARGV[3] then return false end
+local pending = redis.call('GET', KEYS[1])
+if pending then return pending end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+return ARGV[1]
+"""
+
+_DISPATCH_LUA = """
+if redis.call('GET', KEYS[6]) ~= ARGV[6] then return -1 end
+local dispatched = redis.call('EXISTS', KEYS[3])
+if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 2 * dispatched end
+if dispatched == 0 then
+    redis.call('LPUSH', KEYS[2], ARGV[2])
+    redis.call('SET', KEYS[3], '1', 'EX', ARGV[5])
+    redis.call('SET', KEYS[5], ARGV[3], 'EX', ARGV[4])
+end
+redis.call('LREM', KEYS[1], 1, ARGV[1])
+redis.call('DEL', KEYS[4])
+return 1 + dispatched
+"""
+
+# Outlive normal retries and cover a full day of captured audio by default.
+_DISPATCH_TTL_S = 24 * 60 * 60
 
 # Singleton lock: only one worker may consume whisper_queue. A second
 # worker's reaper would steal in-flight jobs from the live one and produce
@@ -51,6 +88,31 @@ if redis.call('GET', KEYS[1]) == ARGV[1] then
 end
 return 0
 """
+
+_LOCK_RELEASE_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+class WorkerLeaseLost(Exception):
+    pass
+
+
+class WhisperRequestError(Exception):
+    pass
+
+
+async def _finish_redis_call_on_cancel(function, *args, **kwargs):
+    """Wait for a thread that can acquire the lease or take a job before releasing it."""
+    command = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(command)
+    except asyncio.CancelledError:
+        await asyncio.gather(command, return_exceptions=True)
+        raise
 
 
 def _remove_audio(audio_path: str | None) -> None:
@@ -83,9 +145,59 @@ def _ensure_logging_configured() -> None:
     )
 
 
-bot_name_pattern = re.compile(r"\b(bot|derf|derfbot|dorf|dwarf)\b", re.IGNORECASE)
-nic_bot_name_pattern = re.compile(r"\b(nic|nick|nicole|nikky|nik)\b", re.IGNORECASE)
-stop_pattern = re.compile(r"\b(stop|shut\s*-?\s*up|shutup)\b", re.IGNORECASE)
+_DERF_NAMES = r"derf|derfbot|dorf|dwarf"
+_NIC_NAMES = r"nic|nick|nicole|nikky|nik"
+_BOT_NAMES = rf"\b(?:(?P<derf>{_DERF_NAMES})|(?P<nic>{_NIC_NAMES}))\b"
+_NAME_PATTERN = re.compile(_BOT_NAMES, re.IGNORECASE)
+_ADDRESS_PATTERN = re.compile(rf"(?:^|[.!?]\s+|\bhey\s+){_BOT_NAMES}", re.IGNORECASE)
+_GENERIC_BOT_PATTERN = re.compile(r"\bbot\b", re.IGNORECASE)
+_STOP_ADDRESSEE = rf"(?:{_DERF_NAMES}|{_NIC_NAMES}|bot)"
+_STOP_COMMAND = re.compile(
+    rf"(?:hey )?(?:(?P<leading>{_STOP_ADDRESSEE}) )?"
+    r"(?:(?:can|could|would) you )?(?:please )?"
+    r"(?:stop(?: (?:talking|speaking|it))?|shut ?up)"
+    rf"(?: (?P<trailing>{_STOP_ADDRESSEE}))?(?: please)?",
+    re.IGNORECASE,
+)
+
+
+def _addressed_persona(text: str) -> str | None:
+    # A single recording can contain several wake phrases. Use the last
+    # direct address and ignore other names mentioned inside the request.
+    persona = None
+    for address in _ADDRESS_PATTERN.finditer(text):
+        persona = address.lastgroup
+    if persona is not None:
+        return persona
+    if name := _NAME_PATTERN.search(text):
+        return name.lastgroup
+    if _GENERIC_BOT_PATTERN.search(text):
+        return "derf"
+    return None
+
+
+def _is_stop_command(text: str) -> bool:
+    match = _STOP_COMMAND.fullmatch(" ".join(re.findall(r"\w+", text)))
+    return match is not None and not (match["leading"] and match["trailing"])
+
+
+def _prepare_dispatch(room, trace_id, user_id, persona, text, captured_at_us, *, is_stop):
+    payload = {
+        "message": text,
+        "trace_id": trace_id,
+        "user_id": user_id,
+        "guild_id": room.guild_id,
+        "channel_id": room.channel_id,
+    }
+    if is_stop:
+        payload.update(action="stop", target=persona, stopped_at_us=captured_at_us)
+        queue = VOICE_CONTROL_DERF_QUEUE if persona == "derf" else VOICE_CONTROL_NIC_QUEUE
+    else:
+        unique_id = uuid.uuid5(uuid.NAMESPACE_URL, f"dorf:voice-response:{trace_id}").hex
+        payload.update(unique_id=unique_id, started_at_us=captured_at_us)
+        queue = VOICE_RESPONSE_QUEUE if persona == "derf" else VOICE_NIC_RESPONSE_QUEUE
+    return queue, payload, persona
+
 
 # Initialize the database
 db = SQLiteDB()
@@ -120,13 +232,17 @@ class WhisperClient:
                     elapsed_ms = int((time.perf_counter() - started) * 1000)
                     if response.status == 200:
                         json_response = await response.json()
-                        text = json_response.get("text", "")
+                        text = (
+                            json_response.get("text") if isinstance(json_response, dict) else None
+                        )
+                        if not isinstance(text, str):
+                            raise WhisperRequestError("invalid_response")
                         logger.info(
                             "whisper.http_ok trace_id=%s status=%s elapsed_ms=%s text_len=%s",
                             trace_id,
                             response.status,
                             elapsed_ms,
-                            len(text or ""),
+                            len(text),
                         )
                         return text
 
@@ -138,13 +254,15 @@ class WhisperClient:
                         elapsed_ms,
                         (body[:500] + "…") if len(body) > 500 else body,
                     )
-                    return ""
-        except asyncio.TimeoutError:
+                    raise WhisperRequestError(f"http_{response.status}")
+        except asyncio.TimeoutError as error:
             logger.warning("whisper.timeout trace_id=%s", trace_id)
-            return ""
-        except Exception as e:
-            logger.exception("whisper.exception trace_id=%s error=%s", trace_id, e)
-            return ""
+            raise WhisperRequestError("timeout") from error
+        except (aiohttp.ContentTypeError, ValueError) as error:
+            raise WhisperRequestError("invalid_response") from error
+        except aiohttp.ClientError as error:
+            logger.warning("whisper.connection_error trace_id=%s error=%s", trace_id, error)
+            raise WhisperRequestError("connection_error") from error
 
 
 def _wav_info(path: str) -> dict:
@@ -173,21 +291,19 @@ class WhisperWorker:
         self._retry_backoff_s = float(os.getenv("WHISPER_RETRY_BACKOFF_S", "1.0"))
         # How long a follow-up stays with the bot that answered the last
         # wake-word turn, without needing the wake word again.
-        self._session_ttl_s = int(os.getenv("VOICE_SESSION_TTL_S", "60"))
+        self._session_ttl_s = max(1, int(os.getenv("VOICE_SESSION_TTL_S", "60")))
         # A job stuck in inflight longer than this is considered stranded
         # (requeued by the idle reaper). Must exceed the whisper HTTP timeout.
         self._lease_s = int(os.getenv("WHISPER_LEASE_S", "120"))
-        # Retention for captured utterance wavs: only the success paths in
-        # process_audio delete a job's wav, so everything older than this is
-        # swept hourly (see sweep_old_audio) to bound disk usage.
+        # The hourly sweep removes old WAVs left by failed or abandoned jobs.
         self._audio_root = os.getenv("USER_AUDIO_DIR", "user_audio")
         self._retention_hours = float(
             os.getenv("USER_AUDIO_RETENTION_HOURS", "24")
         )
-        self._lock_token = f"{os.getpid()}-{int(time.time())}"
+        self._lock_token = uuid.uuid4().hex
 
     async def _acquire_singleton_lock(self) -> None:
-        acquired = await asyncio.to_thread(
+        acquired = await _finish_redis_call_on_cancel(
             redis_client.set,
             _WORKER_LOCK_KEY,
             self._lock_token,
@@ -213,6 +329,11 @@ class WhisperWorker:
         )
         return bool(renewed)
 
+    async def _release_singleton_lock(self) -> None:
+        await asyncio.to_thread(
+            redis_client.eval, _LOCK_RELEASE_LUA, 1, _WORKER_LOCK_KEY, self._lock_token
+        )
+
     async def _requeue_stranded_inflight(self) -> int:
         """Move jobs stranded in the inflight list back to the main queue.
 
@@ -222,8 +343,16 @@ class WhisperWorker:
         moved = 0
         while True:
             raw = await asyncio.to_thread(
-                redis_client.rpoplpush, WHISPER_INFLIGHT_QUEUE, WHISPER_QUEUE
+                redis_client.eval,
+                _REAP_JOB_LUA,
+                3,
+                WHISPER_INFLIGHT_QUEUE,
+                WHISPER_QUEUE,
+                _WORKER_LOCK_KEY,
+                self._lock_token,
             )
+            if raw == -1:
+                raise WorkerLeaseLost
             if not raw:
                 break
             moved += 1
@@ -317,7 +446,8 @@ class WhisperWorker:
         await self._acquire_singleton_lock()
         # Refresh immediately: the acquire TTL clock is already running and
         # the first loop iteration may block for the full brpoplpush timeout.
-        await self._refresh_singleton_lock()
+        if not await self._refresh_singleton_lock():
+            raise WorkerLeaseLost
         await self._requeue_stranded_inflight()
         try:
             qlen = await asyncio.to_thread(redis_client.llen, WHISPER_QUEUE)
@@ -335,20 +465,20 @@ class WhisperWorker:
         timeout = aiohttp.ClientTimeout(total=60)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             whisper_client = WhisperClient(session, url=self._whisper_url)
-            last_job_time = 0.0
+            last_job_time = time.time()
             last_idle_log = 0.0
             last_sweep = 0.0
             last_lock_refresh = 0.0
             last_reap = 0.0
             while True:
-                raw_value = None
+                raw_value = path_info = None
                 try:
                     # Use an inflight list so jobs are not silently lost if the worker
                     # crashes or Whisper errors out. 10s block: the idle branch
                     # (lock refresh, sweep, reap) must run far more often than
                     # the lock TTL — a 30s block raced the 30s TTL and starved
                     # the refresh on every quiet period.
-                    raw_value = await asyncio.to_thread(
+                    raw_value = await _finish_redis_call_on_cancel(
                         redis_client.brpoplpush,
                         WHISPER_QUEUE,
                         WHISPER_INFLIGHT_QUEUE,
@@ -369,34 +499,9 @@ class WhisperWorker:
                         # Idle reaper: we hold no job (we're in the idle branch)
                         # and the singleton lock guarantees no other live worker,
                         # so anything sitting in inflight is stranded. Requeue it.
-                        if (
-                            last_job_time
-                            and now - last_job_time > self._lease_s
-                            and now - last_reap > self._lease_s
-                        ):
-                            try:
-                                inflight_len = await asyncio.to_thread(
-                                    redis_client.llen, WHISPER_INFLIGHT_QUEUE
-                                )
-                            except Exception:
-                                inflight_len = 0
-                            if inflight_len:
-                                last_reap = now
-                                moved = 0
-                                while True:
-                                    raw = await asyncio.to_thread(
-                                        redis_client.rpoplpush,
-                                        WHISPER_INFLIGHT_QUEUE,
-                                        WHISPER_QUEUE,
-                                    )
-                                    if not raw:
-                                        break
-                                    moved += 1
-                                if moved:
-                                    logger.warning(
-                                        "whisper.inflight_reaped_idle moved=%s",
-                                        moved,
-                                    )
+                        if now - max(last_job_time, last_reap) > self._lease_s:
+                            last_reap = now
+                            await self._requeue_stranded_inflight()
                         # Heartbeat: show queue length periodically when idle.
                         if now - last_idle_log >= 30.0:
                             try:
@@ -461,12 +566,10 @@ class WhisperWorker:
                     )
 
                     last_job_time = time.time()
-                    # Refresh the singleton lock before processing: a long
-                    # whisper call must not outlive the 30s lock TTL.
+                    # Refresh the lease before starting the transcription request.
                     if not await self._refresh_singleton_lock():
                         logger.error(
-                            "whisper.singleton_lock_lost — another worker took "
-                            "over; exiting."
+                            "whisper.singleton_lock_lost — another worker took over; exiting."
                         )
                         return
 
@@ -476,361 +579,213 @@ class WhisperWorker:
                         logger.warning(
                             "whisper.bad_json error=%s raw=%s",
                             e,
-                            (
-                                (raw_value[:500] + "…")
-                                if len(raw_value) > 500
-                                else raw_value
-                            ),
+                            ((raw_value[:500] + "…") if len(raw_value) > 500 else raw_value),
                         )
                         # Drop poison pill from inflight.
-                        await asyncio.to_thread(
-                            redis_client.lrem, WHISPER_INFLIGHT_QUEUE, 1, raw_value
-                        )
+                        await self._ack_job(raw_value)
                         continue
 
-                    user_id = path_info.get("user_id")
-                    audio_path = path_info.get("audio_path")
-                    trace_id = path_info.get("trace_id")
-                    guild_id = path_info.get("guild_id")
-                    channel_id = path_info.get("channel_id")
-                    attempt = int(path_info.get("attempt", 1) or 1)
-
-                    if not user_id or not audio_path:
-                        logger.info(
-                            "No valid user_id or audio_path in the received data."
-                        )
-                        await asyncio.to_thread(
-                            redis_client.lrem, WHISPER_INFLIGHT_QUEUE, 1, raw_value
-                        )
+                    if not isinstance(path_info, dict):
+                        logger.warning("whisper.invalid_job_payload")
+                        await self._ack_job(raw_value)
                         continue
-
-                    exists = os.path.exists(audio_path)
-                    size_bytes = os.path.getsize(audio_path) if exists else 0
-                    wav_meta = (
-                        await asyncio.to_thread(_wav_info, audio_path) if exists else {}
+                    await self._process_job(whisper_client, raw_value, path_info)
+                except WorkerLeaseLost:
+                    logger.warning(
+                        "whisper.singleton_lock_lost; leaving in-flight job for recovery"
                     )
-
-                    logger.info(
-                        "whisper.job trace_id=%s user_id=%s guild_id=%s channel_id=%s path=%s exists=%s size_bytes=%s wav=%s",
-                        trace_id,
-                        user_id,
-                        guild_id,
-                        channel_id,
-                        audio_path,
-                        exists,
-                        size_bytes,
-                        wav_meta,
-                    )
-
-                    if not exists:
-                        logger.warning(
-                            "whisper.missing_audio trace_id=%s path=%s",
-                            trace_id,
-                            audio_path,
-                        )
-                        await asyncio.to_thread(
-                            redis_client.lrem, WHISPER_INFLIGHT_QUEUE, 1, raw_value
-                        )
-                        continue
-
-                    text_response = await whisper_client.get_text(
-                        audio_path, trace_id=trace_id
-                    )
-                    if not text_response:
-                        logger.info(
-                            "whisper.empty_response trace_id=%s attempt=%s max_attempts=%s",
-                            trace_id,
-                            attempt,
-                            self._max_attempts,
-                        )
-                        # Retry a few times; Whisper being down or busy should not permanently drop audio.
-                        if attempt < self._max_attempts:
-                            path_info["attempt"] = attempt + 1
-                            path_info["last_error"] = "empty_response"
-                            # Atomically move inflight → queue so a crash
-                            # between the two steps can't duplicate the job.
-                            # ARGV[1] is the original payload to remove,
-                            # ARGV[2] the updated one to push.
-                            await asyncio.to_thread(
-                                redis_client.eval,
-                                _RETRY_MOVE_LUA,
-                                2,
-                                WHISPER_INFLIGHT_QUEUE,
-                                WHISPER_QUEUE,
-                                raw_value,
-                                json.dumps(path_info),
-                            )
-                            await asyncio.sleep(self._retry_backoff_s)
-                            continue
-
-                        # Dead-letter after max retries; keep audio on disk for postmortem.
-                        path_info["attempt"] = attempt
-                        path_info["dead_reason"] = "empty_response"
-                        await asyncio.to_thread(
-                            redis_client.lpush,
-                            WHISPER_DEAD_QUEUE,
-                            json.dumps(path_info),
-                        )
-                        await asyncio.to_thread(
-                            redis_client.lrem, WHISPER_INFLIGHT_QUEUE, 1, raw_value
-                        )
-                        continue
-
-                    text_response = text_response.strip()
-                    preview = (
-                        (text_response[:200] + "…")
-                        if len(text_response) > 200
-                        else text_response
-                    )
-                    logger.info(
-                        "whisper.transcript trace_id=%s text_len=%s preview=%s",
-                        trace_id,
-                        len(text_response),
-                        preview,
-                    )
-
-                    # Route by wake word first. A transcript must be addressed to a
-                    # bot before anything else (including stop commands) happens.
-                    if bot_name_pattern.search(text_response):
-                        routed = "derf"
-                    elif nic_bot_name_pattern.search(text_response):
-                        routed = "nic"
-                    else:
-                        # Session continuation: follow-ups addressed to nobody keep
-                        # going to the bot that answered the previous wake-word turn.
-                        routed = await asyncio.to_thread(
-                            redis_client.get, f"voice_session:{user_id}"
-                        )
-                        if routed not in ("derf", "nic"):
-                            logger.info(
-                                "whisper.unrouted trace_id=%s reason=no_bot_name preview=%s",
-                                trace_id,
-                                preview,
-                            )
-                            # Keep audio file if we didn't route it.
-                            await asyncio.to_thread(
-                                redis_client.lrem, WHISPER_INFLIGHT_QUEUE, 1, raw_value
-                            )
-                            continue
-                        logger.info(
-                            "whisper.session_continue trace_id=%s user_id=%s bot=%s",
-                            trace_id,
-                            user_id,
-                            routed,
-                        )
-
-                    # Start/refresh the conversation session either way, so the
-                    # next nameless follow-up keeps talking to the same bot.
-                    await asyncio.to_thread(
-                        redis_client.set,
-                        f"voice_session:{user_id}",
-                        routed,
-                        ex=self._session_ttl_s,
-                    )
-
-                    # Voice control: stop/shut-up only counts when addressed to a bot,
-                    # so ordinary speech containing "stop" can't kill the pipeline.
-                    # The stop phrase must be (nearly) the whole utterance — a
-                    # substring match hijacked legitimate questions like
-                    # "when does the bus stop arriving?".
-                    _stop_is_question = (
-                        len(text_response) > 25
-                        and not stop_pattern.fullmatch(text_response.strip())
-                    )
-                    if stop_pattern.search(text_response) and not _stop_is_question:
-                        # Duplicate suppression: a requeued copy of this job
-                        # must not fire a second stop.
-                        if trace_id:
-                            claimed = await asyncio.to_thread(
-                                redis_client.set,
-                                f"voice_done:{trace_id}",
-                                "1",
-                                nx=True,
-                                ex=3600,
-                            )
-                            if not claimed:
-                                logger.warning(
-                                    "whisper.duplicate_suppressed trace_id=%s (stop path)",
-                                    trace_id,
-                                )
-                                await asyncio.to_thread(
-                                    redis_client.lrem,
-                                    WHISPER_INFLIGHT_QUEUE,
-                                    1,
-                                    raw_value,
-                                )
-                                _remove_audio(audio_path)
-                                continue
-                        control_payload = {
-                            "action": "stop",
-                            "target": routed,
-                            "trace_id": trace_id,
-                            "guild_id": guild_id,
-                            "channel_id": channel_id,
-                            "user_id": user_id,
-                            "message": text_response,
-                        }
-                        control_queue = (
-                            VOICE_CONTROL_DERF_QUEUE
-                            if routed == "derf"
-                            else VOICE_CONTROL_NIC_QUEUE
-                        )
-                        await asyncio.to_thread(
-                            redis_client.lpush,
-                            control_queue,
-                            json.dumps(control_payload),
-                        )
-                        logger.info(
-                            "whisper.control_enqueued trace_id=%s action=stop target=%s queue=%s",
-                            trace_id,
-                            routed,
-                            control_queue,
-                        )
-                        # Clean up audio + inflight; no DB insert or LLM routing.
-                        _remove_audio(audio_path)
-                        await asyncio.to_thread(
-                            redis_client.lrem, WHISPER_INFLIGHT_QUEUE, 1, raw_value
-                        )
-                        continue
-
-                    # --- Idempotency claim (normal path) ---
-                    # Requeues (crash recovery, idle reaper) must never produce
-                    # a second transcript/response for the same trace_id — this
-                    # was a concrete double-speech root cause.
-                    if trace_id:
-                        claimed = await asyncio.to_thread(
-                            redis_client.set,
-                            f"voice_done:{trace_id}",
-                            "1",
-                            nx=True,
-                            ex=3600,
-                        )
-                        if not claimed:
-                            logger.warning(
-                                "whisper.duplicate_suppressed trace_id=%s", trace_id
-                            )
-                            await asyncio.to_thread(
-                                redis_client.lrem, WHISPER_INFLIGHT_QUEUE, 1, raw_value
-                            )
-                            _remove_audio(audio_path)
-                            continue
-
-                    # --- Ack BEFORE side effects ---
-                    # Once acked, a crash can lose the job (rare, at-most-once)
-                    # but must not duplicate it on the next startup requeue.
-                    await asyncio.to_thread(
-                        redis_client.lrem, WHISPER_INFLIGHT_QUEUE, 1, raw_value
-                    )
-                    try:
-                        await asyncio.to_thread(db.insert_entry, user_id, text_response)
-
-                        payload = {
-                            # uuid4: randint IDs collide (1-in-900k), and a collision
-                            # cross-wires TTS temp paths and summarizer keys.
-                            "unique_id": uuid.uuid4().hex,
-                            "message": text_response,
-                        }
-                        # Carry metadata forward for multi-guild routing later.
-                        if trace_id:
-                            payload["trace_id"] = trace_id
-                        if guild_id:
-                            payload["guild_id"] = guild_id
-                        if channel_id:
-                            payload["channel_id"] = channel_id
-                        payload["user_id"] = user_id
-
-                        response_queue = (
-                            VOICE_RESPONSE_QUEUE
-                            if routed == "derf"
-                            else VOICE_NIC_RESPONSE_QUEUE
-                        )
-                        await asyncio.to_thread(
-                            redis_client.lpush, response_queue, json.dumps(payload)
-                        )
-                        logger.info(
-                            "whisper.routed trace_id=%s queue=%s",
-                            trace_id,
-                            response_queue,
-                        )
-                    except Exception:
-                        # Side effects may be partially done; release the claim
-                        # and requeue (job already acked, so plain LPUSH) so the
-                        # next attempt retries cleanly. The fresh claim next
-                        # attempt is what keeps this at-least-once without dupes.
-                        logger.exception(
-                            "whisper.dispatch_failed trace_id=%s", trace_id
-                        )
-                        if trace_id:
-                            await asyncio.to_thread(
-                                redis_client.delete, f"voice_done:{trace_id}"
-                            )
-                        if attempt < self._max_attempts:
-                            path_info["attempt"] = attempt + 1
-                            path_info["last_error"] = "dispatch_failed"
-                            await asyncio.to_thread(
-                                redis_client.lpush, WHISPER_QUEUE, json.dumps(path_info)
-                            )
-                        else:
-                            path_info["attempt"] = attempt
-                            path_info["dead_reason"] = "dispatch_failed"
-                            await asyncio.to_thread(
-                                redis_client.lpush,
-                                WHISPER_DEAD_QUEUE,
-                                json.dumps(path_info),
-                            )
-                        continue
-                    _remove_audio(audio_path)
-
-                except Exception as e:
-                    # Requeue-or-dead-letter the job we were holding so it
-                    # doesn't strand in inflight until restart (the old
-                    # behaviour silently dropped the user's utterance). The
-                    # idempotency claim token, if set, suppresses duplicates.
-                    logger.exception("whisper.loop_exception error=%s", e)
-                    if raw_value is not None:
+                    return
+                except Exception:
+                    logger.exception("whisper.job_failed")
+                    if raw_value is not None and isinstance(path_info, dict):
                         try:
-                            path_info = json.loads(raw_value)
-                            attempt = int(path_info.get("attempt", 1) or 1)
-                            if attempt < self._max_attempts:
-                                path_info["attempt"] = attempt + 1
-                                path_info["last_error"] = f"loop_exception: {e}"
-                                moved = await asyncio.to_thread(
-                                    redis_client.eval,
-                                    _RETRY_MOVE_LUA,
-                                    2,
-                                    WHISPER_INFLIGHT_QUEUE,
-                                    WHISPER_QUEUE,
-                                    raw_value,
-                                    json.dumps(path_info),
-                                )
-                                if not moved:
-                                    # Job wasn't in inflight (e.g. already
-                                    # acked); plain requeue.
-                                    await asyncio.to_thread(
-                                        redis_client.lpush,
-                                        WHISPER_QUEUE,
-                                        json.dumps(path_info),
-                                    )
-                            else:
-                                path_info["attempt"] = attempt
-                                path_info["dead_reason"] = "loop_exception"
-                                await asyncio.to_thread(
-                                    redis_client.lpush,
-                                    WHISPER_DEAD_QUEUE,
-                                    json.dumps(path_info),
-                                )
-                                await asyncio.to_thread(
-                                    redis_client.lrem,
-                                    WHISPER_INFLIGHT_QUEUE,
-                                    1,
-                                    raw_value,
-                                )
+                            await self._retry_job(raw_value, path_info, "processing_failed")
+                        except WorkerLeaseLost:
+                            logger.warning(
+                                "whisper.singleton_lock_lost; leaving in-flight job for recovery"
+                            )
+                            return
                         except Exception:
                             logger.exception(
-                                "whisper.requeue_after_error_failed — job may be "
-                                "stranded until the idle reaper runs"
+                                "whisper.retry_failed; in-flight job remains recoverable"
                             )
                     await asyncio.sleep(0.25)
+
+    async def _ack_job(self, raw_value) -> bool:
+        result = await asyncio.to_thread(
+            redis_client.eval,
+            _ACK_JOB_LUA,
+            2,
+            WHISPER_INFLIGHT_QUEUE,
+            _WORKER_LOCK_KEY,
+            raw_value,
+            self._lock_token,
+        )
+        if result == -1:
+            raise WorkerLeaseLost
+        return bool(result)
+
+    async def _discard_audio(self, raw_value, audio_path: str) -> None:
+        if await self._ack_job(raw_value):
+            _remove_audio(audio_path)
+
+    async def _retry_job(self, raw_value, path_info, reason):
+        attempt = int(path_info.get("attempt", 1) or 1)
+        if attempt < self._max_attempts:
+            destination = WHISPER_QUEUE
+            updated = {**path_info, "attempt": attempt + 1, "last_error": reason}
+        else:
+            destination = WHISPER_DEAD_QUEUE
+            updated = {**path_info, "attempt": attempt, "dead_reason": reason}
+
+        moved = await asyncio.to_thread(
+            redis_client.eval,
+            _MOVE_JOB_LUA,
+            3,
+            WHISPER_INFLIGHT_QUEUE,
+            destination,
+            _WORKER_LOCK_KEY,
+            raw_value,
+            json.dumps(updated),
+            self._lock_token,
+        )
+        if moved == -1:
+            raise WorkerLeaseLost
+        if moved:
+            logger.warning(
+                "whisper.job_moved trace_id=%s attempt=%s destination=%s reason=%s",
+                path_info.get("trace_id"),
+                attempt,
+                destination,
+                reason,
+            )
+
+    async def _process_job(self, whisper_client, raw_value, path_info):
+        audio_path = path_info.get("audio_path")
+        user_id = path_info.get("user_id")
+        room = VoiceRoom.from_payload(path_info, fallback=VOICE_ROOM)
+        if (
+            not user_id
+            or not isinstance(audio_path, str)
+            or not audio_path
+            or room is None
+            or room != VOICE_ROOM
+        ):
+            logger.info("whisper.invalid_job trace_id=%s room=%s", path_info.get("trace_id"), room)
+            if await self._ack_job(raw_value) and user_id and isinstance(audio_path, str):
+                _remove_audio(audio_path)
+            return
+
+        trace_id = (
+            path_info.get("trace_id")
+            or uuid.uuid5(uuid.NAMESPACE_URL, f"dorf:voice-audio:{audio_path}").hex
+        )
+        pending_key = f"voice_dispatch_pending:{trace_id}"
+        done_key = f"voice_dispatched:{trace_id}"
+        session_key = f"voice_session:{room.guild_id}:{room.channel_id}:{user_id}"
+        pending, done = await asyncio.to_thread(redis_client.mget, [pending_key, done_key])
+        if done is not None:
+            # A replay of an already committed job can arrive without its WAV.
+            await self._discard_audio(raw_value, audio_path)
+            logger.info("whisper.duplicate_suppressed trace_id=%s", trace_id)
+            return
+
+        if pending is None:
+            try:
+                audio_stat = os.stat(audio_path)
+            except FileNotFoundError:
+                logger.warning("whisper.missing_audio trace_id=%s path=%s", trace_id, audio_path)
+                await self._ack_job(raw_value)
+                return
+
+            wav_meta = await asyncio.to_thread(_wav_info, audio_path)
+            logger.info(
+                "whisper.job trace_id=%s user_id=%s room=%s path=%s size_bytes=%s wav=%s",
+                trace_id,
+                user_id,
+                room,
+                audio_path,
+                audio_stat.st_size,
+                wav_meta,
+            )
+            try:
+                text = (await whisper_client.get_text(audio_path, trace_id=trace_id)).strip()
+            except WhisperRequestError as error:
+                await self._retry_job(raw_value, path_info, str(error))
+                await asyncio.sleep(self._retry_backoff_s)
+                return
+            if not text:
+                logger.info("whisper.no_speech trace_id=%s", trace_id)
+                await self._discard_audio(raw_value, audio_path)
+                return
+
+            is_stop = _is_stop_command(text)
+            playing_persona = path_info.get("playing_persona")
+            if playing_persona in ("derf", "nic") and not is_stop:
+                logger.info("whisper.playback_audio_ignored trace_id=%s", trace_id)
+                await self._discard_audio(raw_value, audio_path)
+                return
+
+            persona = _addressed_persona(text)
+            if persona is None and playing_persona in ("derf", "nic"):
+                persona = playing_persona
+            if persona is None:
+                persona = await asyncio.to_thread(redis_client.get, session_key)
+            if persona not in ("derf", "nic"):
+                logger.info("whisper.unrouted trace_id=%s reason=no_bot_name", trace_id)
+                await self._discard_audio(raw_value, audio_path)
+                return
+
+            # Older queue payloads did not carry capture time. WAV mtime gives
+            # them a stable cutoff across retries instead of using replay time.
+            captured_at_us = path_info.get("captured_at_us") or audio_stat.st_mtime_ns // 1_000
+            dispatch = _prepare_dispatch(
+                room, trace_id, user_id, persona, text, captured_at_us, is_stop=is_stop
+            )
+            pending = await asyncio.to_thread(
+                redis_client.eval,
+                _PREPARE_DISPATCH_LUA,
+                2,
+                pending_key,
+                _WORKER_LOCK_KEY,
+                json.dumps(dispatch),
+                _DISPATCH_TTL_S,
+                self._lock_token,
+            )
+            if not pending:
+                raise WorkerLeaseLost
+
+        queue, payload, persona = json.loads(pending)
+        if queue in (VOICE_RESPONSE_QUEUE, VOICE_NIC_RESPONSE_QUEUE):
+            await asyncio.to_thread(db.insert_entry, user_id, payload["message"], trace_id=trace_id)
+
+        result = await asyncio.to_thread(
+            redis_client.eval,
+            _DISPATCH_LUA,
+            6,
+            WHISPER_INFLIGHT_QUEUE,
+            queue,
+            done_key,
+            pending_key,
+            session_key,
+            _WORKER_LOCK_KEY,
+            raw_value,
+            json.dumps(payload),
+            persona,
+            self._session_ttl_s,
+            _DISPATCH_TTL_S,
+            self._lock_token,
+        )
+        if result == -1:
+            raise WorkerLeaseLost
+        if result:
+            _remove_audio(audio_path)
+            logger.info(
+                "whisper.dispatch trace_id=%s queue=%s duplicate=%s",
+                trace_id,
+                queue,
+                result == 2,
+            )
 
 
 async def _amain(worker: "WhisperWorker"):
@@ -838,12 +793,25 @@ async def _amain(worker: "WhisperWorker"):
     task = asyncio.create_task(worker.process_audio())
     # systemd sends SIGTERM; ./kill sends TERM/INT. Cancel the loop instead of
     # dying mid-job (the inflight entry is then requeued by the idle reaper).
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, task.cancel)
+    def request_stop():
+        if not task.cancelling():
+            task.cancel()
+
+    signals = (signal.SIGINT, signal.SIGTERM)
+    for sig in signals:
+        loop.add_signal_handler(sig, request_stop)
     try:
         await task
     except asyncio.CancelledError:
         logger.info("whisper worker stopped by signal.")
+    finally:
+        try:
+            await worker._release_singleton_lock()
+        except Exception:
+            logger.exception("whisper.singleton_lock_release_failed")
+        finally:
+            for sig in signals:
+                loop.remove_signal_handler(sig)
 
 
 def main():

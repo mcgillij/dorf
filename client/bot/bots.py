@@ -12,14 +12,9 @@ from bot.processing import (
     process_derf_response,
     process_nic_response,
 )
-from bot.utilities import (
-    filter_message,
-    LLMClient,
-    start_capture,
-    connect_to_voice,
-    voice_capture_watchdog,
-    patch_voice_recv_opus_decoder,
-)
+from bot.utilities import filter_message, LLMClient
+from bot.voice_jobs import voice_time_us
+from bot.voice_session import RoomPlayback, VoiceSession, voice_watchdog
 
 from bot.workers.process_response_worker import (
     process_derf_response_queue,
@@ -91,16 +86,18 @@ NIC_EXTENTIONS = ["bot.insulter"]
 
 
 class BaseBot(commands.Bot):
-    def __init__(self, name, prefix, persona, *args, **kwargs):
+    def __init__(self, name, prefix, persona, *args, room_playback: RoomPlayback | None = None, **kwargs):
         super().__init__(command_prefix=prefix, intents=INTENTS, *args, **kwargs)
         self.name = name
         self.persona = persona
+        self.voice_session = VoiceSession(self, room_playback=room_playback)
         # Optional cog; some workers (e.g., playback) check this attribute.
         self.statemanager = None
         # on_ready can fire again after a full reconnect; workers must only
         # ever be spawned once or competing consumers corrupt the queues.
         self._workers_started = False
         self._worker_tasks = []
+        self._shutdown_task: asyncio.Task[None] | None = None
 
     def spawn_workers(self, factories):
         """Start each (name, coroutine_fn) worker once per bot process.
@@ -115,27 +112,34 @@ class BaseBot(commands.Bot):
         synchronously (before any await), so a second on_ready task can never
         reach it.
         """
+        if self._shutdown_task is not None:
+            return
         for worker_name, factory in factories:
             task = self.spawn_supervised(worker_name, factory)
             self._worker_tasks.append(task)
-        # Capture health watchdog (recovers from voice_recv Opus decode
-        # failures). Spawned here so it is covered by the same once-guard as
-        # the workers and can never be created twice.
-        task = self.spawn_supervised("capture_watchdog", voice_capture_watchdog)
+        task = self.spawn_supervised("voice_watchdog", voice_watchdog)
         self._worker_tasks.append(task)
 
-    async def shutdown(self):
-        """Cancel supervised workers, then close the gateway cleanly.
+    async def shutdown(self) -> None:
+        await self.close()
 
-        SIGTERM used to hard-kill the process mid-write with no worker
-        cancellation; this is the orderly path for systemd/`./kill` shutdowns.
-        """
+    async def close(self) -> None:
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.create_task(self._close(), name=f"{self.name}:close")
+        # The gateway can call close() from start(). Cancelling start() should
+        # leave that cleanup running for the process supervisor to await.
+        await asyncio.shield(self._shutdown_task)
+
+    async def _close(self) -> None:
         tasks, self._worker_tasks = list(self._worker_tasks), []
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        await self.close()
+        try:
+            await self.voice_session.close()
+        finally:
+            await super().close()
 
     def spawn_supervised(self, worker_name, factory):
         """Run `factory(self)` forever, restarting it with backoff if it dies."""
@@ -212,60 +216,14 @@ class BaseBot(commands.Bot):
         except discord.HTTPException:
             pass  # channel gone / DMs closed; the log line above is the record
 
-    async def handle_voice_state_update(self, member, before, after):
-        logger.info(
-            f"{self.name}: Voice update for {member} | {before.channel} -> {after.channel}"
-        )
-
-        if member == self.user:
-            if after.channel and not before.channel:
-                logger.info(f"{self.name} joined a voice channel, starting capture.")
-                await start_capture(member.guild, after.channel, self)
-            elif not after.channel and before.channel:
-                suppress_until = (
-                    getattr(self, "_suppress_voice_reconnect_until", 0.0) or 0.0
-                )
-                if suppress_until and time.time() < suppress_until:
-                    logger.info(
-                        f"{self.name} disconnected as part of intentional reconnect; skipping on_voice_state_update reconnect."
-                    )
-                    return
-                logger.warning(f"{self.name} disconnected. Reconnecting...")
-                # connect_to_voice re-attaches the capture sink when it finishes.
-                await connect_to_voice(self)
-            elif after.channel and before.channel:
-                # Bot was moved between channels; re-point capture at the new one.
-                logger.info(
-                    f"{self.name} moved to {after.channel.name}, restarting capture."
-                )
-                await start_capture(member.guild, after.channel, self)
-            return
-
-        # For regular users:
-        if after.channel and not before.channel:
-            logger.info(f"User {member} joined a voice channel.")
-            if member.guild.voice_client:
-                # If bot is already connected, maybe do something
-                logger.info("Bot already connected, ensuring capture is active.")
-                await start_capture(member.guild, after.channel, self)
-        elif not after.channel and before.channel:
-            # User left voice entirely: drop their capture state (buffer, lock,
-            # context) so departed users don't leak memory in the sink.
-            sink = getattr(self, "voice_capture_sink", None)
-            if sink is not None:
-                sink.forget_user(member.id)
-
     async def on_voice_state_update(self, member, before, after):
-        # Ignore other bots, but do process our own voice-state changes so we can
-        # restart capture/reconnect when Discord moves/disconnects us.
-        if member.bot and member != self.user:
-            return
-        await self.handle_voice_state_update(member=member, before=before, after=after)
+        await self.voice_session.on_voice_state_update(member, before, after)
 
 
 @commands.command()
 @commands.cooldown(3, 30.0, commands.BucketType.user)
 async def derf(ctx, *, message: str):
+    started_at_us = voice_time_us()
     logger.info("in derf")
     if ctx.bot.statemanager:
         await asyncio.to_thread(ctx.bot.statemanager.update_state_thinking)
@@ -275,7 +233,7 @@ async def derf(ctx, *, message: str):
     uid = await queue_derf_message_processing(ctx, message)
     if ctx.bot.statemanager:
         await asyncio.to_thread(ctx.bot.statemanager.update_state_talking)
-    await process_derf_response(ctx, uid)
+    await process_derf_response(ctx, uid, started_at_us)
     if ctx.bot.statemanager:
         await asyncio.to_thread(ctx.bot.statemanager.update_state_idle)
 
@@ -293,8 +251,9 @@ async def derf_error(ctx, error):
 @commands.command()
 @commands.cooldown(3, 30.0, commands.BucketType.user)
 async def nic(ctx, *, message: str):
+    started_at_us = voice_time_us()
     uid = await queue_nic_message_processing(ctx, message)
-    await process_nic_response(ctx, uid)
+    await process_nic_response(ctx, uid, started_at_us)
 
 
 @nic.error
@@ -313,8 +272,6 @@ class NicBot(BaseBot):
 
     async def on_ready(self):
         await super().on_ready()
-        patch_voice_recv_opus_decoder()
-        logger.info(f"{self.name} is ready. Connecting voice + starting capture...")
 
         if not self._workers_started:
             # Claim the guard synchronously (before any await) so a second
@@ -331,7 +288,7 @@ class NicBot(BaseBot):
                 ]
             )
 
-        await connect_to_voice(self)
+        await self.voice_session.reconcile()
 
         for extension in NIC_EXTENTIONS:
             if extension not in self.extensions:
@@ -354,8 +311,6 @@ class DerfBot(BaseBot):
 
     async def on_ready(self):
         await super().on_ready()
-        patch_voice_recv_opus_decoder()
-        logger.info(f"{self.name} is ready. Connecting voice + starting capture...")
 
         if not self._workers_started:
             # Claim the guard synchronously (before any await): discord.py
@@ -390,5 +345,5 @@ class DerfBot(BaseBot):
                 ]
             )
 
-        await connect_to_voice(self)
+        await self.voice_session.reconcile()
         logger.info(f"{self.name} setup complete")

@@ -33,8 +33,8 @@ VOICE_RESPONSE_DEAD_QUEUE = "voice_response_dead_queue"
 VOICE_CONTROL_DERF_QUEUE = "voice_control_derf_queue"
 VOICE_CONTROL_NIC_QUEUE = "voice_control_nic_queue"
 
-# When set (with TTL), workers should suppress TTS/playback.
-VOICE_STOP_KEY_PREFIX = "voice_stop"
+# Per-room and persona watermark for cancelling older speech jobs.
+VOICE_STOP_KEY_PREFIX = "voice_stop_before"
 
 # TTS Voice Settings
 # Backend selection: registry key in bot/tts (PROVIDER_CLASSES). Unknown names

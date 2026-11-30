@@ -9,11 +9,12 @@ __pycache__/
 .ruff_cache/
 spack
 frieren
-# runtime data read by bot/sdcog.py — must ship with a fresh clone
+# Local ComfyUI workflows and prompt files. See README.md.
 *.json
 prompts/
 docs/
 models/
 logs/
+.stack/
 *.db-wal
 *.db-shm

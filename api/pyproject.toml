@@ -11,9 +11,10 @@ authors = [
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "fastapi[standard] (>=0.115.8,<0.116.0)",
-    "redis (>=5.2.1,<6.0.0)",
-    "python-dotenv (>=1.0.0,<2.0.0)"
+    "fastapi (>=0.165.0,<0.166.0)",
+    "uvicorn (>=0.34.0,<1.0.0)",
+    "redis (>=8.1.0,<9.0.0)",
+    "python-dotenv (>=1.2.3,<2.0.0)"
 ]
 
 
@@ -23,8 +24,8 @@ build-backend = "poetry.core.masonry.api"
 
 [tool.poetry.group.dev.dependencies]
 pytest = ">=8"
-httpx = ">=0.27"
 fakeredis = ">=2.26"
+httpx2 = "^2.16.2"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

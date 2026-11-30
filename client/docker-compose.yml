@@ -2,7 +2,12 @@ services:
   redis:
     image: redis:8-alpine
     container_name: derfbot-redis
-    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD}
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:?Set REDIS_PASSWORD in client/.env}
     ports:
       - "127.0.0.1:6379:6379"
     volumes:

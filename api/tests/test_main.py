@@ -1,4 +1,6 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 from fakeredis import FakeStrictRedis
@@ -72,6 +74,33 @@ def test_fetch_response_returns_and_deletes_key(api):
     # The old code deleted the bare id, never the fetched key — repeat polls
     # replayed the same answer until the 3600s TTL.
     assert fake.get("response:abc123") is None
+
+
+def test_concurrent_fetches_consume_response_only_once(api, monkeypatch):
+    client, fake = api
+    key = "response:shared"
+    fake.set(key, "one reply")
+    plain_get = fake.get
+    barrier = Barrier(2, timeout=2)
+
+    def read_before_delete(name):
+        value = plain_get(name)
+        if name == key and value is not None:
+            # Make the old GET-then-DELETE implementation read the same reply twice.
+            barrier.wait()
+        return value
+
+    monkeypatch.setattr(fake, "get", read_before_delete)
+
+    def fetch():
+        return client.post("/api/fetch_response", json={"unique_id": "shared"})
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        requests = [executor.submit(fetch) for _ in range(2)]
+        replies = [request.result(timeout=5) for request in requests]
+
+    assert sorted(reply.status_code for reply in replies) == [200, 504]
+    assert next(reply for reply in replies if reply.status_code == 200).json() == {"response": "one reply"}
 
 
 def test_fetch_response_times_out(api):

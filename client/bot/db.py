@@ -82,22 +82,31 @@ class SQLiteDB:
         self.db_name = db_name
 
     def create_table(self):
-        """Create the voice_responses table if it doesn't exist."""
+        """Create or migrate the transcript table, preserving legacy rows."""
         logger.info("Creating table")
-        with closing(open_db(self.db_name)) as conn:
+        with closing(open_db(self.db_name)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS voice_responses (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id TEXT,
                     message TEXT,
-                    datetime TEXT
+                    datetime TEXT,
+                    trace_id TEXT
                 )
             """)
-            conn.commit()
+            if "trace_id" not in {
+                column[1] for column in conn.execute("PRAGMA table_info(voice_responses)")
+            }:
+                conn.execute("ALTER TABLE voice_responses ADD COLUMN trace_id TEXT")
+            conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS voice_responses_trace_id
+                ON voice_responses(trace_id)
+            """)
 
-    def insert_entry(self, user_id: str, message: str):
-        """Insert a new entry into the table."""
+    def insert_entry(self, user_id: str, message: str, *, trace_id: str | None = None):
+        """Store one transcript per trace ID. Legacy callers may omit it."""
         logger.info("Inserting entry into the db")
         # UTC, unambiguous, joinable with the other DBs' timestamps.
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -105,9 +114,10 @@ class SQLiteDB:
             cursor = conn.cursor()
             cursor.execute(
                 """
-                INSERT INTO voice_responses(user_id, message, datetime)
-                VALUES(?, ?, ?)
+                INSERT INTO voice_responses(user_id, message, datetime, trace_id)
+                VALUES(?, ?, ?, ?)
+                ON CONFLICT(trace_id) DO NOTHING
             """,
-                (user_id, message.strip(), timestamp),
+                (user_id, message.strip(), timestamp, trace_id),
             )
             conn.commit()
