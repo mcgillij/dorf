@@ -63,11 +63,26 @@ environment variable for a noninteractive run. The check sends a single HTTPS
 reports whether the API can reach Redis. It leaves the Serve configuration and
 request queue untouched.
 
+To prefill the URL in a local debug APK, create the Git-ignored file
+`app/src/debug/res/values/dorf_local_config.xml` under `android-app/`. Use your
+Serve URL as the `default_server_url` value.
+
+```xml
+<resources>
+    <string name="default_server_url" translatable="false">https://your-host.your-tailnet.ts.net</string>
+</resources>
+```
+
+Paste the token into **Connection** and tap **Test & save**. The dialog stays
+open when you switch to another app. If Android recreates Dorf, the dialog
+reopens and you can paste the token again.
+
 ## Pet behavior
 
 | Feature | Android behavior |
 | --- | --- |
 | Prompt and answer | Keep the draft visible, show sending and waiting states, and keep the last answer readable. Show connection and authentication errors in the app. |
+| Dictation | **Dictate** opens the phone's speech recognition app and adds the result to the prompt. Review the prompt before tapping **Send**. |
 | Safe retry | Send a fresh `Idempotency-Key` to `/api/process_query` for each new prompt. Keep the submitted text and key until the API acknowledges it. Once the app has a `unique_id`, Retry calls `/api/fetch_response` with that ID. Ask again creates a new request. Allow the API's default 125-second wait for a reply. |
 | Avatar | Reuse the idle, thinking, and talking frames from `bot.tscn`. Poll `/api/avatar_state` while the app is visible. Use local request and playback state to animate the phone pet. |
 | Speech | Fetch `/api/tts/{unique_id}` on the existing audio path. Retry `pending` within a short budget and stop on `failed` or `unavailable`. Cache the latest WAV privately on the phone for Replay. Stop and Mute also suppress pending autoplay. Release the player when the app goes to the background. |
@@ -79,3 +94,4 @@ request queue untouched.
 2. Install the debug APK, send a prompt, and verify the answer and WAV playback over cellular data. Confirm that an invalid token produces an authentication error.
 3. Verify that the avatar animates, Mute and Stop suppress a delayed WAV, and Replay uses the latest downloaded answer.
 4. Drop a submission acknowledgement and verify that Retry recovers the original request. Rotate the phone and background the app during a reply. Confirm that returning recovers the text and that avatar polling and audio playback stop while the app is in the background.
+5. Open **Connection**, switch to a password manager, and return. Confirm that the dialog stays open, the URL is still filled in, and the token can be pasted. Tap **Dictate** and confirm that it adds speech to the prompt without sending it.

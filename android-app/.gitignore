@@ -1,3 +1,4 @@
 /.gradle/
 /.kotlin/
 /local.properties
+/app/src/debug/res/values/dorf_local_config.xml

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="prompt_hint">Ask Dorf a question</string>
+    <string name="dictate">Dictate</string>
+    <string name="default_server_url" translatable="false" />
+</resources>

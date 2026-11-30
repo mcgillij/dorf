@@ -2,11 +2,14 @@ package com.mcgillij.dorf
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.speech.RecognizerIntent
 import android.text.InputType
 import android.text.TextWatcher
 import android.text.Editable
@@ -116,6 +119,7 @@ class MainActivity : Activity() {
             }
         })
         findViewById<Button>(R.id.settings).setOnClickListener { showSettings() }
+        findViewById<Button>(R.id.dictate).setOnClickListener { dictatePrompt() }
         send.setOnClickListener { sendPrompt() }
         retry.setOnClickListener { pending?.let { runRequest(it.copy(resume = true)) } }
         mute.setOnClickListener {
@@ -132,6 +136,7 @@ class MainActivity : Activity() {
         }
         setStatus(if (server == null) "Set up your server in Connection." else "")
         render()
+        if (state?.getBoolean(CONNECTION_OPEN) == true) showSettings()
     }
 
     override fun onStart() {
@@ -148,14 +153,51 @@ class MainActivity : Activity() {
         main.removeCallbacks(animate)
         main.removeCallbacks(avatarPoll)
         cancelCalls()
-        settingsDialog?.dismiss()
         stopSpeech()
         super.onStop()
     }
 
+    override fun onSaveInstanceState(state: Bundle) {
+        super.onSaveInstanceState(state)
+        state.putBoolean(CONNECTION_OPEN, settingsDialog?.isShowing == true)
+    }
+
     override fun onDestroy() {
+        settingsCall?.cancel()
+        settingsDialog?.dismiss()
         workers.shutdown()
         super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun dictatePrompt() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, getString(R.string.prompt_hint))
+        }
+        try {
+            startActivityForResult(intent, DICTATE_PROMPT)
+        } catch (_: ActivityNotFoundException) {
+            setStatus("No speech recognition app is available on this phone.")
+        } catch (_: SecurityException) {
+            setStatus("Check microphone access for your speech recognition app.")
+        }
+    }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != DICTATE_PROMPT || resultCode == RESULT_CANCELED) return
+        if (resultCode != RESULT_OK) {
+            setStatus("Dictation failed. Check microphone access for your speech recognition app.")
+            return
+        }
+        val words = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()
+        if (words.isNullOrEmpty()) return
+
+        val separator = if (prompt.text.lastOrNull()?.isWhitespace() == false) " " else ""
+        prompt.append(separator + words)
+        prompt.setSelection(prompt.length())
     }
 
     private fun sendPrompt() {
@@ -283,7 +325,7 @@ class MainActivity : Activity() {
         val url = EditText(this).apply {
             hint = "HTTPS server URL"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setText(store.serverUrl)
+            setText(store.serverUrl.ifBlank { getString(R.string.default_server_url) })
         }
         val token = EditText(this).apply {
             hint = "Pet API token"
@@ -304,6 +346,7 @@ class MainActivity : Activity() {
             settingsCall = null
             settingsDialog = null
         }
+        token.requestFocus()
         dialog.show()
         val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
         save.setOnClickListener {
@@ -317,7 +360,7 @@ class MainActivity : Activity() {
             feedback.text = "Checking the server…"
             val call = ApiCall()
             settingsCall = call
-            runIo(call, { DorfApi(proposed).checkConnection(call) }) { result ->
+            runIo(call, { DorfApi(proposed).checkConnection(call) }, requireVisible = false) { result ->
                 settingsCall = null
                 if (result.isFailure) {
                     feedback.text = errorText(result.exceptionOrNull()!!)
@@ -368,12 +411,13 @@ class MainActivity : Activity() {
         call: ApiCall,
         work: () -> T,
         discard: () -> Unit = {},
+        requireVisible: Boolean = true,
         complete: (Result<T>) -> Unit,
     ) {
         workers.execute {
             val result = runCatching(work)
             main.post {
-                if (visible && !call.cancelled) complete(result) else discard()
+                if (!call.cancelled && (visible || !requireVisible)) complete(result) else discard()
             }
         }
     }
@@ -387,5 +431,10 @@ class MainActivity : Activity() {
             view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
             insets
         }
+    }
+
+    private companion object {
+        const val CONNECTION_OPEN = "connection_open"
+        const val DICTATE_PROMPT = 1
     }
 }

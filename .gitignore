@@ -140,12 +140,30 @@ celerybeat.pid
 
 # Environments
 .env
+.env.*
+!.env.example
+.envrc
 .venv
 env/
 venv/
 ENV/
 env.bak/
 venv.bak/
+
+# Local credentials and Android signing files
+/.agents/
+/.aws/
+/.codex/
+/.ssh/
+.netrc
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.apk
+*.aab
 
 # Spyder project settings
 .spyderproject
