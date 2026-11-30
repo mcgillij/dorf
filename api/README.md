@@ -6,11 +6,13 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
 
 - `POST /api/process_query` submits `{"query": ...}` and returns `{"unique_id": ...}`.
   The worker receives the text on `response_queue` with `source: "godot"`.
-- `POST /api/fetch_response` takes `{"unique_id": ...}`, polls `response:{unique_id}`
-  for up to 125 seconds, and returns `{"response": ...}` or HTTP 504. A successful
-  fetch deletes the response key.
+  Send an `Idempotency-Key` header with 1–128 ASCII letters, digits, hyphens, or underscores
+  to retry the same submission. The server returns the same ID for one hour.
+  Reusing the key with different text returns HTTP 409.
+- `POST /api/fetch_response` takes `{"unique_id": ...}` and returns `{"response": ...}`
+  or HTTP 504 after 125 seconds. Pet answers can be fetched again for one hour.
 - `GET /api/tts/{unique_id}` serves the pet's WAV when synthesis has finished.
-  HTTP 404 means the audio is pending, unavailable, or expired.
+  On HTTP 404, `X-Dorf-TTS-State` reports `pending`, `failed`, or `unavailable`.
 - `GET /api/avatar_state` reads the avatar state from Redis and defaults to `"idle"`.
 - `GET /api/health` reports whether the API is running and whether its Redis ping
   succeeds. `just check` requires `redis: true` in the response.

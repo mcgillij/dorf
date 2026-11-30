@@ -1,195 +1,185 @@
-import json
 import asyncio
+import json
 import logging
 import os
-import uuid
-from bot.redis_client import async_redis_client, redis_client
-
-from bot.pipelines.unified import RequestContext, run_unified_response_pipeline
+from hashlib import sha256
 
 from bot.config import CHAT_CHANNEL_ID
-from bot.voice_jobs import VOICE_SPEECH_MAX_AGE_US, SpeechRequest, VoiceRoom
 from bot.constants import (
+    DERF_AUDIO_QUEUE,
     DERF_RESPONSE_QUEUE,
     DERF_SUMMARIZER_QUEUE,
+    NIC_AUDIO_QUEUE,
     NIC_SUMMARIZER_QUEUE,
     VOICE_NIC_RESPONSE_QUEUE,
     VOICE_RESPONSE_DEAD_QUEUE,
-    DERF_AUDIO_QUEUE,
-    NIC_AUDIO_QUEUE,
 )
+from bot.pipelines.unified import RequestContext, run_unified_response_pipeline
+from bot.redis_client import async_redis_client
+from bot.voice_jobs import VOICE_SPEECH_MAX_AGE_US, SpeechRequest, VoiceRoom
+from bot.workers.speech_queue import SpeechQueue
 
 logger = logging.getLogger(__name__)
 
-# Repeating what was asked back to the chat channel is a debug aid; off by
-# default so normal replies appear only once.
 ECHO_PROMPT_TO_CHAT = os.getenv("ECHO_PROMPT_TO_CHAT", "false").strip().lower() in (
     "1",
     "true",
     "yes",
 )
-
-# Requeue failed items this many times before dead-lettering them.
 MAX_PIPELINE_ATTEMPTS = 3
+_CHECKPOINT_TTL_S = 24 * 60 * 60
+_LEGACY_CHECKPOINT_FIELDS = (
+    "llm_response", "chat_sent", "final_for_voice", "summary_sent", "tts_enqueued"
+)
+
+
+class CheckpointError(RuntimeError):
+    pass
+
+
+async def _retry_or_record(queue, raw, data, attempt, reason):
+    if attempt < MAX_PIPELINE_ATTEMPTS:
+        retry = {**data, "attempt": attempt + 1}
+        await queue.settle(raw, queue.name, json.dumps(retry))
+        logger.warning(
+            "voice_pipeline.requeue queue=%s attempt=%s reason=%s", queue.name, attempt + 1, reason
+        )
+    else:
+        failed = {**data, "attempt": attempt, "dead_reason": reason, "stage": "response"}
+        await queue.settle(raw, VOICE_RESPONSE_DEAD_QUEUE, json.dumps(failed), limit=200)
+        logger.error(
+            "voice_pipeline.dead_letter queue=%s attempt=%s reason=%s", queue.name, attempt, reason
+        )
+
+
+async def _set_avatar_state(bot, state):
+    if bot.statemanager:
+        try:
+            await asyncio.to_thread(getattr(bot.statemanager, f"update_state_{state}"))
+        except Exception:
+            logger.exception("voice_pipeline.avatar_state_failed state=%s", state)
+
+
+async def _process_response(queue, raw, bot, summarizer_queue_name):
+    session = bot.voice_session
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("Expected a response job object")
+        unique_id = str(data["unique_id"]) if data["unique_id"] is not None else ""
+        message = data["message"]
+        attempt = int(data.get("attempt") or 1)
+        started_at_us = int(data.get("started_at_us") or 0)
+        if not unique_id or not isinstance(message, str) or not message.strip() or attempt < 1:
+            raise ValueError("Invalid response job fields")
+        room = VoiceRoom.from_payload(data, fallback=session.room)
+    except (ValueError, TypeError, KeyError, OverflowError):
+        failed = {"raw": raw, "dead_reason": "invalid_job", "stage": "response"}
+        await queue.settle(raw, VOICE_RESPONSE_DEAD_QUEUE, json.dumps(failed), limit=200)
+        logger.warning("voice_pipeline.invalid_job queue=%s", queue.name)
+        return
+
+    trace_id = str(data.get("trace_id") or unique_id)
+    data["trace_id"] = trace_id
+    if room is None or room != session.room:
+        logger.info("voice_pipeline.wrong_room trace_id=%s room=%s", trace_id, room)
+        await queue.settle(raw)
+        return
+
+    identity = sha256(f"{queue.name}\0{unique_id}".encode()).hexdigest()
+    checkpoint_key = f"voice_response_progress:{identity}"
+    recorded = await queue.redis.get(checkpoint_key)
+    progress = {key: data[key] for key in _LEGACY_CHECKPOINT_FIELDS if key in data}
+    if recorded is not None:
+        try:
+            checkpoint = json.loads(recorded)
+            if not isinstance(checkpoint, dict):
+                raise ValueError("Expected a response checkpoint object")
+        except ValueError:
+            failed = {**data, "dead_reason": "invalid_checkpoint", "stage": "response"}
+            await queue.settle(raw, VOICE_RESPONSE_DEAD_QUEUE, json.dumps(failed), limit=200)
+            logger.warning("voice_pipeline.invalid_checkpoint trace_id=%s", trace_id)
+            return
+        progress.update(checkpoint)
+    if progress.get("completed"):
+        await queue.settle(raw)
+        return
+
+    async def save_progress():
+        try:
+            await queue.redis.set(checkpoint_key, json.dumps(progress), ex=_CHECKPOINT_TTL_S)
+        except Exception as error:
+            raise CheckpointError("Voice response checkpoint could not be saved") from error
+
+    channel = bot.get_channel(CHAT_CHANNEL_ID)
+    if channel is None:
+        await _retry_or_record(queue, raw, data, attempt, "channel_not_found")
+        return
+
+    persona = bot.persona
+    speech = None
+    if session.has_listeners(room):
+        expires_at_us = started_at_us + VOICE_SPEECH_MAX_AGE_US if started_at_us else None
+        speech = SpeechRequest(room, persona, trace_id, started_at_us, expires_at_us)
+        if speech.is_expired():
+            logger.info("voice_pipeline.speech_expired trace_id=%s", trace_id)
+            speech = None
+    audio_queue = NIC_AUDIO_QUEUE if persona == "nic" else DERF_AUDIO_QUEUE
+    logger.info(
+        "voice_pipeline.dispatch trace_id=%s unique_id=%s persona=%s audio_queue=%s",
+        trace_id, unique_id, persona, audio_queue,
+    )
+
+    if not progress.get("tts_enqueued"):
+        await _set_avatar_state(bot, "thinking")
+    try:
+        await run_unified_response_pipeline(
+            bot_instance=bot,
+            send=channel.send,
+            prompt_text=message,
+            unique_id=unique_id,
+            summarizer_queue_name=summarizer_queue_name,
+            audio_queue_name=audio_queue,
+            ctx=RequestContext(
+                trace_id=trace_id,
+                guild_id=room.guild_id,
+                channel_id=room.channel_id,
+                user_id=data.get("user_id"),
+                source="voice",
+                persona=persona,
+                speech=speech,
+            ),
+            echo_prompt_to_chat=ECHO_PROMPT_TO_CHAT,
+            progress=progress,
+            save_progress=save_progress,
+        )
+    except CheckpointError:
+        # Keep the claim in Redis. The next pass resumes the last saved stage.
+        raise
+    except Exception as error:
+        logger.exception("voice_pipeline.failed trace_id=%s queue=%s", trace_id, queue.name)
+        await _retry_or_record(queue, raw, data, attempt, f"pipeline_error:{type(error).__name__}")
+    else:
+        progress["completed"] = True
+        await save_progress()
+        await queue.settle(raw)
+    finally:
+        if not progress.get("tts_enqueued"):
+            await _set_avatar_state(bot, "idle")
 
 
 async def process_response_queue(queue_name, bot_instance, summarizer_queue_name):
-    """Generic function to process a Redis response queue.
-
-    Items that fail mid-pipeline are requeued with an attempt counter; after
-    MAX_PIPELINE_ATTEMPTS they go to the dead-letter queue instead of vanishing
-    (a BLPOP'd item used to be lost on any error).
-    """
-    logger.info(f"Monitoring {queue_name}...")
-
-    async def requeue_or_deadletter(item: dict, attempt: int, reason: str) -> None:
-        if attempt < MAX_PIPELINE_ATTEMPTS:
-            item["attempt"] = attempt + 1
-            await asyncio.to_thread(redis_client.lpush, queue_name, json.dumps(item))
-            logger.warning(
-                "voice_pipeline.requeue queue=%s attempt=%s reason=%s",
-                queue_name,
-                attempt + 1,
-                reason,
-            )
-        else:
-            item["dead_reason"] = reason
-            await asyncio.to_thread(redis_client.lpush, VOICE_RESPONSE_DEAD_QUEUE, json.dumps(item))
-            logger.error(
-                "voice_pipeline.dead_letter queue=%s attempt=%s reason=%s",
-                queue_name,
-                attempt,
-                reason,
-            )
-
+    """Retain each claimed voice request until it succeeds or reaches its retry limit."""
+    queue = SpeechQueue(async_redis_client, queue_name, "response")
+    logger.info("Monitoring %s", queue_name)
     while True:
         try:
-            # Block for work without holding an executor thread. Producers
-            # LPUSH, so consuming from the tail (BRPOP) keeps burst messages in
-            # the order they were spoken; BLPOP would answer them backwards.
-            result = await async_redis_client.brpop(queue_name, timeout=30)
-            if not result or len(result) < 2:
-                continue
-            _, queued_item = result
-
-            logger.info(f"Received queued item from {queue_name}: {queued_item}")
-
-            try:
-                data = json.loads(queued_item)
-            except json.JSONDecodeError as e:
-                logger.warning("voice_pipeline.bad_json queue=%s error=%s", queue_name, e)
-                # Dead-letter with the raw payload instead of silently dropping.
-                await asyncio.to_thread(
-                    redis_client.lpush,
-                    VOICE_RESPONSE_DEAD_QUEUE,
-                    json.dumps({"raw": queued_item, "dead_reason": "bad_json"}),
-                )
-                continue
-
-            attempt = int(data.get("attempt", 1) or 1)
-            # Field extraction outside the pipeline try used to KeyError the
-            # item into oblivion (already popped from the queue); route it to
-            # the dead-letter queue instead.
-            try:
-                unique_id = data["unique_id"]
-                message = data["message"]
-            except KeyError as e:
-                logger.warning(
-                    "voice_pipeline.missing_field queue=%s field=%s — dead-lettering",
-                    queue_name,
-                    e,
-                )
-                data["dead_reason"] = f"missing_field: {e}"
-                await asyncio.to_thread(
-                    redis_client.lpush, VOICE_RESPONSE_DEAD_QUEUE, json.dumps(data)
-                )
-                continue
-            trace_id = data.get("trace_id") or str(uuid.uuid4())
-            data["trace_id"] = trace_id
-            user_id = data.get("user_id")
-            session = bot_instance.voice_session
-            room = VoiceRoom.from_payload(data, fallback=session.room)
-            if room != session.room:
-                logger.info("voice_pipeline.wrong_room trace_id=%s room=%s", trace_id, room)
-                continue
-            persona = bot_instance.persona
-            speech = None
-            if session.has_listeners(room):
-                started_at_us = int(data.get("started_at_us") or 0)
-                expires_at_us = started_at_us + VOICE_SPEECH_MAX_AGE_US if started_at_us else None
-                speech = SpeechRequest(room, persona, trace_id, started_at_us, expires_at_us)
-                if speech.is_expired():
-                    logger.info("voice_pipeline.speech_expired trace_id=%s", trace_id)
-                    speech = None
-
-            # Define a fallback channel ID for automated responses
-            fallback_channel_id = CHAT_CHANNEL_ID
-
-            # Fetch the channel
-            channel = bot_instance.get_channel(fallback_channel_id)
-            if not channel:
-                logger.info(f"Channel {fallback_channel_id} not found.")
-                await requeue_or_deadletter(data, attempt, "channel_not_found")
-                continue
-
-            # Unified pipeline: LLM + optional summarize + optional TTS enqueue.
-            # Choose the correct audio queue based on which response queue we consumed.
-            audio_queue_name = (
-                NIC_AUDIO_QUEUE if queue_name == VOICE_NIC_RESPONSE_QUEUE else DERF_AUDIO_QUEUE
-            )
-
-            logger.info(
-                "voice_pipeline.dispatch trace_id=%s unique_id=%s persona=%s audio_queue=%s",
-                trace_id,
-                unique_id,
-                persona,
-                audio_queue_name,
-            )
-
-            # The pet mirrors this as "thinking" while the LLM + TTS run;
-            # playback_worker flips it to talking when audio actually plays.
-            if bot_instance.statemanager:
-                await asyncio.to_thread(bot_instance.statemanager.update_state_thinking)
-
-            try:
-                await run_unified_response_pipeline(
-                    bot_instance=bot_instance,
-                    send=channel.send,
-                    prompt_text=message,
-                    unique_id=str(unique_id),
-                    summarizer_queue_name=summarizer_queue_name,
-                    audio_queue_name=audio_queue_name,
-                    ctx=RequestContext(
-                        trace_id=str(trace_id),
-                        guild_id=room.guild_id,
-                        channel_id=room.channel_id,
-                        user_id=user_id,
-                        source="voice",
-                        persona=persona,
-                        speech=speech,
-                    ),
-                    echo_prompt_to_chat=ECHO_PROMPT_TO_CHAT,
-                    # `data` is the same dict that gets re-serialized on
-                    # requeue, so completed stages (llm_response, chat_sent,
-                    # tts_enqueued) persist across retries and are skipped
-                    # instead of re-run.
-                    progress=data,
-                )
-                # TTS was enqueued -> playback_worker drives talking/idle.
-                # Otherwise nothing else will reset the state.
-                if not data.get("tts_enqueued") and bot_instance.statemanager:
-                    await asyncio.to_thread(bot_instance.statemanager.update_state_idle)
-            except Exception as e:
-                # LLMRequestError and other pipeline failures requeue the item
-                # (with a cap) instead of dropping it.
-                logger.exception("voice_pipeline.failed queue=%s error=%s", queue_name, e)
-                if bot_instance.statemanager:
-                    await asyncio.to_thread(bot_instance.statemanager.update_state_idle)
-                await requeue_or_deadletter(data, attempt, f"pipeline_error: {e}")
-
-        except Exception as e:
-            logger.exception(f"Error in processing {queue_name}: {e}")
-            await asyncio.sleep(1)  # Avoid spamming on continuous errors
+            raw, _ = await queue.receive()
+            if raw is not None:
+                await _process_response(queue, raw, bot_instance, summarizer_queue_name)
+        except Exception:
+            logger.exception("voice_pipeline.loop_error queue=%s", queue_name)
+            await asyncio.sleep(1)
 
 
 async def monitor_nic_response_queue(bot):

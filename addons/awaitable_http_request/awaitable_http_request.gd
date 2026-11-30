@@ -33,6 +33,7 @@ func async_request(url: String, custom_headers := PackedStringArray(), method :=
 
 	var err := request(url, custom_headers, method, request_data)
 	if err:
+		is_requesting = false
 		return HTTPResult._from_error(err)
 
 	@warning_ignore("unsafe_cast")

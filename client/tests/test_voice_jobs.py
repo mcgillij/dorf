@@ -295,10 +295,15 @@ def test_voice_response_uses_its_original_room_and_timestamp(monkeypatch, channe
         "channel_id": channel_id,
         "started_at_us": 100,
     }
-    queue = processor.DERF_RESPONSE_QUEUE
     expires_at_us = 100 + voice_jobs.VOICE_SPEECH_MAX_AGE_US
     monkeypatch.setattr(voice_jobs, "voice_time_us", lambda: expires_at_us if expired else 200)
-    redis = Mock(brpop=AsyncMock(side_effect=[(queue, json.dumps(data)), asyncio.CancelledError()]))
+    redis = SimpleNamespace(
+        lindex=AsyncMock(return_value=None),
+        blmove=AsyncMock(side_effect=[json.dumps(data), asyncio.CancelledError()]),
+        get=AsyncMock(return_value=None),
+        set=AsyncMock(return_value=True),
+        eval=AsyncMock(return_value=1),
+    )
     run_pipeline = AsyncMock()
     monkeypatch.setattr(processor, "async_redis_client", redis)
     monkeypatch.setattr(processor, "run_unified_response_pipeline", run_pipeline)
@@ -320,3 +325,80 @@ def test_voice_response_uses_its_original_room_and_timestamp(monkeypatch, channe
             assert speech == SpeechRequest(ROOM, "derf", "trace", 100, expires_at_us)
     else:
         run_pipeline.assert_not_awaited()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_voice_response_resumes_from_its_last_discord_chunk(monkeypatch, restart):
+    from bot.pipelines import unified
+    from bot.workers import voice_queue_processor as processor
+
+    raw = json.dumps({"unique_id": "id", "message": "prompt"})
+    checkpoints = {}
+    delivered = {}
+    sends = []
+    fail_on_last_chunk = True
+
+    async def save(key, value, *, ex):
+        checkpoints[key] = value
+
+    async def send(text, *, nonce):
+        nonlocal fail_on_last_chunk
+        sends.append((text, nonce))
+        delivered.setdefault(nonce, text)
+        if text == "tail" and fail_on_last_chunk:
+            fail_on_last_chunk = False
+            if restart:
+                raise asyncio.CancelledError
+            raise ConnectionError("Discord accepted the message but its reply was lost")
+
+    response = "a" * 2000 + "tail"
+    llm = AsyncMock(return_value=response)
+    bot = SimpleNamespace(
+        persona="derf",
+        statemanager=None,
+        llm=SimpleNamespace(get_response=llm),
+        voice_session=SimpleNamespace(room=ROOM, has_listeners=lambda _: False),
+        get_channel=lambda _: SimpleNamespace(send=send),
+    )
+    redis = SimpleNamespace(get=AsyncMock(side_effect=checkpoints.get), set=AsyncMock(side_effect=save))
+    claim = SimpleNamespace(redis=redis, name="voice", settle=AsyncMock())
+    monkeypatch.setattr(processor, "ECHO_PROMPT_TO_CHAT", True)
+    monkeypatch.setattr(unified, "summarize_if_needed", AsyncMock(return_value=response))
+
+    async def scenario():
+        if restart:
+            with pytest.raises(asyncio.CancelledError):
+                await processor._process_response(claim, raw, bot, "summary")
+            claim.settle.assert_not_awaited()
+            retry = raw
+        else:
+            await processor._process_response(claim, raw, bot, "summary")
+            original, queue, retry = claim.settle.await_args.args
+            assert (original, queue, json.loads(retry)["attempt"]) == (raw, "voice", 2)
+
+        await processor._process_response(claim, retry, bot, "summary")
+        claim.settle.assert_awaited_with(retry)
+        # A duplicate delivery after completion should only acknowledge the claim.
+        await processor._process_response(claim, raw, bot, "summary")
+        claim.settle.assert_awaited_with(raw)
+
+    asyncio.run(scenario())
+
+    llm.assert_awaited_once_with("prompt")
+    assert [text for text, _ in sends] == ["prompt", "a" * 2000, "tail", "tail"]
+    assert sends[-1] == sends[-2]
+    assert list(delivered.values()) == ["prompt", "a" * 2000, "tail"]
+
+
+@pytest.mark.parametrize("raw", ["[]", '{"unique_id":"id","message":"hi","attempt":"broken"}'])
+def test_invalid_voice_response_is_settled_to_dead_letters(raw):
+    from bot.workers import voice_queue_processor as processor
+
+    queue = SimpleNamespace(name="voice", settle=AsyncMock())
+    bot = SimpleNamespace(voice_session=SimpleNamespace(room=ROOM))
+    asyncio.run(processor._process_response(queue, raw, bot, "summary"))
+
+    claimed, destination, payload = queue.settle.await_args.args
+    assert claimed == raw
+    assert destination == processor.VOICE_RESPONSE_DEAD_QUEUE
+    assert json.loads(payload)["dead_reason"] == "invalid_job"

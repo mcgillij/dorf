@@ -4,6 +4,7 @@ import time
 import json
 import re
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Awaitable, Callable, Optional
 
 from bot.constants import LONG_RESPONSE_THRESHOLD, SUMMARIZER_RESPONSE_KEY
@@ -49,6 +50,27 @@ async def _redis_set(key: str, value: str) -> None:
 async def send_text(send: SendCallable, text: str, *, max_len: int = 2000) -> None:
     for chunk in split_message(text or "", max_len):
         await send(chunk)
+
+
+async def _send_response_stage(send, text, stage, *, identity, progress, save_progress):
+    sent = f"{stage}_sent"
+    count = f"{stage}_chunks_sent"
+    if progress.get(sent):
+        return
+    offset = progress.get(count, 0)
+    for index, chunk in enumerate(split_message(text, 2000)):
+        if index < offset:
+            continue
+        if save_progress is None:
+            await send(chunk)
+        else:
+            # Reuse the same Discord nonce if the send succeeded but its reply was lost.
+            nonce = sha256(f"{identity}\0{stage}\0{index}".encode()).hexdigest()[:25]
+            await send(chunk, nonce=nonce)
+        progress[count] = index + 1
+        if save_progress is not None:
+            await save_progress()
+    progress[sent] = True
 
 
 async def summarize_if_needed(
@@ -151,7 +173,7 @@ def _spoken_response(text: str, speech: SpeechRequest) -> str:
 async def run_unified_response_pipeline(
     *,
     bot_instance,
-    send: SendCallable,
+    send: Callable[..., Awaitable[None]],
     prompt_text: str,
     unique_id: str,
     summarizer_queue_name: str,
@@ -159,6 +181,7 @@ async def run_unified_response_pipeline(
     ctx: RequestContext,
     echo_prompt_to_chat: bool = True,
     progress: Optional[dict] = None,
+    save_progress: Callable[[], Awaitable[None]] | None = None,
 ) -> str:
     """Unified pipeline:
 
@@ -170,9 +193,7 @@ async def run_unified_response_pipeline(
 
     All Redis operations are pushed off the event loop via asyncio.to_thread.
 
-    `progress` (optional, mutated in place) records completed stages so a
-    requeued retry resumes instead of re-running side effects (duplicate
-    chat messages / duplicate LLM calls).
+    `save_progress` persists the mutable checkpoint between side effects.
     """
 
     progress = progress if progress is not None else {}
@@ -189,8 +210,13 @@ async def run_unified_response_pipeline(
         ctx.user_id,
     )
 
+    delivery = dict(
+        identity=f"{ctx.channel_id}\0{ctx.persona}\0{unique_id}",
+        progress=progress,
+        save_progress=save_progress,
+    )
     if echo_prompt_to_chat:
-        await send_text(send, prompt_text)
+        await _send_response_stage(send, prompt_text, "prompt", **delivery)
 
     if "llm_response" in progress:
         response_text = progress["llm_response"] or ""
@@ -205,10 +231,10 @@ async def run_unified_response_pipeline(
         response_text = await bot_instance.llm.get_response(llm_prompt)
         response_text = response_text or ""
         progress["llm_response"] = response_text
+        if save_progress is not None:
+            await save_progress()
 
-    if not progress.get("chat_sent"):
-        await send_text(send, response_text)
-        progress["chat_sent"] = True
+    await _send_response_stage(send, response_text, "chat", **delivery)
 
     if nic_voice:
         final_for_voice = response_text
@@ -222,10 +248,11 @@ async def run_unified_response_pipeline(
             ctx=ctx,
         )
         progress["final_for_voice"] = final_for_voice
+        if save_progress is not None:
+            await save_progress()
 
-    if final_for_voice != response_text and not progress.get("summary_sent"):
-        await send_text(send, final_for_voice)
-        progress["summary_sent"] = True
+    if final_for_voice != response_text:
+        await _send_response_stage(send, final_for_voice, "summary", **delivery)
 
     if ctx.speech is not None:
         spoken = _spoken_response(final_for_voice or response_text, ctx.speech)
@@ -241,6 +268,8 @@ async def run_unified_response_pipeline(
                 speech=ctx.speech,
             )
             progress["tts_enqueued"] = True
+            if save_progress is not None:
+                await save_progress()
         else:
             # An empty string used to reach kokoro and die there silently;
             # skip it explicitly.

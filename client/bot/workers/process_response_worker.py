@@ -2,6 +2,12 @@ import asyncio
 import json
 import logging
 import os
+import re
+import tempfile
+import time
+from hashlib import sha256
+from pathlib import Path
+from stat import S_ISREG
 
 from bot.constants import (
     DERF_RESPONSE_KEY,
@@ -9,91 +15,197 @@ from bot.constants import (
     NIC_RESPONSE_KEY,
     NIC_RESPONSE_KEY_PREFIX,
     TTS_VOICE,
+    VOICE_RESPONSE_DEAD_QUEUE,
 )
-from bot.redis_client import redis_client
+from bot.redis_client import async_redis_client
 from bot.tts import synthesize
+from bot.workers.speech_queue import SpeechQueue
 
 logger = logging.getLogger(__name__)
 
-# Desktop-pet speech: key maps unique_id → abs wav path (or "failed"), TTL
-# bounds both the served window and the pet's polling budget. Mirrored by
-# GET /api/tts/{unique_id} in the api process.
+PET_RESPONSE_KEY_PREFIX = "pet_response"
 PET_TTS_KEY_PREFIX = "pet_tts"
+PET_TTS_QUEUE = "pet_tts_queue"
 PET_TTS_TTL_S = 600
+_PET_AUDIO_SWEEP_INTERVAL_S = 60
+_PET_AUDIO_GRACE_S = 60
+_RESPONSE_TTL_S = 3600
+_JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_PUBLISH_RESULT = """
+if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
+if redis.call('EXISTS', KEYS[3]) == 0 then
+    if KEYS[4] then redis.call('LPUSH', KEYS[4], ARGV[4]) end
+    redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+    if KEYS[3] ~= KEYS[2] then
+        redis.call('SET', KEYS[3], '1', 'EX', ARGV[3])
+    end
+end
+redis.call('LREM', KEYS[1], -1, ARGV[1])
+return 1
+"""
+
+
+async def _record_invalid_job(queue, raw):
+    record = {"raw": raw, "queue": queue.name, "stage": queue.stage, "dead_reason": "invalid_job"}
+    await queue.settle(raw, VOICE_RESPONSE_DEAD_QUEUE, json.dumps(record), limit=200)
+    logger.warning("response_worker.invalid_job queue=%s", queue.name)
+
+
+async def _publish_result(queue, raw, key, value, ttl, *, marker=None, pet_audio=None):
+    keys = [queue.inflight, key, marker or key]
+    if pet_audio is not None:
+        keys.append(PET_TTS_QUEUE)
+    await queue.redis.eval(_PUBLISH_RESULT, len(keys), *keys, raw, value, ttl, pet_audio or "")
+
+
+async def _answer_request(queue, raw, response_key_prefix, bot):
+    try:
+        task = json.loads(raw)
+        unique_id = str(task["unique_id"]) if task["unique_id"] is not None else ""
+        message = task["message"]
+        if not _JOB_ID.fullmatch(unique_id) or not isinstance(message, str) or not message.strip():
+            raise ValueError("Invalid response job")
+    except (ValueError, TypeError, KeyError):
+        await _record_invalid_job(queue, raw)
+        return
+
+    digest = sha256(f"{queue.name}\0{unique_id}".encode()).hexdigest()
+    marker = f"text_response_published:{digest}"
+    if await queue.redis.exists(marker):
+        await queue.settle(raw)
+        return
+
+    try:
+        response = await bot.llm.get_response(message) or ""
+        if not isinstance(response, str):
+            raise TypeError("Expected model response text")
+    except Exception:
+        # A definite model failure returns immediately to the existing caller.
+        logger.exception("response_worker.llm_failed queue=%s unique_id=%s", queue.name, unique_id)
+        response = ""
+
+    pet_audio = None
+    if task.get("source") == "godot":
+        response_key_prefix = PET_RESPONSE_KEY_PREFIX
+        pet_audio = json.dumps({
+            "unique_id": unique_id,
+            "response": response,
+            "expires_at": time.time() + PET_TTS_TTL_S,
+        })
+    key = f"{response_key_prefix}:{unique_id}"
+    await _publish_result(queue, raw, key, response, _RESPONSE_TTL_S, marker=marker, pet_audio=pet_audio)
 
 
 async def process_response_queue(queue_name, response_key_prefix, bot):
-    """
-    Continuously process requests for get_response from a specified Redis queue.
-    """
+    """Retain the request until its result and any pet audio job are published."""
+    queue = SpeechQueue(async_redis_client, queue_name, "text_response")
     while True:
         try:
-            task_data = await asyncio.to_thread(redis_client.rpop, queue_name)
-            if not task_data:
-                await asyncio.sleep(1)
-                continue
-            logger.info(f"{queue_name}: Received task data: {task_data}")
+            raw, _ = await queue.receive()
+            if raw is not None:
+                await _answer_request(queue, raw, response_key_prefix, bot)
+        except Exception:
+            logger.exception("response_worker.loop_error queue=%s", queue_name)
+            await asyncio.sleep(1)
 
-            # Parse task data
-            task = json.loads(task_data)
-            unique_id = task["unique_id"]
-            message = task["message"]
 
-            # Call get_response. On LLM failure, still set the key (empty) so
-            # the waiting text command gets a prompt "no response" instead of
-            # polling until its timeout.
+def _write_pet_wav(response, path):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory) as scratch:
+        pending_path = os.path.join(scratch, "speech.wav")
+        synthesize(response, TTS_VOICE, pending_path)
+        os.replace(pending_path, path)
+
+
+def _pet_audio_directory() -> Path:
+    return Path(os.getenv("AUDIO_OUTPUT_DIR", "output")).resolve() / "pet-speech"
+
+
+def _expired_pet_wavs(directory: Path, cutoff: float) -> list[tuple[Path, str]]:
+    if directory.is_symlink():
+        return []
+    candidates = []
+    for path in directory.glob("pet_*.wav"):
+        unique_id = path.stem.removeprefix("pet_")
+        if not _JOB_ID.fullmatch(unique_id):
+            continue
+        try:
+            metadata = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if S_ISREG(metadata.st_mode) and metadata.st_mtime <= cutoff:
+            candidates.append((path, f"{PET_TTS_KEY_PREFIX}:{unique_id}"))
+    return candidates
+
+
+async def _sweep_pet_audio(redis) -> None:
+    cutoff = time.time() - PET_TTS_TTL_S - _PET_AUDIO_GRACE_S
+    candidates = await asyncio.to_thread(_expired_pet_wavs, _pet_audio_directory(), cutoff)
+    if not candidates:
+        return
+    statuses = await redis.mget([key for _, key in candidates])
+    removed = 0
+    for (path, _), status in zip(candidates, statuses, strict=True):
+        if status is None:
             try:
-                response = await bot.llm.get_response(message)
-            except Exception as e:
-                logger.error(f"{queue_name}: LLM request failed: {e}")
-                response = ""
-
-            # Store the response in Redis for retrieval. TTL guards against
-            # leaks when the poller timed out or died before deleting the key.
-            await asyncio.to_thread(
-                redis_client.set,
-                f"{response_key_prefix}:{unique_id}",
-                response,
-                ex=3600,
-            )
-
-            # Pet queries never propagate to Discord chat or voice — the
-            # response is consumed via /api/fetch_response (command-side
-            # audio enqueuing is unreachable from here). Their speech happens
-            # locally instead.
-            if task.get("source") == "godot":
-                await serve_pet_tts(unique_id, response)
-        except Exception as e:
-            logger.exception(f"{queue_name}: Error processing response queue: {e}")
+                await asyncio.to_thread(path.unlink, missing_ok=True)
+                removed += 1
+            except OSError:
+                logger.warning("response_worker.pet_tts_unlink_failed path=%s", path, exc_info=True)
+    if removed:
+        logger.info("response_worker.pet_tts_swept count=%s", removed)
 
 
-async def serve_pet_tts(unique_id: str, response: str) -> None:
-    """Synthesize local speech for a desktop-pet query after the LLM.
-
-    Reuses the already-loaded provider (get_provider() instance cache). Text
-    never blocks on audio: any failure — including an empty response —
-    degrades to text-only via the "failed" marker, which the api turns into a
-    404 so the pet gives up fast instead of polling its full budget.
-    """
-    key = f"{PET_TTS_KEY_PREFIX}:{unique_id}"
+async def _serve_pet_tts(queue, raw):
     try:
-        if not response.strip():
-            raise ValueError("empty response — nothing to synthesize")
-        output_dir = os.path.abspath(os.getenv("AUDIO_OUTPUT_DIR", "output"))
-        os.makedirs(output_dir, exist_ok=True)
-        wav_path = os.path.join(output_dir, f"pet_{unique_id}.wav")
-        await asyncio.to_thread(
-            synthesize, response, TTS_VOICE, wav_path
-        )
-        await asyncio.to_thread(redis_client.set, key, wav_path, ex=PET_TTS_TTL_S)
-        logger.info(
-            "response_worker.pet_tts_ready unique_id=%s wav=%s", unique_id, wav_path
-        )
-    except Exception as e:
-        logger.exception(
-            "response_worker.pet_tts_failed unique_id=%s err=%s", unique_id, e
-        )
-        await asyncio.to_thread(redis_client.set, key, "failed", ex=PET_TTS_TTL_S)
+        task = json.loads(raw)
+        unique_id, response = task["unique_id"], task["response"]
+        expires_at = float(task["expires_at"])
+        if not _JOB_ID.fullmatch(unique_id) or not isinstance(response, str):
+            raise ValueError("Invalid pet audio job")
+    except (ValueError, TypeError, KeyError, OverflowError):
+        await _record_invalid_job(queue, raw)
+        return
+
+    key = f"{PET_TTS_KEY_PREFIX}:{unique_id}"
+    if await queue.redis.exists(key):
+        await queue.settle(raw)
+        return
+    status = "failed"
+    if response.strip() and time.time() < expires_at:
+        path = _pet_audio_directory() / f"pet_{unique_id}.wav"
+        try:
+            if not path.is_file():
+                await asyncio.to_thread(_write_pet_wav, response, path)
+            # A recovered WAV gets a full grace period after its new serving window.
+            await asyncio.to_thread(os.utime, path, None)
+            status = str(path)
+        except Exception:
+            logger.exception("response_worker.pet_tts_failed unique_id=%s", unique_id)
+    await _publish_result(queue, raw, key, status, PET_TTS_TTL_S)
+    if status != "failed":
+        logger.info("response_worker.pet_tts_ready unique_id=%s", unique_id)
+
+
+async def pet_tts_task(_bot):
+    queue = SpeechQueue(async_redis_client, PET_TTS_QUEUE, "pet_tts")
+    logger.info("response_worker.pet_tts_queue_started queue=%s", queue.name)
+    next_sweep = 0.0
+    while True:
+        if time.monotonic() >= next_sweep:
+            next_sweep = time.monotonic() + _PET_AUDIO_SWEEP_INTERVAL_S
+            try:
+                await _sweep_pet_audio(queue.redis)
+            except Exception:
+                logger.exception("response_worker.pet_tts_sweep_failed")
+        try:
+            raw, _ = await queue.receive()
+            if raw is not None:
+                await _serve_pet_tts(queue, raw)
+        except Exception:
+            logger.exception("response_worker.pet_tts_queue_error")
+            await asyncio.sleep(1)
 
 
 async def process_derf_response_queue(bot):

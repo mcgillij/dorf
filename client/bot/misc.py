@@ -50,7 +50,7 @@ class MiscCog(commands.Cog):
             out = []
             for name, queue in (
                 ("whisper (STT)", WHISPER_DEAD_QUEUE),
-                ("voice responses", VOICE_RESPONSE_DEAD_QUEUE),
+                ("responses", VOICE_RESPONSE_DEAD_QUEUE),
                 ("speech (TTS/playback)", VOICE_SPEECH_DEAD_QUEUE),
             ):
                 depth = redis_client.llen(queue)

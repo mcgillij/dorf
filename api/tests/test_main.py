@@ -1,8 +1,10 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from unittest.mock import Mock
 
 import pytest
+from redis.exceptions import ConnectionError
 from fakeredis import FakeStrictRedis
 from fastapi.testclient import TestClient
 
@@ -51,9 +53,10 @@ def test_process_query_pushes_plain_text(api):
     }
 
 
-def test_process_query_rejects_missing_field(api):
+@pytest.mark.parametrize("payload", [{"wrong": "field"}, {"query": "  "}, {"query": 42}])
+def test_process_query_rejects_invalid_text(api, payload):
     c, _ = api
-    resp = c.post("/api/process_query", json={"wrong": "field"})
+    resp = c.post("/api/process_query", json=payload)
     assert resp.status_code == 422
 
 
@@ -65,6 +68,44 @@ def test_process_query_ids_dont_collide(api):
     assert a != b
 
 
+def test_process_query_uses_the_recorded_submission_id(api, monkeypatch):
+    client, fake = api
+    operation = Mock(return_value="previous-id")
+    monkeypatch.setattr(fake, "eval", operation)
+    headers = {"Idempotency-Key": "picked-for-this-query"}
+
+    first = client.post("/api/process_query", json={"query": "same"}, headers=headers)
+    again = client.post("/api/process_query", json={"query": "same"}, headers=headers)
+
+    assert first.json() == again.json() == {"unique_id": "previous-id"}
+    first_args, again_args = [call.args for call in operation.call_args_list]
+    assert first_args[1:5] == again_args[1:5]  # Redis keys and prompt digest are stable.
+    assert first_args[2:4] == ("pet_submission:picked-for-this-query", "response_queue")
+    assert json.loads(first_args[5])["message"] == "same"
+    assert first_args[-1] == 3600
+
+
+@pytest.mark.parametrize("key", ["", "spaces inside", "x" * 129])
+def test_process_query_rejects_invalid_retry_key(api, key):
+    client, fake = api
+    response = client.post("/api/process_query", json={"query": "hi"}, headers={"Idempotency-Key": key})
+    assert response.status_code == 422
+    assert fake.llen("response_queue") == 0
+
+
+def test_process_query_reports_conflict_and_queue_unavailable(api, monkeypatch):
+    client, fake = api
+    operation = Mock(side_effect=["", ConnectionError("unavailable")])
+    monkeypatch.setattr(fake, "eval", operation)
+    headers = {"Idempotency-Key": "retry-key"}
+
+    conflicting = client.post("/api/process_query", json={"query": "different"}, headers=headers)
+    unavailable = client.post("/api/process_query", json={"query": "hi"}, headers=headers)
+
+    assert conflicting.status_code == 409
+    assert unavailable.status_code == 503
+
+
 def test_fetch_response_returns_and_deletes_key(api):
     c, fake = api
     fake.set("response:abc123", "the answer")
@@ -74,6 +115,18 @@ def test_fetch_response_returns_and_deletes_key(api):
     # The old code deleted the bare id, never the fetched key — repeat polls
     # replayed the same answer until the 3600s TTL.
     assert fake.get("response:abc123") is None
+
+
+def test_fetch_response_can_be_retried_for_a_pet_result(api):
+    client, fake = api
+    fake.set("pet_response:abc123", "the answer", ex=3600)
+
+    for _ in range(2):
+        response = client.post("/api/fetch_response", json={"unique_id": "abc123"})
+        assert response.status_code == 200
+        assert response.json() == {"response": "the answer"}
+
+    assert 0 < fake.ttl("pet_response:abc123") <= 3600
 
 
 def test_concurrent_fetches_consume_response_only_once(api, monkeypatch):
@@ -139,6 +192,7 @@ def test_tts_missing_key_404(api):
     c, _ = api
     resp = c.get("/api/tts/nope")
     assert resp.status_code == 404
+    assert resp.headers["X-Dorf-TTS-State"] == "pending"
 
 
 def test_tts_failed_marker_404(api):
@@ -148,6 +202,7 @@ def test_tts_failed_marker_404(api):
     fake.set("pet_tts:abc123", "failed")
     resp = c.get("/api/tts/abc123")
     assert resp.status_code == 404
+    assert resp.headers["X-Dorf-TTS-State"] == "failed"
 
 
 def test_tts_serves_wav_bytes(api, tmp_path):
@@ -180,6 +235,7 @@ def test_tts_file_gone_404(api, tmp_path):
     fake.set("pet_tts:abc123", str(tmp_path / "vanished.wav"))
     resp = c.get("/api/tts/abc123")
     assert resp.status_code == 404
+    assert resp.headers["X-Dorf-TTS-State"] == "unavailable"
 
 
 def test_tts_requires_token(api, monkeypatch):

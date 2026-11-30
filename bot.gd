@@ -26,7 +26,8 @@ const TTS_POLL_INTERVAL_S := 2.0
 const TTS_BUDGET_S := 30.0  # synthesis takes seconds; give it room
 
 var _tts_player: AudioStreamPlayer
-# Bumps per fetch; a newer query invalidates an older poll loop.
+var _tts_http: AwaitableHTTPRequest
+# A newly submitted query invalidates an older audio download.
 var _tts_fetch_seq := 0
 
 func _ready() -> void:
@@ -42,6 +43,9 @@ func _ready() -> void:
 	# reuse swaps .stream and plays again.
 	_tts_player = AudioStreamPlayer.new()
 	add_child(_tts_player)
+	_tts_http = AwaitableHTTPRequest.new()
+	_tts_http.timeout = 5.0
+	add_child(_tts_http)
 	connect_signals()
 	$Timer.timeout.connect(back_to_idle)
 	$Timer.start()
@@ -109,6 +113,9 @@ func _show_send_error(message: String) -> void:
 	$Timer.start()
 
 func _on_input_window_send(query: String) -> void:
+	_tts_fetch_seq += 1
+	var speech_seq := _tts_fetch_seq
+	_tts_player.stop()
 	dorf.play(&"thinking")
 	var result := await do_http_query(query)
 	if result.is_empty() or not result.has("unique_id"):
@@ -122,33 +129,34 @@ func _on_input_window_send(query: String) -> void:
 		return
 	# Surface the answer in the pet's window — it used to be write-only.
 	$TextInputWindow.show_response(str(text_response["response"]))
-	_fetch_and_play_tts(unique_id)  # fire-and-forget: text never blocks on audio
+	_fetch_and_play_tts(unique_id, speech_seq)  # Show the text while audio is pending.
 	dorf.play(&"talking")
 	$Timer.start()  # Restart the timer for next poll
 
 func _sleep_s(seconds: float) -> void:
 	await get_tree().create_timer(seconds).timeout
 
-func _fetch_and_play_tts(unique_id: String) -> void:
-	# Poll GET /api/tts/{uid} until the response worker's synth lands
-	# (404 while pending), then play it locally. Text is already on screen;
-	# a dead TTS backend just means silence — never an error surfaced.
-	_tts_fetch_seq += 1
-	var seq := _tts_fetch_seq
+func _fetch_and_play_tts(unique_id: String, seq: int) -> void:
 	var url := fastapi_endpoint + "/api/tts/" + unique_id
 	var deadline_ms := Time.get_ticks_msec() + int(TTS_BUDGET_S * 1000.0)
 	while Time.get_ticks_msec() < deadline_ms:
 		if seq != _tts_fetch_seq:
 			return  # a newer query owns the fetch channel
-		# Share the query http node (state polls have their own); wait out
-		# an in-flight request instead of failing the poll.
-		if not await _wait_http_ready(http, 2.0):
+		if not await _wait_http_ready(_tts_http, 2.0):
 			await _sleep_s(TTS_POLL_INTERVAL_S)
 			continue
-		var resp := await http.async_request(url, _api_headers())
-		if resp.success() and resp.status_ok():
-			_play_tts_bytes(resp.bytes)
+		if seq != _tts_fetch_seq:
 			return
+		var resp := await _tts_http.async_request(url, _api_headers())
+		if seq != _tts_fetch_seq:
+			return
+		if resp.success():
+			if resp.status_ok():
+				_play_tts_bytes(resp.bytes)
+				return
+			var state: String = resp.headers.get("x-dorf-tts-state", "")
+			if state in ["failed", "unavailable"] or resp.status in [401, 403]:
+				return
 		await _sleep_s(TTS_POLL_INTERVAL_S)
 
 func _play_tts_bytes(bytes: PackedByteArray) -> void:
@@ -163,42 +171,45 @@ func _play_tts_bytes(bytes: PackedByteArray) -> void:
 	_tts_player.play()
 
 func do_http_get_unique_id(unique_id: String) -> Dictionary:
-	if not await _wait_http_ready(http):
-		_show_send_error("dorf api: request channel busy, try again")
-		return {}
-	var data = {
-		"unique_id": unique_id
-	}
-	var json_data = JSON.stringify(data)
-	var resp := await http.async_request(
-		fastapi_endpoint + "/api/fetch_response",
-		_api_headers(),
-		HTTPClient.METHOD_POST,
-		json_data
-	)
-	if resp.success() and resp.status_ok():
-		return resp.body_as_json()
-	print("Request failed")
-	print("Status:", resp.status)
+	var json_data := JSON.stringify({"unique_id": unique_id})
+	for attempt in range(2):
+		if not await _wait_http_ready(http):
+			return {}
+		var resp := await http.async_request(
+			fastapi_endpoint + "/api/fetch_response",
+			_api_headers(),
+			HTTPClient.METHOD_POST,
+			json_data
+		)
+		if resp.success() and resp.status_ok():
+			return resp.body_as_json()
+		# A fetch can reuse the same request ID after a transport error.
+		if resp.success() and resp.status != 502 and resp.status != 503:
+			break
+		if attempt == 0:
+			await _sleep_s(0.5)
 	return {}
 
 func do_http_query(query: String) -> Dictionary:
-	if not await _wait_http_ready(http):
-		return {}
-	var data = {
-		"query": query
-	}
-	var json_data = JSON.stringify(data)
-	var resp := await http.async_request(
-		fastapi_endpoint + "/api/process_query",
-		_api_headers(),
-		HTTPClient.METHOD_POST,
-		json_data
-	)
-	if resp.success() and resp.status_ok():
-		return resp.body_as_json()
-	print("Request failed")
-	print("Status:", resp.status)
+	var json_data := JSON.stringify({"query": query})
+	var headers := _api_headers()
+	var retry_key := Crypto.new().generate_random_bytes(16).hex_encode()
+	headers.append("Idempotency-Key: " + retry_key)
+	for attempt in range(2):
+		if not await _wait_http_ready(http):
+			return {}
+		var resp := await http.async_request(
+			fastapi_endpoint + "/api/process_query",
+			headers,
+			HTTPClient.METHOD_POST,
+			json_data
+		)
+		if resp.success() and resp.status_ok():
+			return resp.body_as_json()
+		if resp.success() and resp.status not in [502, 503, 504]:
+			break
+		if attempt == 0:
+			await _sleep_s(0.5)
 	return {}
 
 func toggle_window() -> void:

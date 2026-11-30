@@ -10,11 +10,14 @@ restored around each test so nothing leaks into the global registry.
 import asyncio
 import io
 import json
+import os
 import struct
 import sys
+import time
 import wave
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -37,24 +40,27 @@ def _tiny_wav(path: str) -> None:
 
 
 class _FakeRedis:
-    """In-memory redis stand-in: set/get/ex plus a scripted rpop queue."""
+    """Record the result and optional audio job from a publication call."""
 
-    def __init__(self, items=None):
+    def __init__(self):
         self._data = {}
-        self._queue = list(items or [])
+        self.audio_jobs = []
 
-    def set(self, name, value, ex=None):
-        self._data[name] = value
-        return True
+    async def exists(self, name):
+        return name in self._data
 
     def get(self, name):
         return self._data.get(name)
 
-    def rpop(self, name):
-        return self._queue.pop(0) if self._queue else None
-
-    def lpush(self, name, value):
-        self._queue.insert(0, value)
+    async def eval(self, script, count, *arguments):
+        _, result_key, marker, *destination = arguments[:count]
+        _, result, ttl, audio = arguments[count:]
+        assert ttl > 0
+        self._data[result_key] = result
+        if marker != result_key:
+            self._data[marker] = "1"
+        if destination:
+            self.audio_jobs.append(audio)
         return 1
 
 
@@ -120,24 +126,27 @@ def _worker_mod():
     return importlib.import_module(RESPONSE_WORKER)
 
 
-def _run_one_task(worker, items, bot_stub, monkeypatch, tmp_path, provider):
-    # Queue items are JSON strings (the worker json.loads them).
-    monkeypatch.setattr(
-        worker, "redis_client", _FakeRedis([json.dumps(i) for i in items])
-    )
-
+def _run_one_task(worker, item, bot_stub, monkeypatch, tmp_path, provider):
     def _synth(text, voice, output_wav):
         provider().synthesize(text, voice, output_wav)
 
     monkeypatch.setattr(worker, "synthesize", _synth)
     monkeypatch.setenv("AUDIO_OUTPUT_DIR", str(tmp_path))
-    with pytest.raises(asyncio.TimeoutError):
-        asyncio.run(
-            asyncio.wait_for(
-                worker.process_response_queue("response_queue", "response", bot_stub),
-                timeout=2.5,
-            )
-        )
+    redis = _FakeRedis()
+
+    async def scenario():
+        claim = worker.SpeechQueue(redis, "response_queue", "text_response")
+        await worker._answer_request(claim, json.dumps(item), "response", bot_stub)
+        # Returning from the response handler leaves audio for the other worker.
+        assert not list(tmp_path.rglob("*.wav"))
+        if item.get("source") == "godot":
+            assert await redis.exists(f"pet_response:{item['unique_id']}")
+            (audio,) = redis.audio_jobs
+            audio_claim = worker.SpeechQueue(redis, worker.PET_TTS_QUEUE, "pet_tts")
+            await worker._serve_pet_tts(audio_claim, audio)
+
+    asyncio.run(scenario())
+    return redis
 
 
 def _bot_stub(response: str):
@@ -151,34 +160,33 @@ def test_godot_source_synthesizes_and_publishes_key(
     fake_provider, monkeypatch, tmp_path
 ):
     worker = _worker_mod()
-    _run_one_task(
+    fake = _run_one_task(
         worker,
-        [dict(unique_id="u1", message="hi", source="godot")],
+        dict(unique_id="u1", message="hi", source="godot"),
         _bot_stub("hello pet"),
         monkeypatch,
         tmp_path,
         fake_provider,
     )
-    fake = worker.redis_client
-    assert fake.get("response:u1") == "hello pet"
+    assert fake.get("pet_response:u1") == "hello pet"
+    assert fake.get("response:u1") is None
     wav = fake.get("pet_tts:u1")
     assert wav is not None and Path(wav).is_absolute()
-    assert wav == str(tmp_path / "pet_u1.wav")
+    assert wav == str(tmp_path / "pet-speech" / "pet_u1.wav")
     assert Path(wav).exists()  # the fake provider really wrote the wav
 
 
 def test_godot_source_empty_response_marks_failed(fake_provider, monkeypatch, tmp_path):
     worker = _worker_mod()
-    _run_one_task(
+    fake = _run_one_task(
         worker,
-        [dict(unique_id="u2", message="hi", source="godot")],
+        dict(unique_id="u2", message="hi", source="godot"),
         _bot_stub(""),
         monkeypatch,
         tmp_path,
         fake_provider,
     )
-    fake = worker.redis_client
-    assert fake.get("response:u2") == ""
+    assert fake.get("pet_response:u2") == ""
     assert fake.get("pet_tts:u2") == "failed"
 
 
@@ -192,15 +200,15 @@ def test_godot_source_synth_failure_marks_failed(
             raise RuntimeError("backend exploded")
 
     worker = _worker_mod()
-    _run_one_task(
+    fake = _run_one_task(
         worker,
-        [dict(unique_id="u3", message="hi", source="godot")],
+        dict(unique_id="u3", message="hi", source="godot"),
         _bot_stub("hello pet"),
         monkeypatch,
         tmp_path,
         ExplodingProvider,
     )
-    assert worker.redis_client.get("pet_tts:u3") == "failed"
+    assert fake.get("pet_tts:u3") == "failed"
 
 
 def test_discord_source_untouched(monkeypatch, tmp_path):
@@ -211,14 +219,77 @@ def test_discord_source_untouched(monkeypatch, tmp_path):
         raise AssertionError("provider must not resolve for non-godot sources")
 
     worker = _worker_mod()
-    _run_one_task(
+    fake = _run_one_task(
         worker,
-        [dict(unique_id="u4", message="hi")],
+        dict(unique_id="u4", message="hi"),
         _bot_stub("hello discord"),
         monkeypatch,
         tmp_path,
         must_not_be_called,
     )
-    fake = worker.redis_client
     assert fake.get("response:u4") == "hello discord"
+    assert not fake.audio_jobs
     assert "pet_tts:u4" not in fake._data
+
+
+def test_pet_audio_skips_expired_jobs(monkeypatch, tmp_path):
+    worker = _worker_mod()
+    monkeypatch.setenv("AUDIO_OUTPUT_DIR", str(tmp_path))
+    redis = _FakeRedis()
+    queue = worker.SpeechQueue(redis, worker.PET_TTS_QUEUE, "pet_tts")
+    job = json.dumps({"unique_id": "old", "response": "stale", "expires_at": 0})
+
+    asyncio.run(worker._serve_pet_tts(queue, job))
+
+    assert redis.get("pet_tts:old") == "failed"
+    assert not list(tmp_path.rglob("*.wav"))
+
+
+def test_pet_audio_sweeper_only_deletes_managed_wavs_without_live_keys(monkeypatch, tmp_path):
+    worker = _worker_mod()
+    monkeypatch.setenv("AUDIO_OUTPUT_DIR", str(tmp_path))
+    managed = tmp_path / "pet-speech"
+    managed.mkdir()
+    expired = managed / "pet_expired.wav"
+    active = managed / "pet_active.wav"
+    fresh = managed / "pet_fresh.wav"
+    unrelated = managed / "recording.wav"
+    legacy = tmp_path / "pet_legacy.wav"
+    link = managed / "pet_link.wav"
+    cutoff = time.time() - worker.PET_TTS_TTL_S - worker._PET_AUDIO_GRACE_S - 1
+    for path in (expired, active, unrelated, legacy):
+        path.touch()
+        os.utime(path, (cutoff, cutoff))
+    fresh.touch()
+    link.symlink_to(legacy)
+
+    async def statuses(keys):
+        return [str(active) if key == "pet_tts:active" else None for key in keys]
+
+    redis = SimpleNamespace(mget=AsyncMock(side_effect=statuses))
+    asyncio.run(worker._sweep_pet_audio(redis))
+
+    assert not expired.exists()
+    assert all(path.exists() for path in (active, fresh, unrelated, legacy, link))
+    assert set(redis.mget.await_args.args[0]) == {"pet_tts:active", "pet_tts:expired"}
+
+
+def test_text_response_acknowledges_a_duplicate_after_the_result_was_fetched():
+    worker = _worker_mod()
+    redis = _FakeRedis()
+    queue = worker.SpeechQueue(redis, "response_queue", "text_response")
+    queue.settle = AsyncMock()
+    generate = AsyncMock(return_value="hello")
+    bot = SimpleNamespace(llm=SimpleNamespace(get_response=generate))
+    raw = json.dumps({"unique_id": "u5", "message": "hi"})
+
+    async def scenario():
+        await worker._answer_request(queue, raw, "response", bot)
+        assert redis._data.pop("response:u5") == "hello"
+        await worker._answer_request(queue, raw, "response", bot)
+
+    asyncio.run(scenario())
+
+    generate.assert_awaited_once_with("hi")
+    queue.settle.assert_awaited_once_with(raw)
+    assert redis.get("response:u5") is None

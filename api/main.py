@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+import re
 import uuid
+from hashlib import sha256
 from pathlib import Path
 
 import redis
@@ -25,6 +27,19 @@ DORF_API_TOKEN = os.getenv("DORF_API_TOKEN") or None
 
 RESPONSE_QUEUE = "response_queue"
 RESPONSE_KEY_PREFIX = "response"
+PET_RESPONSE_KEY_PREFIX = "pet_response"
+_SUBMISSION_TTL_S = 3600
+_IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_QUEUE_IDEMPOTENT_QUERY = """
+local previous = redis.call('GET', KEYS[1])
+if previous then
+    if string.sub(previous, 1, 64) ~= ARGV[1] then return '' end
+    return string.sub(previous, 65)
+end
+redis.call('LPUSH', KEYS[2], ARGV[2])
+redis.call('SET', KEYS[1], ARGV[1] .. ARGV[3], 'EX', ARGV[4])
+return ARGV[3]
+"""
 AVATAR_STATE_KEY = "avatar_state"
 # How long fetch_response waits for the bot's LLM answer. Env-tunable so
 # contract tests can shrink it.
@@ -81,19 +96,41 @@ def generate_unique_id() -> str:
 
 
 @app.post("/api/process_query")
-async def process_query(query: dict, _: None = Depends(require_token)):
+async def process_query(query: dict, request: Request, _: None = Depends(require_token)):
     text = query.get("query")
-    if not text or not isinstance(text, str):
+    if not isinstance(text, str) or not text.strip():
         raise HTTPException(status_code=422, detail="Missing 'query' string field")
+    retry_key = request.headers.get("idempotency-key")
+    if retry_key is not None and not _IDEMPOTENCY_KEY.fullmatch(retry_key):
+        raise HTTPException(status_code=422, detail="Invalid Idempotency-Key")
+
     unique_id = generate_unique_id()
     # source: "godot" is the pet's only entry point; the response worker uses
     # it to synthesize local speech (pet_tts:{uid}) instead of relying on the
     # command-side Discord voice path. Absence of the tag = Discord text
     # command, behavior unchanged.
-    payload = json.dumps(
-        {"unique_id": unique_id, "message": text, "source": "godot"}
-    )
-    await asyncio.to_thread(redis_client.lpush, RESPONSE_QUEUE, payload)
+    payload = json.dumps({"unique_id": unique_id, "message": text, "source": "godot"})
+    try:
+        if retry_key is None:
+            await asyncio.to_thread(redis_client.lpush, RESPONSE_QUEUE, payload)
+        else:
+            unique_id = await asyncio.to_thread(
+                redis_client.eval,
+                _QUEUE_IDEMPOTENT_QUERY,
+                2,
+                f"pet_submission:{retry_key}",
+                RESPONSE_QUEUE,
+                sha256(json.dumps(text).encode("ascii")).hexdigest(),
+                payload,
+                unique_id,
+                _SUBMISSION_TTL_S,
+            )
+    except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError) as error:
+        raise HTTPException(status_code=503, detail="Request queue is unavailable") from error
+    if not unique_id:
+        raise HTTPException(
+            status_code=409, detail="Idempotency-Key already used for a different query"
+        )
     return {"unique_id": unique_id}
 
 
@@ -107,13 +144,7 @@ async def get_result(unique_id: dict, _: None = Depends(require_token)) -> dict:
 
 @app.get("/api/tts/{unique_id}")
 async def get_tts(unique_id: str, _: None = Depends(require_token)):
-    """Serve the pet's local speech for a query (written by the response
-    worker after the LLM).
-
-    The pet_tts:{uid} value is an absolute wav path — the api process reads
-    it from disk. "failed" / missing / file-gone all 404 so the pet treats
-    it as text-only and gives up fast.
-    """
+    """Serve the WAV or describe its state in the X-Dorf-TTS-State header."""
     try:
         wav_path = await asyncio.to_thread(
             redis_client.get, f"pet_tts:{unique_id}"
@@ -121,10 +152,17 @@ async def get_tts(unique_id: str, _: None = Depends(require_token)):
     except Exception:
         wav_path = None
     if not wav_path or wav_path == "failed":
-        raise HTTPException(status_code=404, detail="No TTS for this query")
+        state = "failed" if wav_path == "failed" else "pending"
+        raise HTTPException(
+            status_code=404, detail="No TTS for this query", headers={"X-Dorf-TTS-State": state}
+        )
     path = Path(wav_path)
     if not path.is_file():
-        raise HTTPException(status_code=404, detail="No TTS for this query")
+        raise HTTPException(
+            status_code=404,
+            detail="No TTS for this query",
+            headers={"X-Dorf-TTS-State": "unavailable"},
+        )
     return FileResponse(path, media_type="audio/wav")
 
 
@@ -134,18 +172,17 @@ async def poll_redis_for_key(
     poll_interval_s: float = 0.5,
     max_wait_s: float | None = None,
 ) -> dict:
-    """Poll `response:{key}` for up to max_wait_s, then 504.
-
-    Mirrors the bot's poll_redis_for_key_with_timeout (utilities.py): the
-    response key carries a 3600s TTL, but an unbounded wait left Godot clients
-    hanging forever whenever the response worker was down.
-    """
+    """Read a pet result until its TTL, with a bounded wait for publication."""
     if max_wait_s is None:
         max_wait_s = RESPONSE_MAX_WAIT_S
-    redis_key = f"{RESPONSE_KEY_PREFIX}:{key}"
+    pet_key = f"{PET_RESPONSE_KEY_PREFIX}:{key}"
+    legacy_key = f"{RESPONSE_KEY_PREFIX}:{key}"
     deadline = asyncio.get_running_loop().time() + max_wait_s
     while True:
-        response = await asyncio.to_thread(redis_client.getdel, redis_key)
+        response = await asyncio.to_thread(redis_client.get, pet_key)
+        if response is None:
+            # Requests published by older workers used the consumable key.
+            response = await asyncio.to_thread(redis_client.getdel, legacy_key)
         if response is not None:
             return {"response": response}
         if asyncio.get_running_loop().time() >= deadline:

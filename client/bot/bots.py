@@ -17,6 +17,7 @@ from bot.voice_jobs import voice_time_us
 from bot.voice_session import RoomPlayback, VoiceSession, voice_watchdog
 
 from bot.workers.process_response_worker import (
+    pet_tts_task,
     process_derf_response_queue,
     process_nic_response_queue,
 )
@@ -339,6 +340,7 @@ class DerfBot(BaseBot):
                     ("derf_audio", derf_audio_task),
                     ("derf_playback", playback_derf_task),
                     ("derf_response_worker", process_derf_response_queue),
+                    ("pet_tts_worker", pet_tts_task),
                     ("derf_summarizer", process_derf_summarizer_queue),
                     ("derf_response_monitor", monitor_derf_response_queue),
                     ("derf_voice_control", monitor_voice_control_queue),
