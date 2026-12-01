@@ -73,6 +73,7 @@ EXTENTIONS = [
     "bot.poll",
     "bot.misc",
     "bot.search",
+    "bot.services",
     "bot.macro",
     "bot.faction",
     "bot.combo",

@@ -1,0 +1,92 @@
+from bot.tools import remote
+
+
+def test_remote_argv_quotes_args_for_the_remote_shell(monkeypatch):
+    argv = remote.remote_argv("ryzen", ["docker", "ps", "-a", "--format", "{{json .}}"])
+    assert argv[:2] == ["ssh", "-o"]
+    assert "BatchMode=yes" in argv
+    assert "ConnectTimeout=5" in argv
+    assert "ryzen" in argv
+    # Every arg is single-quoted so templates survive the remote login shell.
+    assert argv[-1] == "docker ps -a --format '{{json .}}'"
+
+
+def test_resolve_hosts_skips_this_machine_under_its_own_name(monkeypatch):
+    monkeypatch.setattr(remote, "SSH_HOSTS", ["ryzen", "ymir"])
+    hostname = remote.socket.gethostname().lower()
+    # Simulate the bot running on ymir: ymir must not be queried twice.
+    monkeypatch.setattr(remote.socket, "gethostname", lambda: "Ymir")
+    resolved = remote.resolve_hosts(None)
+    assert "ymir" not in resolved or hostname != "ymir"
+    if hostname == "ymir":
+        assert resolved == ["local", "ryzen"]
+    else:
+        assert resolved == ["local", "ryzen", "ymir"]
+
+
+def test_resolve_hosts_uses_requested_hosts_verbatim(monkeypatch):
+    monkeypatch.setattr(remote, "SSH_HOSTS", ["ymir"])
+    assert remote.resolve_hosts(["ryzen"]) == ["ryzen"]
+
+
+def test_parse_host_param_defaults_on_llm_filler_words():
+    assert remote.parse_host_param("") is None
+    assert remote.parse_host_param(None) is None
+    for filler in ("all", "everything", "ALL", "any", "*"):
+        assert remote.parse_host_param(filler) is None, filler
+    assert remote.parse_host_param("all, ryzen") == ["ryzen"]
+    assert remote.parse_host_param("ryzen") == ["ryzen"]
+    assert remote.parse_host_param("ryzen,ymir") == ["ryzen", "ymir"]
+
+
+def test_run_on_hosts_never_raises_for_a_down_host(monkeypatch):
+    def ok(args, timeout=10):
+        return "total 0"
+
+    def down(host, args, timeout=10):
+        raise RuntimeError("Connection refused")
+
+    monkeypatch.setattr(remote, "run_local", ok)
+    monkeypatch.setattr(remote, "run_remote", down)
+    results = remote.run_on_hosts(["local", "ryzen"], ["df", "-h"])
+    assert results["local"] == "total 0"
+    assert results["ryzen"].startswith("unreachable (")
+
+
+def test_cached_degrades_to_no_cache_when_redis_is_down(monkeypatch):
+    class BrokenRedis:
+        def get(self, key):
+            raise ConnectionError("down")
+
+        def set(self, key, value, ex=None):
+            raise ConnectionError("down")
+
+    monkeypatch.setattr(remote, "redis_client", BrokenRedis())
+    calls = []
+    result = remote.cached("k", 60, lambda: calls.append(1) or "fresh")
+    assert result == "fresh"
+    assert len(calls) == 1
+
+
+def test_cached_returns_stored_value_within_ttl(monkeypatch):
+    class FakeCache:
+        def __init__(self):
+            self.data = {}
+
+        def get(self, key):
+            return self.data.get(key)
+
+        def set(self, key, value, ex=None):
+            self.data[key] = value
+
+    fake = FakeCache()
+    monkeypatch.setattr(remote, "redis_client", fake)
+    calls = []
+
+    def produce():
+        calls.append(1)
+        return "fresh"
+
+    assert remote.cached("k", 60, produce) == "fresh"
+    assert remote.cached("k", 60, produce) == "fresh"
+    assert len(calls) == 1

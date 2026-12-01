@@ -18,6 +18,8 @@ from bot.constants import (
     VOICE_RESPONSE_DEAD_QUEUE,
 )
 from bot.redis_client import async_redis_client
+from bot.lms import query_with_tools
+from bot.tools.intents import uses_tools
 from bot.tts import synthesize
 from bot.workers.speech_queue import SpeechQueue
 
@@ -76,7 +78,20 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         return
 
     try:
-        response = await bot.llm.get_response(message) or ""
+        if uses_tools(message):
+            # Tool questions (service status, date/time) run through the LM
+            # Studio tool path; on failure fall back to the normal chat LLM.
+            try:
+                response = await query_with_tools(message)
+            except Exception:
+                logger.exception(
+                    "response_worker.tool_path_failed queue=%s unique_id=%s",
+                    queue.name,
+                    unique_id,
+                )
+                response = await bot.llm.get_response(message) or ""
+        else:
+            response = await bot.llm.get_response(message) or ""
         if not isinstance(response, str):
             raise TypeError("Expected model response text")
     except Exception:

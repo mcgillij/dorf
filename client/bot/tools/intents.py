@@ -1,0 +1,113 @@
+"""Cheap regex routing for the pet response worker: which user messages should
+bypass AnythingLLM and run through the LM Studio tool path instead. Deliberately
+conservative — a missed match just falls back to the normal chat flow, while a
+false positive yanks a normal conversation onto the tool model."""
+
+import re
+
+# Service / host status
+_SERVICE_PATTERNS = [
+    r"\bdocker\b",
+    r"\bcontainers?\b",
+    r"\bryzen\b",
+    r"\bymir\b",
+    r"\buptime\b",
+    r"how (are|is) (my|the) (services?|containers?|stack|servers?|hosts?)\b",
+    r"(services?|containers?|stack) (doing|status|health)",
+    r"what('s| is) (running|up) on\b",
+    r"^is (my |the )?(services?|servers?|host|stack|container) .*(up|running)",
+]
+
+# Date / time questions (get_current_datetime tool)
+_DATETIME_PATTERNS = [
+    r"what (day|month|year|date) (is it|is today|do we have)",
+    r"what time is it",
+    r"what('s| is) the (date|time|day)\b",
+    r"today'?s date",
+    r"current (date|time|month)",
+    r"\bwhat month (is it|are we)\b",
+]
+
+# Weather (get_current_weather tool)
+_WEATHER_PATTERNS = [
+    r"\bweather\b",
+    r"how (cold|hot|warm) is it",
+    r"temperature (outside|today|right now)",
+    r"raining",
+]
+
+# Disk space (get_disk_usage tool)
+_DISK_PATTERNS = [
+    r"\bdisk (usage|space|health)\b",
+    r"how much (free|disk|storage) space",
+    r"\bstorage\b",
+]
+
+# Tailscale peers (get_tailscale_status tool)
+_TAILSCALE_PATTERNS = [
+    r"\btailscale\b",
+    r"\btailnet\b",
+]
+
+# Certificates (get_ssl_expiry tool)
+_SSL_PATTERNS = [
+    r"\bssl\b",
+    r"\btls\b",
+    r"certificates?.*(expir|renew|valid|days)",
+    r"how (many|long).*(days|until).*cert",
+    r"days left on\b.*cert",
+]
+
+# Container logs (get_container_logs tool)
+_LOGS_PATTERNS = [
+    r"\blogs?\b",
+    r"why did .* (crash|die|stop|fail)",
+    r"what happened to .*",
+]
+
+# Memory / load (get_memory_and_load tool)
+_MEMORY_PATTERNS = [
+    r"\b(ram|memory usage|load average|load)\b",
+    r"how much (ram|memory)",
+]
+
+# GPU (get_gpu_status tool)
+_GPU_PATTERNS = [
+    r"\bgpu\b",
+    r"graphics card",
+    r"\bvram\b",
+]
+
+# Failed units (get_failed_services tool)
+_FAILED_PATTERNS = [
+    r"failed (services|units)",
+    r"failing (services|units)",
+    r"systemd.*(failed|failing)",
+    r"which (services|units) (are )?failing",
+]
+
+# Service health probe (get_service_health tool)
+_HEALTH_PATTERNS = [
+    r"is .*(up|down|online|reachable)\?",
+    r"health (check|of) ",
+    r"check (the )?(url|link|website|site|endpoint|service)",
+]
+
+_COMPILED = (
+    [re.compile(p, re.IGNORECASE) for p in _SERVICE_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _DATETIME_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _WEATHER_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _DISK_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _TAILSCALE_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _SSL_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _LOGS_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _MEMORY_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _GPU_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _FAILED_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _HEALTH_PATTERNS]
+)
+
+
+def uses_tools(message: str) -> bool:
+    """True when a message looks like a tool question (services, date/time)."""
+    return any(p.search(message) for p in _COMPILED)

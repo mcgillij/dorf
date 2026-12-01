@@ -4,6 +4,7 @@ from typing import List, Dict
 import logging
 
 from bot.tools.searxng_search import search_internet
+from bot.tools.registry import DEFAULT_TOOLS, TOOL_QUERY_SUFFIX
 
 from bot.constants import MAX_PREDICTION_ROUNDS
 from bot.chroma import RAGContextBuilder, collection
@@ -327,6 +328,23 @@ Query:
         model,
         final_query,
         tools,
+        callback=callback,
+    )
+    return response
+
+
+async def query_with_tools(query: str, callback=None) -> str:
+    """Answer a query using the default tool set from the registry.
+
+    The generic entry point for tool-augmented questions (service status,
+    date/time, and future tools). search_with_tool stays separate because it
+    owns the RAG flow and a callback-carrying search tool."""
+    model = await get_model()
+    logger.info("Tool-path query: %s", query)
+    response = await wrap_model_act(
+        model,
+        query + TOOL_QUERY_SUFFIX,
+        DEFAULT_TOOLS,
         callback=callback,
     )
     return response

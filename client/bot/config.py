@@ -51,6 +51,43 @@ CAPTURE_PERSONA = os.getenv("CAPTURE_PERSONA", "derf").strip().lower()
 CHAT_CHANNEL_ID = _require_int("CHAT_CHANNEL_ID")
 WHEREAMI = os.getenv("WHEREAMI", "")
 
+# Tool-call framework
+# Remote hosts queried over SSH by the status tools (comma separated). The
+# host the bot runs on is always included as "local", and a configured host
+# whose name matches this machine's hostname is skipped, so a box never
+# reports on itself twice under two names.
+SSH_HOSTS = [
+    host.strip() for host in os.getenv("SSH_HOSTS", "").split(",") if host.strip()
+]
+# How long a docker status report is reused before re-querying the hosts.
+DOCKER_STATUS_CACHE_TTL = int(os.getenv("DOCKER_STATUS_CACHE_TTL", "60"))
+# Cache lifetimes for the other status tools.
+DISK_CACHE_TTL = int(os.getenv("DISK_CACHE_TTL", "30"))
+TAILSCALE_CACHE_TTL = int(os.getenv("TAILSCALE_CACHE_TTL", "60"))
+# Weather lookup: default location for wttr.in (empty = IP auto-detect).
+WEATHER_LOCATION = os.getenv("WEATHER_LOCATION", "")
+WEATHER_CACHE_TTL = int(os.getenv("WEATHER_CACHE_TTL", "900"))
+# TLS expiry check: hosts to inspect, "host" or "host:port", comma separated.
+# Unprivileged: each check is just a TLS handshake.
+SSL_HOSTS = [
+    target.strip()
+    for target in os.getenv("SSL_HOSTS", "").split(",")
+    if target.strip()
+]
+SSL_CACHE_TTL = int(os.getenv("SSL_CACHE_TTL", "3600"))
+# HTTP probes for service health checks (full URLs, comma separated).
+SERVICE_URLS = [
+    url.strip() for url in os.getenv("SERVICE_URLS", "").split(",") if url.strip()
+]
+SERVICE_HEALTH_CACHE_TTL = int(os.getenv("SERVICE_HEALTH_CACHE_TTL", "30"))
+# Cache lifetimes for the other status tools.
+MEMORY_CACHE_TTL = int(os.getenv("MEMORY_CACHE_TTL", "30"))
+GPU_CACHE_TTL = int(os.getenv("GPU_CACHE_TTL", "15"))
+FAILED_SERVICES_CACHE_TTL = int(os.getenv("FAILED_SERVICES_CACHE_TTL", "60"))
+# Discord user id allowed to run privileged commands (e.g. !services).
+# Empty disables the restriction.
+OWNER_DISCORD_ID = os.getenv("OWNER_DISCORD_ID", "")
+
 
 class AvatarState(Enum):
     IDLE = "idle"
