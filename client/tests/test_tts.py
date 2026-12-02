@@ -293,3 +293,24 @@ def test_text_response_acknowledges_a_duplicate_after_the_result_was_fetched():
     generate.assert_awaited_once_with("hi")
     queue.settle.assert_awaited_once_with(raw)
     assert redis.get("response:u5") is None
+
+
+def test_mobile_checks_and_context_skip_automatic_audio(monkeypatch):
+    worker = _worker_mod()
+    card = {"kind": "gpu", "checked_at": 123, "rows": [{"label": "local", "detail": "56°C", "attention": False}]}
+    check = AsyncMock(return_value=("One GPU", card))
+    monkeypatch.setitem(worker.CHECKS, "gpu load", ("checking_gpu", check))
+    bot = SimpleNamespace(llm=SimpleNamespace(get_response=AsyncMock(return_value="It was 56°C.")))
+    redis = _FakeRedis()
+    redis.set = AsyncMock()
+    queue = worker.SpeechQueue(redis, "response_queue", "text_response")
+    job = {"unique_id": "gpu", "message": "GPU load", "source": "android"}
+    asyncio.run(worker._answer_request(queue, json.dumps(job), "response", bot))
+    assert redis.set.await_args.args == ("pet_stage:gpu", "checking_gpu")
+    assert json.loads(redis.get("pet_result:gpu")) == {"response": "One GPU", "card": card, "speech_on_demand": True}
+    follow = dict(job, unique_id="follow", message="How hot was it?", context={"question": "GPU load", "answer": "56°C"})
+    asyncio.run(worker._answer_request(queue, json.dumps(follow), "response", bot))
+    assert redis.set.await_args.args == ("pet_stage:follow", "working")
+    assert "56°C" in bot.llm.get_response.await_args.args[0]
+    assert follow["message"] in bot.llm.get_response.await_args.args[0]
+    assert redis.audio_jobs == []

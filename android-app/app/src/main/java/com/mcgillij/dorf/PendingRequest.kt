@@ -9,12 +9,16 @@ internal data class PendingRequest(
     val id: String? = null,
     val resume: Boolean = true,
     val retryable: Boolean = true,
+    val reference: ReplyReference? = null,
 ) {
+    val canRetry: Boolean get() = !resume && retryable
+
     fun expiresNow(): Boolean = System.currentTimeMillis() - createdAt !in 0 until 3_600_000L
 
     fun encode(): String = JSONObject()
         .put("prompt", prompt).put("key", key)
         .put("created_at", createdAt).put("id", id)
+        .put("context", reference?.json())
         .put("resume", resume).put("retryable", retryable)
         .toString()
 
@@ -29,12 +33,63 @@ internal data class PendingRequest(
                 prompt = value.getString("prompt"), key = value.getString("key"),
                 createdAt = value.getLong("created_at"), id = id,
                 resume = value.getBoolean("resume"), retryable = value.getBoolean("retryable"),
+                reference = ReplyReference.read(value.optJSONObject("context")),
             )
         }
     }
 }
 
-internal data class Answer(val id: String, val text: String)
+internal data class ReplyReference(val question: String, val answer: String) {
+    fun json() = JSONObject().put("question", question).put("answer", answer)
+    companion object {
+        fun read(value: JSONObject?) = value?.let { ReplyReference(it.getString("question"), it.getString("answer")) }
+    }
+}
+
+internal data class ResultRow(val label: String, val detail: String, val attention: Boolean)
+
+internal data class ResultCard(val kind: String, val checkedAt: Long, val rows: List<ResultRow>) {
+    fun checkedTime(): String = java.text.DateFormat.getDateTimeInstance(
+        java.text.DateFormat.SHORT, java.text.DateFormat.SHORT
+    ).format(java.util.Date(checkedAt * 1000))
+
+    fun json(): JSONObject {
+        val items = org.json.JSONArray()
+        for (row in rows) items.put(JSONObject().put("label", row.label).put("detail", row.detail).put("attention", row.attention))
+        return JSONObject().put("kind", kind).put("checked_at", checkedAt).put("rows", items)
+    }
+
+    companion object {
+        fun read(value: JSONObject?): ResultCard? {
+            val items = value?.optJSONArray("rows") ?: return null
+            val rows = buildList {
+                for (i in 0 until items.length()) {
+                    val item = items.optJSONObject(i) ?: continue
+                    add(ResultRow(item.optString("label"), item.optString("detail"), item.optBoolean("attention")))
+                }
+            }
+            return ResultCard(value.optString("kind"), value.optLong("checked_at"), rows)
+        }
+    }
+}
+
+internal data class Answer(
+    val id: String, val text: String, val prompt: String? = null,
+    val card: ResultCard? = null, val speechOnDemand: Boolean = false,
+) {
+    fun replyText(row: ResultRow? = null): String = buildString {
+        append(text)
+        card?.let {
+            append("\nChecked at " + java.time.Instant.ofEpochSecond(it.checkedAt))
+            for (reading in row?.let(::listOf) ?: it.rows) append("\n${reading.label}: ${reading.detail}")
+        }
+    }
+
+    fun reference(row: ResultRow? = null): ReplyReference {
+        val question = listOfNotNull(prompt, row?.label).joinToString(" · ").ifBlank { "Dorf’s reply" }
+        return ReplyReference(question.take(1000), replyText(row).take(4000))
+    }
+}
 
 internal sealed interface RequestProgress {
     data class Acknowledged(val request: PendingRequest) : RequestProgress

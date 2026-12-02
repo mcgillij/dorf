@@ -9,20 +9,16 @@ import java.net.URI
 import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 
-internal data class Server(val url: String, val token: String) {
+internal data class Server(val url: String) {
     companion object {
-        fun fromInput(url: String, token: String): Server {
+        fun fromInput(url: String): Server {
             val uri = runCatching { URI(url.trim()) }.getOrNull()
             require(
                 uri != null && uri.scheme.equals("https", ignoreCase = true) &&
                     uri.host != null && uri.userInfo == null && uri.rawQuery == null &&
                     uri.rawFragment == null && (uri.port == -1 || uri.port in 1..65535)
             ) { "Enter the server’s full HTTPS URL." }
-            val trimmedToken = token.trim()
-            require(trimmedToken.isNotEmpty() && trimmedToken.all { it in '!'..'~' }) {
-                "Enter the pet API token."
-            }
-            return Server(uri.toASCIIString().trimEnd('/'), trimmedToken)
+            return Server(uri.toASCIIString().trimEnd('/'))
         }
     }
 }
@@ -65,43 +61,48 @@ internal class DorfApi(
     },
 ) {
     fun checkConnection(call: ApiCall) {
-        json(call, "/api/pet/status")
+        if (json(call, "/api/pet/status").optString("status") != "ok") {
+            throw ApiFailure("Unexpected readiness response. Check the server URL.", false)
+        }
     }
 
-    fun avatarState(call: ApiCall): String = json(call, "/api/avatar_state").optString("state")
+    fun requestStage(call: ApiCall, id: String): String = json(call, "/api/pet/requests/$id").optString("stage")
 
     fun advanceRequest(call: ApiCall, request: PendingRequest): RequestProgress {
         if (request.expiresNow()) throw ApiFailure("The retry window expired. Choose Ask again.", false)
 
         val id = request.id
         if (id == null) {
-            val acknowledgedId = submit(call, request.prompt, request.key)
+            val acknowledgedId = submit(call, request.prompt, request.key, request.reference)
             return RequestProgress.Acknowledged(request.copy(id = acknowledgedId))
         }
-        return RequestProgress.Completed(Answer(id, fetchAnswer(call, id)))
+        return RequestProgress.Completed(fetchAnswer(call, id))
     }
 
-    fun submit(call: ApiCall, prompt: String, key: String): String {
+    fun submit(call: ApiCall, prompt: String, key: String, reference: ReplyReference? = null): String {
         val result = json(
-            call, "/api/process_query", JSONObject().put("query", prompt), idempotencyKey = key
+            call, "/api/process_query", JSONObject().put("client", "android").put("query", prompt)
+                .put("context", reference?.json()), idempotencyKey = key
         )
         return (result.opt("unique_id") as? String)?.takeIf { it.matches(REQUEST_ID) }
             ?: throw ApiFailure("The server returned an incomplete acknowledgement.")
     }
 
-    fun fetchAnswer(call: ApiCall, id: String): String {
+    fun fetchAnswer(call: ApiCall, id: String): Answer {
         val result = json(
             call, "/api/fetch_response", JSONObject().put("unique_id", id), readTimeout = 135_000
         )
         val text = result.opt("response") as? String
             ?: throw ApiFailure("The server returned an incomplete reply.")
         if (text.isBlank()) throw ApiFailure("Dorf couldn’t generate an answer.", retryable = false)
-        return text
+        return Answer(id, text, card = ResultCard.read(result.optJSONObject("card")),
+            speechOnDemand = result.optBoolean("speech_on_demand"))
     }
 
     /** Poll until the WAV is ready, then stream it into the private cache. */
-    fun fetchSpeech(call: ApiCall, id: String, destination: File): Boolean {
+    fun fetchSpeech(call: ApiCall, id: String, destination: File, onDemand: Boolean = false): Boolean {
         require(id.matches(REQUEST_ID))
+        if (onDemand) json(call, "/api/pet/requests/$id/speech", JSONObject())
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
         while (deadline - System.nanoTime() > 0) {
             val outcome = request(call, "/api/tts/$id") { connection ->
@@ -181,7 +182,6 @@ internal class DorfApi(
             connection.readTimeout = timeout
             connection.instanceFollowRedirects = false
             connection.useCaches = false
-            connection.setRequestProperty("X-Dorf-Token", server.token)
             return run(connection)
         } finally {
             call.finish(connection)
@@ -189,7 +189,8 @@ internal class DorfApi(
     }
 
     private fun failure(status: Int): ApiFailure = when (status) {
-        401, 403 -> ApiFailure("The server rejected the API token. Check Connection settings.", false)
+        401 -> ApiFailure("Sign in to Tailscale and check the full Dorf server URL in Connection (HTTP 401).", false)
+        403 -> ApiFailure("Access denied (HTTP 403). Check that the server allows your Tailscale account.", false)
         409 -> ApiFailure("The server rejected the request key. Choose Ask again.", false)
         503 -> ApiFailure("The pet API or its queue is unavailable. Check the server.")
         504 -> ApiFailure("The server timed out. Retry to recover this request.")

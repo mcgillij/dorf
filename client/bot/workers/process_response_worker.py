@@ -20,6 +20,7 @@ from bot.constants import (
 from bot.redis_client import async_redis_client
 from bot.lms import query_with_tools
 from bot.tools.intents import uses_tools
+from bot.tools.pet_cards import CHECKS
 from bot.tts import synthesize
 from bot.workers.speech_queue import SpeechQueue
 
@@ -77,8 +78,22 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         await queue.settle(raw)
         return
 
+    mobile = task.get("source") == "android"
+    context = task.get("context") if mobile else None
+    check = CHECKS.get(message.strip().casefold()) if mobile and not context else None
+    if mobile:
+        await queue.redis.set(f"pet_stage:{unique_id}", check[0] if check else "working", ex=_RESPONSE_TTL_S)
+    question = message
+    if context:
+        message = (
+            f"Earlier question: {context['question']}\nEarlier reply: {context['answer']}\n"
+            f"Follow-up question: {question}"
+        )
+    card = None
     try:
-        if uses_tools(message):
+        if check:
+            response, card = await check[1]()
+        elif uses_tools(question):
             # Tool questions (service status, date/time) run through the LM
             # Studio tool path; on failure fall back to the normal chat LLM.
             try:
@@ -107,6 +122,12 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
             "response": response,
             "expires_at": time.time() + PET_TTS_TTL_S,
         })
+    if mobile:
+        result = {"response": response, "speech_on_demand": True}
+        if card is not None:
+            result["card"] = card
+        response = json.dumps(result)
+        response_key_prefix = "pet_result"
     key = f"{response_key_prefix}:{unique_id}"
     await _publish_result(queue, raw, key, response, _RESPONSE_TTL_S, marker=marker, pet_audio=pet_audio)
 

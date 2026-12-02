@@ -1,12 +1,58 @@
-<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Dorf" parent="android:style/Theme.Material.NoActionBar">
-        <item name="android:fontFamily">sans</item>
-        <item name="android:windowBackground">#161C19</item>
-        <item name="android:colorAccent">#C6E3A0</item>
-        <item name="android:statusBarColor">#161C19</item>
-        <item name="android:navigationBarColor">#161C19</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:windowBackground">@color/canvas</item>
+        <item name="android:colorAccent">@color/sage</item>
+        <item name="android:textColorPrimary">@color/ink</item>
+        <item name="android:textColorSecondary">@color/muted_ink</item>
+        <item name="android:statusBarColor">@color/canvas</item>
+        <item name="android:navigationBarColor">@color/canvas</item>
         <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/ConnectionDialogTheme</item>
     </style>
-    <string name="app_name">Dorf</string>
+    <style name="ConnectionDialogTheme" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">@color/sage</item>
+        <item name="android:colorBackground">@color/surface</item>
+        <item name="android:buttonBarButtonStyle">@style/DialogAction</item>
+        <item name="android:textColorPrimary">@color/ink</item>
+        <item name="android:textColorSecondary">@color/muted_ink</item>
+    </style>
+    <style name="DialogAction" parent="@android:style/Widget.Material.Button.Borderless.Colored">
+        <item name="android:textAllCaps">false</item>
+    </style>
+    <style name="Panel">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginTop">16dp</item>
+        <item name="android:orientation">vertical</item>
+        <item name="android:padding">16dp</item>
+        <item name="android:background">@drawable/answer_panel</item>
+    </style>
+    <style name="Heading">
+        <item name="android:fontFamily">serif</item>
+        <item name="android:textSize">23sp</item>
+        <item name="android:textColor">@color/ink</item>
+    </style>
+    <style name="Detail">
+        <item name="android:textSize">14sp</item>
+        <item name="android:textColor">@color/muted_ink</item>
+    </style>
+    <style name="Action" parent="@android:style/Widget.Material.Button.Borderless">
+        <item name="android:textAllCaps">false</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textColor">@color/action_text</item>
+        <item name="android:textSize">16sp</item>
+        <item name="android:minWidth">48dp</item>
+        <item name="android:minHeight">48dp</item>
+    </style>
+    <style name="PinnedQuestion" parent="Action">
+        <item name="android:background">@drawable/pinned_question</item>
+        <item name="android:backgroundTint">@null</item>
+        <item name="android:paddingHorizontal">16dp</item>
+        <item name="android:textSize">14sp</item>
+    </style>
+    <style name="Action.Send">
+        <item name="android:background">@drawable/send_button</item>
+        <item name="android:textColor">@color/send_text</item>
+    </style>
 </resources>

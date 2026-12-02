@@ -32,6 +32,10 @@ _ROCM_FIELD_RULES = [
 ]
 
 
+def _with_unit(value: str, unit: str) -> str:
+    return f"{value}{unit}" if re.fullmatch(r"\d+(?:\.\d+)?", value) else value
+
+
 def _parse_nvidia(output: str) -> list[str]:
     lines = []
     for line in output.splitlines():
@@ -40,7 +44,8 @@ def _parse_nvidia(output: str) -> list[str]:
             continue
         name, util, mem_used, mem_total, temp = fields
         lines.append(
-            f"{name}: {util} util, {mem_used} / {mem_total} VRAM, {temp}°C"
+            f"{name}: {_with_unit(util, '%')} load, {_with_unit(mem_used, ' MiB')} / "
+            f"{_with_unit(mem_total, ' MiB')} VRAM, {_with_unit(temp, '°C')}"
         )
     return lines
 
@@ -66,17 +71,17 @@ def _parse_rocm(output: str) -> list[str]:
         if "vram_used" in gpu_info and "vram_total" in gpu_info:
             used_gb = float(gpu_info["vram_used"]) / 1024**3
             total_gb = float(gpu_info["vram_total"]) / 1024**3
-            vram = f"{used_gb:.1f}/{total_gb:.1f} GB VRAM"
+            vram = f"{used_gb:.1f}/{total_gb:.1f} GiB VRAM"
         else:
             # Some rocm-smi versions only report allocation as a percentage.
-            vram = f"VRAM {gpu_info.get('vram_pct', '?')}"
+            vram = f"VRAM {_with_unit(gpu_info.get('vram_pct', '?'), '%')}"
         name = gpu_info.get("name", "GPU")
         util = gpu_info.get("util", "?")
-        lines.append(f"{name} (GPU{index}): {util} util, {vram}, {gpu_info['temp']}°C")
+        lines.append(f"{name} (GPU{index}): {_with_unit(util, '%')} load, {vram}, {_with_unit(gpu_info['temp'], '°C')}")
     return lines
 
 
-def _query_gpu(host: str) -> str:
+def gpu_measurements(host: str) -> list[str]:
     for args in (NVIDIA_ARGS, ROCM_ARGS):
         try:
             output = (
@@ -86,8 +91,12 @@ def _query_gpu(host: str) -> str:
             continue
         parsed = _parse_nvidia(output) or _parse_rocm(output)
         if parsed:
-            return f"{host}: " + "; ".join(parsed)
-    return f"{host}: no GPU detected"
+            return parsed
+    return []
+
+
+def _query_gpu(host: str) -> str:
+    return f"{host}: " + ("; ".join(gpu_measurements(host)) or "no GPU detected")
 
 
 def collect_gpu_status(hosts: list[str]) -> str:

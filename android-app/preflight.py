@@ -2,7 +2,6 @@
 """Check the pet API from a machine connected to the tailnet."""
 
 import argparse
-import getpass
 import http.client
 import json
 import os
@@ -37,7 +36,7 @@ def check(target: SplitResult, token: str) -> tuple[bool, str]:
     connection = http.client.HTTPSConnection(target.hostname, target.port, timeout=5)
     try:
         path = target.path.rstrip("/") + "/api/pet/status"
-        connection.request("GET", path, headers={"X-Dorf-Token": token})
+        connection.request("GET", path, headers={"X-Dorf-Token": token} if token else {})
         response = connection.getresponse()
         status = response.status
         payload = response.read(4097) if status in (200, 503) else b""
@@ -53,7 +52,7 @@ def check(target: SplitResult, token: str) -> tuple[bool, str]:
         connection.close()
 
     if status in (401, 403):
-        return False, "Access denied. Check the pet API token and tailnet access policy."
+        return False, "Access denied. Check the Dorf URL, Tailscale login, and server access settings."
     if 300 <= status < 400:
         return False, "The readiness endpoint redirected. Use the final HTTPS URL printed by Serve."
     if status == 404:
@@ -72,11 +71,13 @@ def check(target: SplitResult, token: str) -> tuple[bool, str]:
                 result = data
 
     if status == 200 and result.get("status") == "ok":
-        return True, "HTTPS verified, API token accepted, and Redis reachable."
+        return True, "HTTPS verified, access granted, and Redis reachable."
     if status == 200:
         return False, "The server returned an unexpected readiness response. Check the Serve target."
     if status == 503:
         detail = result.get("detail")
+        if detail == "Pet authentication is not configured":
+            return False, "Configure the allowed Tailscale login or a desktop token on the API."
         if detail == "The server has no pet API token configured":
             return False, "The API has no pet token configured. Check DORF_API_TOKEN on the server."
         if detail == "The request queue is unavailable":
@@ -89,14 +90,8 @@ def main() -> int:
     parser.add_argument("url", type=endpoint, help="the HTTPS server URL printed by Tailscale Serve")
     args = parser.parse_args()
     token = os.environ.get("DORF_API_TOKEN", "").strip()
-    if not token and sys.stdin.isatty():
-        try:
-            token = getpass.getpass("Pet API token: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print("\nToken entry cancelled.", file=sys.stderr)
-            return 1
-    if not token or any(not "!" <= char <= "~" for char in token):
-        parser.error("Enter a valid pet API token or set DORF_API_TOKEN in the environment.")
+    if any(not "!" <= char <= "~" for char in token):
+        parser.error("DORF_API_TOKEN must contain printable ASCII without spaces.")
 
     ok, message = check(args.url, token)
     print(message, file=sys.stdout if ok else sys.stderr)

@@ -29,7 +29,8 @@ ANDROID_HOME=/opt/android-sdk ./gradlew :app:testDebugUnitTest :app:lintDebug :a
 ```
 
 The JVM tests cover authentication, recovery from saved requests, and WAV
-downloads against a loopback HTTPS server. Add `--offline` once Gradle has cached
+downloads against a loopback HTTPS server. Local Android tests use Robolectric
+to exercise URL persistence and migration from token-based connections. Add `--offline` once Gradle has cached
 the test and lint dependencies. The preflight CLI has its own loopback tests and
 requires Python 3.11 or newer and OpenSSL to run them.
 
@@ -39,29 +40,24 @@ python3 -m unittest discover -s tests
 
 ## Private connection
 
-Use the existing Tailscale app on the phone. The server daemon is running and has a Tailscale DNS name. At planning time, it had no Serve listeners configured. Keep FastAPI on `127.0.0.1:8100` and use Tailscale Serve as the private HTTPS reverse proxy. Confirm that the phone is on the same tailnet, review the access policy for this host, and enable tailnet HTTPS if needed. [Tailscale on Android](https://tailscale.com/docs/install/android) · [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
+Use the existing Tailscale app on the phone. Keep FastAPI on `127.0.0.1:8100` and use Tailscale Serve as the private HTTPS reverse proxy. Confirm that the phone is on the same tailnet, review the access policy for this host, and enable tailnet HTTPS if needed. [Tailscale on Android](https://tailscale.com/docs/install/android) · [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
 
-Proposed server setup after checking the access policy:
+Mount Dorf at `/dorf` so another service can use the same hostname at `/`.
 
 ```sh
 tailscale serve status
-tailscale serve --bg --https=443 http://127.0.0.1:8100
+tailscale serve --bg --https=443 --set-path=/dorf http://127.0.0.1:8100
 ```
 
-Configure `DORF_API_TOKEN` and restart the API with the current code before enabling Serve. The desktop pet also uses this token when connecting to the same API instance. Use the HTTPS URL printed by Serve and the API token in the app’s **Connection** settings. **Test & save** checks `GET /api/pet/status` for authentication and Redis readiness. The app encrypts the saved token with a key in Android Keystore and uses standard HTTPS certificate verification. [Android Keystore](https://developer.android.com/privacy-and-security/keystore)
+Set `DORF_TAILSCALE_LOGIN` in `api/.env` to your exact Tailscale account login and restart the API. Serve supplies the signed-in user’s identity to the loopback API. Keep `DORF_API_TOKEN` configured for desktop clients that use it. [Serve identity headers](https://tailscale.com/docs/features/tailscale-serve#identity-headers)
 
-Once Serve is configured, run the preflight from `android-app/` on a machine
-connected to the tailnet. Use the URL from `tailscale serve status` on the server.
+Sign in to Tailscale on the phone and open Dorf. The private build uses its bundled HTTPS URL on first launch. **Connection** lets you change that URL. **Test** checks account access and Redis readiness, and **Save** works offline. Upgrades keep the saved URL and remove the old encrypted token.
+
+Run the preflight from a device signed in to the allowed account. This checks the same endpoint as Android without submitting a question.
 
 ```sh
-python3 preflight.py https://your-host.your-tailnet.ts.net
+env -u DORF_API_TOKEN python3 preflight.py https://your-host.your-tailnet.ts.net/dorf
 ```
-
-Enter the API token at the hidden prompt, or supply it in the `DORF_API_TOKEN`
-environment variable for a noninteractive run. The check sends a single HTTPS
-`GET /api/pet/status`. It verifies the certificate, checks authentication, and
-reports whether the API can reach Redis. It leaves the Serve configuration and
-request queue untouched.
 
 To prefill the URL in a local debug APK, create the Git-ignored file
 `app/src/debug/res/values/dorf_local_config.xml` under `android-app/`. Use your
@@ -69,29 +65,28 @@ Serve URL as the `default_server_url` value.
 
 ```xml
 <resources>
-    <string name="default_server_url" translatable="false">https://your-host.your-tailnet.ts.net</string>
+    <string name="default_server_url" translatable="false">https://your-host.your-tailnet.ts.net/dorf</string>
 </resources>
 ```
-
-Paste the token into **Connection** and tap **Test & save**. The dialog stays
-open when you switch to another app. If Android recreates Dorf, the dialog
-reopens and you can paste the token again.
 
 ## Pet behavior
 
 | Feature | Android behavior |
 | --- | --- |
-| Prompt and answer | Keep the draft visible, show sending and waiting states, and keep the last answer readable. Show connection and authentication errors in the app. |
+| Prompt and answer | Show the latest reply with its submitted question. When a reply arrives, clear the submitted text if the draft still matches. **Recent replies** stores up to 20 replies per server on this device. Open or copy a reply offline, or use **Clear history** to remove that server’s replies. |
+| Pinned questions | Tap **Service health** or **GPU load** below an empty prompt to run a check. The results show the check time and list unavailable readings first. Pin questions from their replies, up to three per server. Long-press a pin to remove it. |
+| Follow-ups | Tap a measurement or **Ask about this** on a current or saved reply. The next question includes a local copy of that reply and its readings, even after the server copy expires. **Remove** starts a standalone question. |
 | Dictation | **Dictate** opens the phone's speech recognition app and adds the result to the prompt. Review the prompt before tapping **Send**. |
-| Safe retry | Send a fresh `Idempotency-Key` to `/api/process_query` for each new prompt. Keep the submitted text and key until the API acknowledges it. Once the app has a `unique_id`, Retry calls `/api/fetch_response` with that ID. Ask again creates a new request. Allow the API's default 125-second wait for a reply. |
-| Avatar | Reuse the idle, thinking, and talking frames from `bot.tscn`. Poll `/api/avatar_state` while the app is visible. Use local request and playback state to animate the phone pet. |
-| Speech | Fetch `/api/tts/{unique_id}` on the existing audio path. Retry `pending` within a short budget and stop on `failed` or `unavailable`. Cache the latest WAV privately on the phone for Replay. Stop and Mute also suppress pending autoplay. Release the player when the app goes to the background. |
+| Safe retry | Send a fresh `Idempotency-Key` to `/api/process_query` for each new prompt. Keep the submitted text and key until the API acknowledges it. After acknowledgement, **Stop waiting** pauses the phone’s wait. **Check for reply** fetches the saved ID, including after an app restart. Sending a new question replaces the paused request. After a retryable failure, **Retry** reuses the saved request. Editing the draft offers **Send** and **Retry previous question**. **Ask again** explicitly starts a new request for the same question. Allow the API's default 125-second wait for a reply. |
+| Avatar | Reuse the idle, thinking, and talking frames from `bot.tscn`. Show progress from the active request while waiting. The talking animation follows audio playing on this phone. |
+| Speech | Ask the server to synthesize the mobile reply when autoplay or **Replay** needs it, then fetch `/api/tts/{unique_id}`. Retry `pending` within a short budget and stop on `failed` or `unavailable`. Cache the latest WAV privately on the phone for Replay. With **Read replies aloud** off, the phone downloads audio only when you tap **Replay**. Later replays use the cached WAV. **Stop audio** cancels pending playback or stops a reply already playing. Release the player when the app goes to the background. |
 | App lifecycle | Preserve the current draft and request identifiers across rotation and return to the app. Resume fetching an acknowledged reply on return. Limit submission retries to the service's one-hour key window. |
 
 ## Phone acceptance checks
 
-1. Verify `/api/health` through the Serve URL from the phone on Wi-Fi and cellular data with Tailscale connected. Check that the URL is unreachable when Tailscale is off.
-2. Install the debug APK, send a prompt, and verify the answer and WAV playback over cellular data. Confirm that an invalid token produces an authentication error.
-3. Verify that the avatar animates, Mute and Stop suppress a delayed WAV, and Replay uses the latest downloaded answer.
-4. Drop a submission acknowledgement and verify that Retry recovers the original request. Rotate the phone and background the app during a reply. Confirm that returning recovers the text and that avatar polling and audio playback stop while the app is in the background.
-5. Open **Connection**, switch to a password manager, and return. Confirm that the dialog stays open, the URL is still filled in, and the token can be pasted. Tap **Dictate** and confirm that it adds speech to the prompt without sending it.
+1. Verify `/dorf/api/health` on the Serve host from the phone on Wi-Fi and cellular data with Tailscale connected. Check that the URL is unreachable when Tailscale is off.
+2. Install the debug APK, send a prompt, and verify the answer and WAV playback over cellular data. Confirm **Connection → Test** succeeds with the allowed Tailscale account.
+3. Verify that the avatar animates, turning off **Read replies aloud** and tapping **Stop audio** each suppress a delayed WAV, and Replay uses the latest downloaded answer.
+4. Drop a submission acknowledgement and verify that Retry recovers the original request. Rotate the phone and background the app during a reply. Confirm that returning recovers the text and that request polling and audio playback stop while the app is in the background.
+5. Rotate with **Connection** open and verify that the edited URL is preserved. Tap **Dictate** and confirm that it adds speech to the prompt without sending it.
+6. Save the connection while offline, force-stop Dorf, and reopen it. Confirm the saved URL appears. Reconnect to Tailscale and tap **Test**.

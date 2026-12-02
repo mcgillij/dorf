@@ -111,13 +111,15 @@ class PreflightTest(unittest.TestCase):
         self.assertIn("certificate verification failed", result.stderr)
         self.assertEqual(self.server.requests, [])
 
-    def test_invalid_url_or_missing_token_makes_no_requests(self):
+    def test_invalid_url_makes_no_requests(self):
         for url in ("http://127.0.0.1", "https://username@127.0.0.1", self.url + "?option"):
             with self.subTest(url=url):
                 result = self.run_check(url)
                 self.assertEqual(result.returncode, 2, result.stdout)
                 self.assertIn("full HTTPS server URL", result.stderr)
-        result = self.run_check(token=None)
-        self.assertEqual(result.returncode, 2, result.stdout)
-        self.assertIn("DORF_API_TOKEN", result.stderr)
         self.assertEqual(self.server.requests, [])
+
+    def test_no_token_uses_serve_identity(self):
+        result = self.run_check(token=None)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.requests, [("/api/pet/status", None)])

@@ -21,20 +21,21 @@ async def _probe(session: aiohttp.ClientSession, url: str) -> tuple[str, str]:
         async with session.get(url, allow_redirects=True) as response:
             elapsed_ms = int((time.monotonic() - started) * 1000)
             # Drain nothing; just close. Status alone is the health signal.
-            return url, f"OK {response.status} ({elapsed_ms}ms)"
+            state = "OK" if response.status < 400 else "FAIL"
+            return url, f"{state} {response.status} ({elapsed_ms}ms)"
     except Exception as exc:
-        reason = getattr(exc, "args", [exc])[0] if exc.args else exc
-        return url, f"FAIL ({type(exc).__name__}: {reason})"
+        return url, f"FAIL ({type(exc).__name__})"
 
 
-async def _probe_session(urls: list[str]) -> str:
+async def probe_services(urls: list[str]) -> list[tuple[str, str]]:
     async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
-        pairs = await asyncio.gather(*[_probe(session, url) for url in urls])
-    return "\n".join(f"{url}: {status}" for url, status in pairs)
+        return await asyncio.gather(*[_probe(session, url) for url in urls])
 
 
 def _probe_all(urls: list[str]) -> str:
-    return asyncio.run(_probe_session(urls))
+    pairs = asyncio.run(probe_services(urls))
+    return "\n".join(f"{url}: {status}" for url, status in pairs)
+
 
 
 def get_service_health(url: str = "") -> str:

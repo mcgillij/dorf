@@ -28,25 +28,31 @@ class DorfApiTest {
     @get:Rule val files = TemporaryFolder()
 
     @Test
-    fun `server settings require HTTPS and a valid token`() {
-        assertEquals(Server("https://pet.example", TOKEN), Server.fromInput(" https://pet.example/ ", " $TOKEN "))
+    fun `server settings accept a private HTTPS URL without credentials`() {
+        assertEquals(Server("https://pet.example/dorf"), Server.fromInput(" https://pet.example/dorf/ "))
         for (url in listOf("http://pet.example", "https://user@pet.example", "https://pet.example?key=secret")) {
-            assertThrows(IllegalArgumentException::class.java) { Server.fromInput(url, TOKEN) }
+            assertThrows(IllegalArgumentException::class.java) { Server.fromInput(url) }
         }
-        assertThrows(IllegalArgumentException::class.java) { Server.fromInput("https://pet.example", "two words") }
+    }
+
+    @Test
+    fun `unexpected readiness body cannot pass a connection test`() {
+        withServer({ Reply(200, """{"state":"idle"}""") }) { api, _ ->
+            assertThrows(ApiFailure::class.java) { api.checkConnection(ApiCall()) }
+        }
     }
 
     @Test
     fun `connection check uses the authenticated readiness endpoint`() {
-        withServer({ Reply(200) }) { api, requests ->
+        withServer({ Reply(200, """{"status":"ok"}""") }) { api, requests ->
             api.checkConnection(ApiCall())
-            assertEquals(listOf(Request("GET", "/api/pet/status", TOKEN, null, "")), requests.toList())
+            assertEquals(listOf(Request("GET", "/api/pet/status", null, null, "")), requests.toList())
         }
     }
 
     @Test
     fun `restart before acknowledgement resends the original key and prompt`() {
-        val request = PendingRequest("Hello", "retry-key", System.currentTimeMillis())
+        val request = PendingRequest("Hello", "retry-key", System.currentTimeMillis(), reference = ReplyReference("Service health", "Ready"))
         val saved = files.newFile().apply { writeText(request.encode()) }
         val attempts = AtomicInteger()
         withServer({
@@ -59,8 +65,11 @@ class DorfApiTest {
             assertEquals(RequestProgress.Acknowledged(request.copy(id = "dorf-123")), progress)
             assertEquals(2, requests.size)
             val (first, retry) = requests.toList()
-            assertEquals(Request("POST", "/api/process_query", TOKEN, "retry-key", first.body), first)
+            assertEquals(Request("POST", "/api/process_query", null, "retry-key", first.body), first)
             assertEquals("Hello", JSONObject(first.body).getString("query"))
+            val body = JSONObject(first.body)
+            assertEquals("android", body.getString("client"))
+            assertEquals(request.reference, ReplyReference.read(body.getJSONObject("context")))
             assertEquals(first, retry)
         }
     }
@@ -81,7 +90,7 @@ class DorfApiTest {
             assertEquals(RequestProgress.Completed(Answer("dorf-123", "Hello!")), progress)
             assertEquals(listOf("/api/process_query", "/api/fetch_response"), requests.map { it.path })
             val fetch = requests.last()
-            assertEquals(Request("POST", "/api/fetch_response", TOKEN, null, fetch.body), fetch)
+            assertEquals(Request("POST", "/api/fetch_response", null, null, fetch.body), fetch)
             assertEquals("dorf-123", JSONObject(fetch.body).getString("unique_id"))
         }
     }
@@ -135,7 +144,7 @@ class DorfApiTest {
     }
 
     @Test
-    fun `redirects do not forward requests with the API token`() {
+    fun `requests do not follow redirects`() {
         withServer({ Reply(307, headers = mapOf("Location" to "/redirected")) }) { api, requests ->
             assertThrows(ApiFailure::class.java) { api.checkConnection(ApiCall()) }
             assertEquals(listOf("/api/pet/status"), requests.map { it.path })
@@ -166,7 +175,7 @@ class DorfApiTest {
         }) { api, requests ->
             assertTrue(api.fetchSpeech(ApiCall(), "dorf-123", destination))
             assertArrayEquals(wav, destination.readBytes())
-            assertEquals(List(2) { Request("GET", "/api/tts/dorf-123", TOKEN, null, "") }, requests.toList())
+            assertEquals(List(2) { Request("GET", "/api/tts/dorf-123", null, null, "") }, requests.toList())
         }
     }
 
@@ -213,6 +222,7 @@ class DorfApiTest {
             server.useHttps(serverCertificates.sslSocketFactory(), false)
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
+                    check(request.getHeader("Tailscale-User-Login") == null)
                     val recorded = Request(
                         checkNotNull(request.method),
                         checkNotNull(request.path),
@@ -228,7 +238,7 @@ class DorfApiTest {
                 }
             }
             server.start(InetAddress.getByName("127.0.0.1"), 0)
-            val api = DorfApi(Server.fromInput("https://127.0.0.1:${server.port}", TOKEN)) { uri ->
+            val api = DorfApi(Server.fromInput("https://127.0.0.1:${server.port}")) { uri ->
                 (uri.toURL().openConnection() as HttpsURLConnection).apply {
                     sslSocketFactory = clientCertificates.sslSocketFactory()
                 }
@@ -238,8 +248,6 @@ class DorfApiTest {
     }
 
     companion object {
-        private const val TOKEN = "test-token"
-
         private val certificate = HeldCertificate.Builder().addSubjectAlternativeName("127.0.0.1").build()
         private val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
         private val clientCertificates = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()

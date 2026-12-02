@@ -1,17 +1,20 @@
 package com.mcgillij.dorf
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.util.Base64
-import java.security.KeyStore
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
+import android.content.SharedPreferences
+import org.json.JSONArray
+import org.json.JSONObject
 
 internal class PetStore(context: Context) {
+    private val defaultUrl = context.getString(R.string.default_server_url)
     private val preferences = context.getSharedPreferences("dorf", Context.MODE_PRIVATE)
+    init {
+        // Older versions stored an encrypted API token for this same server.
+        if (preferences.contains("token") || preferences.contains("token_iv")) {
+            preferences.edit().remove("token").remove("token_iv").apply()
+        }
+    }
+
     var draft: String
         get() = preferences.getString("draft", "").orEmpty()
         set(value) { preferences.edit().putString("draft", value).apply() }
@@ -19,28 +22,33 @@ internal class PetStore(context: Context) {
         get() = preferences.getBoolean("muted", false)
         set(value) { preferences.edit().putBoolean("muted", value).apply() }
 
-    val serverUrl: String get() = preferences.getString("server_url", "").orEmpty()
+    val serverUrl: String get() = preferences.getString("server_url", null) ?: defaultUrl
 
-    fun server(): Server? {
-        val url = serverUrl
-        val token = preferences.getString("token", null) ?: return null
-        val iv = preferences.getString("token_iv", null) ?: return null
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, decode(iv)))
-        return Server.fromInput(url, String(cipher.doFinal(decode(token)), Charsets.UTF_8))
-    }
+    fun server(): Server? = serverUrl.takeIf { it.isNotBlank() }?.let(Server::fromInput)
 
     fun saveServer(server: Server): Boolean {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key())
-        val editor = preferences.edit()
-            .putString("server_url", server.url)
-            .putString("token_iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
-            .putString("token", Base64.encodeToString(
-                cipher.doFinal(server.token.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP,
-            ))
-        if (serverUrl != server.url) editor.remove("pending").remove("answer_text").remove("answer_id")
+        val editor = preferences.edit().putString("server_url", server.url)
+        if (serverUrl != server.url) {
+            // Archive the last reply from versions that predate per-server history.
+            legacyAnswer()?.let { editor.putString(historyKey, encodeHistory(listOf(it))) }
+            editor.removeLegacyAnswer().remove("pending")
+        }
         return editor.commit()
+    }
+
+    var reference: ReplyReference?
+        get() = preferences.getString("reply_context:$serverUrl", null)?.let { ReplyReference.read(JSONObject(it)) }
+        set(value) { preferences.edit().putString("reply_context:$serverUrl", value?.json()?.toString()).apply() }
+
+    fun pinned(): List<String> {
+        val stored = preferences.getString("pins:$serverUrl", null) ?: return listOf("Service health", "GPU load")
+        val items = JSONArray(stored)
+        return List(items.length()) { items.getString(it) }
+    }
+
+    fun savePins(pins: List<String>) {
+        require(pins.size <= 3)
+        preferences.edit().putString("pins:$serverUrl", JSONArray(pins.distinct()).toString()).apply()
     }
 
     fun pending(): PendingRequest? = runCatching {
@@ -51,35 +59,55 @@ internal class PetStore(context: Context) {
         .putString("pending", request.encode())
         .commit()
 
-    fun answer(): Answer? {
+    private val historyKey: String get() = "reply_history:$serverUrl"
+
+    private fun legacyAnswer(): Answer? {
         val id = preferences.getString("answer_id", null) ?: return null
         if (!id.matches(DorfApi.REQUEST_ID)) return null
-        return Answer(id, preferences.getString("answer_text", "").orEmpty())
+        return Answer(id, preferences.getString("answer_text", "").orEmpty(), preferences.getString("answer_prompt", null))
     }
 
-    fun saveAnswer(answer: Answer): Boolean = preferences.edit()
-        .putString("answer_text", answer.text)
-        .putString("answer_id", answer.id)
-        .remove("pending")
-        .commit()
-
-    private fun key(): SecretKey {
-        val keystore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        return (keystore.getKey(KEY_ALIAS, null) as? SecretKey)
-            ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
-                init(KeyGenParameterSpec.Builder(
-                    KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-                ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .build())
-                generateKey()
+    fun recentReplies(): List<Answer> {
+        val encoded = preferences.getString(historyKey, null) ?: return listOfNotNull(legacyAnswer())
+        val items = try {
+            JSONArray(encoded)
+        } catch (_: org.json.JSONException) {
+            return emptyList()
+        }
+        return buildList {
+            for (i in 0 until minOf(items.length(), HISTORY_LIMIT)) {
+                val entry = items.optJSONObject(i) ?: continue
+                val id = entry.optString("id")
+                val text = entry.opt("text") as? String ?: continue
+                if (id.matches(DorfApi.REQUEST_ID)) add(Answer(id, text, entry.opt("prompt") as? String,
+                    ResultCard.read(entry.optJSONObject("card")), entry.optBoolean("speech_on_demand")))
             }
+        }
     }
 
-    private fun decode(value: String): ByteArray = Base64.decode(value, Base64.NO_WRAP)
-
-    companion object {
-        private const val KEY_ALIAS = "dorf-pet-api-token"
+    private fun encodeHistory(entries: List<Answer>): String {
+        val array = JSONArray()
+        for (entry in entries) {
+            array.put(JSONObject().put("id", entry.id).put("text", entry.text).put("prompt", entry.prompt)
+                .put("card", entry.card?.json()).put("speech_on_demand", entry.speechOnDemand))
+        }
+        return array.toString()
     }
+
+    private fun SharedPreferences.Editor.removeLegacyAnswer() =
+        remove("answer_text").remove("answer_id").remove("answer_prompt")
+
+    fun answer(): Answer? = recentReplies().firstOrNull()
+
+    fun saveAnswer(answer: Answer, submittedReference: ReplyReference? = null): Boolean {
+        val recent = listOf(answer) + recentReplies().filter { it.id != answer.id }.take(HISTORY_LIMIT - 1)
+        val editor = preferences.edit().putString(historyKey, encodeHistory(recent))
+            .removeLegacyAnswer().remove("pending")
+        if (answer.prompt == draft && submittedReference == reference) editor.remove("draft").remove("reply_context:$serverUrl")
+        return editor.commit()
+    }
+
+    fun clearHistory(): Boolean = preferences.edit().remove(historyKey).remove("reply_context:$serverUrl").removeLegacyAnswer().commit()
 }
+
+private const val HISTORY_LIMIT = 20

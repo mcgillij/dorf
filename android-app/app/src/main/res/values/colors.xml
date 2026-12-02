@@ -1,0 +1,10 @@
+<resources>
+    <color name="canvas">#151B18</color>
+    <color name="surface">#202923</color>
+    <color name="surface_border">#3B493E</color>
+    <color name="ink">#F5F2E7</color>
+    <color name="muted_ink">#BDCBBC</color>
+    <color name="sage">#C4DDA5</color>
+    <color name="on_sage">#192814</color>
+    <color name="gold">#E7C299</color>
+</resources>

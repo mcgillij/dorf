@@ -3,6 +3,8 @@ package com.mcgillij.dorf
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.os.Build
@@ -10,16 +12,19 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognizerIntent
-import android.text.InputType
-import android.text.TextWatcher
 import android.text.Editable
+import android.text.TextWatcher
+import android.view.LayoutInflater
 import android.view.View
 import android.view.WindowInsets
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
-import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ImageView
+import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -35,7 +40,9 @@ class MainActivity : Activity() {
     private lateinit var send: Button
     private lateinit var retry: Button
     private lateinit var replay: Button
-    private lateinit var mute: Button
+    private lateinit var answerPanel: View
+    private lateinit var answeredPrompt: TextView
+    private lateinit var stopWaiting: Button
     private lateinit var stop: Button
     private lateinit var pet: ImageView
     private val sprites by lazy {
@@ -47,28 +54,43 @@ class MainActivity : Activity() {
     }
     private var visible = false
     private var server: Server? = null
+    private var restoreFailed = false
     private var pending: PendingRequest? = null
     private var answer: Answer? = null
     private var requestCall: ApiCall? = null
     private var audioCall: ApiCall? = null
-    private var avatarCall: ApiCall? = null
+    private var stageCall: ApiCall? = null
     private var settingsCall: ApiCall? = null
     private var settingsDialog: AlertDialog? = null
     private var muted = false
     private var playWhenReady = false
-    private var remoteState = "idle"
+    private var reference: ReplyReference? = null
+    private var pins = emptyList<String>()
+    private var renderedCard: ResultCard? = null
     private var frame = 0
+    private var displayedSprite = -1
 
-    private val avatarPoll = object : Runnable {
+    private val stagePoll = object : Runnable {
         override fun run() {
             if (!visible) return
             val connection = server
-            if (connection != null && avatarCall == null) {
+            val id = pending?.id
+            val waiting = requestCall
+            if (connection != null && id != null && waiting != null && stageCall == null) {
                 val call = ApiCall()
-                avatarCall = call
-                runIo(call, { DorfApi(connection).avatarState(call) }) { result ->
-                    avatarCall = null
-                    result.onSuccess { remoteState = it }
+                stageCall = call
+                runIo(call, { DorfApi(connection).requestStage(call, id) }) { result ->
+                    stageCall = null
+                    if (requestCall === waiting) {
+                        val label = when (result.getOrNull()) {
+                            "queued" -> R.string.queued
+                            "working" -> R.string.working
+                            "checking_services" -> R.string.checking_services
+                            "checking_gpu" -> R.string.checking_gpu
+                            else -> null
+                        }
+                        if (label != null) setStatus(getString(label))
+                    }
                 }
             }
             main.postDelayed(this, 2_000)
@@ -81,11 +103,13 @@ class MainActivity : Activity() {
             val sprite = when {
                 audio.active -> 2
                 requestCall != null -> 1
-                remoteState == "talking" -> 2
-                remoteState == "thinking" || remoteState == "drawing" -> 1
                 else -> 0
             }
-            pet.setImageBitmap(sprites[if (frame++ % 2 == 0) sprite else 0])
+            val nextSprite = if (frame++ % 2 == 0) sprite else 0
+            if (displayedSprite != nextSprite) {
+                pet.setImageBitmap(sprites[nextSprite])
+                displayedSprite = nextSprite
+            }
             main.postDelayed(this, 200)
         }
     }
@@ -95,9 +119,17 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
         applyInsets()
         store = PetStore(this)
-        server = runCatching { store.server() }.getOrNull()
-        pending = store.pending()
+        server = try {
+            store.server()
+        } catch (_: Exception) {
+            restoreFailed = true
+            null
+        }
+        pending = store.pending()?.let {
+            if (it.expiresNow()) it.copy(resume = false, retryable = false) else it
+        }
         answer = store.answer()
+        reference = store.reference
         muted = store.muted
         prompt = findViewById(R.id.prompt)
         status = findViewById(R.id.status)
@@ -105,7 +137,10 @@ class MainActivity : Activity() {
         send = findViewById(R.id.send)
         retry = findViewById(R.id.retry)
         replay = findViewById(R.id.replay)
-        mute = findViewById(R.id.mute)
+        val readAloud = findViewById<Switch>(R.id.read_aloud)
+        answerPanel = findViewById(R.id.answer_panel)
+        answeredPrompt = findViewById(R.id.answered_prompt)
+        stopWaiting = findViewById(R.id.stop_waiting)
         stop = findViewById(R.id.stop)
         pet = findViewById(R.id.pet)
         audio = PetAudio(this, ::render) { setStatus("The answer’s audio couldn’t be played.") }
@@ -120,30 +155,54 @@ class MainActivity : Activity() {
         })
         findViewById<Button>(R.id.settings).setOnClickListener { showSettings() }
         findViewById<Button>(R.id.dictate).setOnClickListener { dictatePrompt() }
-        send.setOnClickListener { sendPrompt() }
-        retry.setOnClickListener { pending?.let { runRequest(it.copy(resume = true)) } }
-        mute.setOnClickListener {
-            muted = !muted
+        send.setOnClickListener {
+            val request = pending
+            if (request?.canRetry == true && request.prompt == prompt.text.toString() && request.reference == reference) {
+                submitFromScreen(request.copy(resume = true))
+            } else {
+                sendNewPrompt()
+            }
+        }
+        retry.setOnClickListener {
+            val request = pending ?: return@setOnClickListener
+            if (request.prompt == prompt.text.toString() && request.reference == reference) sendNewPrompt()
+            else submitFromScreen(request.copy(resume = true))
+        }
+        readAloud.isChecked = !muted
+        readAloud.setOnCheckedChangeListener { _, checked ->
+            muted = !checked
             store.muted = muted
             if (muted) stopSpeech() else render()
         }
+        stopWaiting.setOnClickListener { pauseWaiting() }
         stop.setOnClickListener { stopSpeech() }
-        replay.setOnClickListener {
-            val saved = answer
-            if (!muted && saved != null) {
-                if (wav(saved).isFile) audio.play(wav(saved)) else downloadSpeech(saved, true)
-            }
+        replay.setOnClickListener { answer?.let(::playReply) }
+        findViewById<Button>(R.id.copy).setOnClickListener { answer?.let { copyReply(it.replyText()) } }
+        findViewById<Button>(R.id.history).setOnClickListener {
+            ReplyHistoryDialog().show(fragmentManager, ReplyHistoryDialog.LIST)
         }
-        setStatus(if (server == null) "Set up your server in Connection." else "")
+        findViewById<Button>(R.id.remove_reference).setOnClickListener { setReference(null) }
+        findViewById<Button>(R.id.follow_up).setOnClickListener { answer?.let { followUp(it) } }
+        findViewById<Button>(R.id.pin_question).setOnClickListener { answer?.prompt?.let(::togglePin) }
+        refreshPins()
+        val initialStatus = when {
+            restoreFailed -> getString(R.string.restore_failed)
+            server == null -> getString(R.string.setup)
+            pending?.canRetry == true && pending?.id != null -> getString(R.string.waiting_paused)
+            pending?.canRetry == true -> getString(R.string.request_paused)
+            pending?.resume == false -> getString(R.string.request_failed)
+            else -> ""
+        }
+        setStatus(initialStatus)
         render()
-        if (state?.getBoolean(CONNECTION_OPEN) == true) showSettings()
+        state?.getString(CONNECTION_URL)?.let { showSettings(it) }
     }
 
     override fun onStart() {
         super.onStart()
         visible = true
         main.post(animate)
-        main.post(avatarPoll)
+        main.post(stagePoll)
         val request = pending
         if (server != null && request != null && request.resume) runRequest(request)
     }
@@ -151,7 +210,7 @@ class MainActivity : Activity() {
     override fun onStop() {
         visible = false
         main.removeCallbacks(animate)
-        main.removeCallbacks(avatarPoll)
+        main.removeCallbacks(stagePoll)
         cancelCalls()
         stopSpeech()
         super.onStop()
@@ -159,7 +218,9 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(state: Bundle) {
         super.onSaveInstanceState(state)
-        state.putBoolean(CONNECTION_OPEN, settingsDialog?.isShowing == true)
+        settingsDialog?.findViewById<EditText>(R.id.url)?.let {
+            state.putString(CONNECTION_URL, it.text.toString())
+        }
     }
 
     override fun onDestroy() {
@@ -200,9 +261,15 @@ class MainActivity : Activity() {
         prompt.setSelection(prompt.length())
     }
 
-    private fun sendPrompt() {
+    private fun sendNewPrompt() {
         val text = prompt.text.toString()
-        if (text.isBlank() || requestCall != null) return
+        if (text.isNotBlank()) {
+            submitFromScreen(PendingRequest(text, UUID.randomUUID().toString(), System.currentTimeMillis(), reference = reference))
+        }
+    }
+
+    private fun submitFromScreen(request: PendingRequest) {
+        if (requestCall != null) return
         if (server == null) {
             showSettings()
             return
@@ -210,22 +277,26 @@ class MainActivity : Activity() {
         audioCall?.cancel()
         audioCall = null
         audio.stop()
+        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(prompt.windowToken, 0)
         playWhenReady = !muted
-        runRequest(PendingRequest(text, UUID.randomUUID().toString(), System.currentTimeMillis()))
+        runRequest(request)
     }
 
     private fun runRequest(request: PendingRequest) {
         if (requestCall != null || !request.retryable) return
         val connection = server ?: return
         if (!store.savePending(request)) {
+            if (pending?.key == request.key) pending = request.copy(resume = false)
+            playWhenReady = false
             setStatus("Couldn’t save the request on this phone. Try again.")
+            render()
             return
         }
         pending = request
         val call = ApiCall()
         requestCall = call
         val api = DorfApi(connection)
-        setStatus(if (request.id == null) "Sending prompt…" else "Waiting for reply…")
+        setStatus(getString(if (request.id == null) R.string.sending else R.string.waiting))
         render()
         runIo(call, { api.advanceRequest(call, request) }) { result ->
             requestCall = null
@@ -233,7 +304,7 @@ class MainActivity : Activity() {
                 onSuccess = { progress ->
                     when (progress) {
                         is RequestProgress.Acknowledged -> runRequest(progress.request)
-                        is RequestProgress.Completed -> receiveAnswer(progress.answer)
+                        is RequestProgress.Completed -> receiveAnswer(progress.answer.copy(prompt = request.prompt), request.reference)
                     }
                 },
                 onFailure = { failRequest(request, it) },
@@ -241,31 +312,64 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun pauseWaiting() {
+        val request = pending ?: return
+        val call = requestCall ?: return
+        val paused = request.copy(resume = false)
+        if (!store.savePending(paused)) {
+            setStatus(getString(R.string.pause_failed))
+            return
+        }
+        call.cancel()
+        requestCall = null
+        pending = paused
+        playWhenReady = false
+        setStatus(getString(R.string.waiting_paused))
+        render()
+    }
+
     private fun failRequest(request: PendingRequest, error: Throwable) {
+        playWhenReady = false
         pending = request.copy(resume = false, retryable = (error as? ApiFailure)?.retryable ?: true)
             .also { store.savePending(it) }
         setStatus(errorText(error))
         render()
     }
 
-    private fun receiveAnswer(reply: Answer) {
+    private fun receiveAnswer(reply: Answer, submittedReference: ReplyReference?) {
         audioCall?.cancel()
         audioCall = null
         audio.stop()
+        val saved = store.saveAnswer(reply, submittedReference)
         answer?.takeIf { it.id != reply.id }?.let { wav(it).delete() }
         answer = reply
         pending = null
-        store.saveAnswer(reply)
-        setStatus("")
-        downloadSpeech(reply, playWhenReady)
+        setStatus(if (saved) "" else "This reply couldn’t be saved on this device.")
+        if (saved && reply.prompt == prompt.text.toString() && submittedReference == reference) {
+            reference = null
+            prompt.text.clear()
+        }
+        (fragmentManager.findFragmentByTag(ReplyHistoryDialog.LIST) as? ReplyHistoryDialog)
+            ?.updateRows(store.recentReplies())
+        render()
+        if (playWhenReady && !muted) playReply(reply)
     }
 
-    private fun downloadSpeech(reply: Answer, play: Boolean) {
+    private fun playReply(reply: Answer) {
+        if (wav(reply).isFile) {
+            playWhenReady = false
+            audio.play(wav(reply))
+        } else {
+            downloadSpeech(reply)
+        }
+    }
+
+    private fun downloadSpeech(reply: Answer) {
         val connection = server ?: return
         if (audioCall != null || answer?.id != reply.id) return
         val call = ApiCall()
         audioCall = call
-        playWhenReady = play && !muted
+        playWhenReady = true
         render()
         val staging = runCatching { File.createTempFile("speech-", ".tmp", cacheDir) }.getOrNull()
         if (staging == null) {
@@ -275,130 +379,259 @@ class MainActivity : Activity() {
             return
         }
         runIo(
-            call, { DorfApi(connection).fetchSpeech(call, reply.id, staging) },
+            call, { DorfApi(connection).fetchSpeech(call, reply.id, staging, reply.speechOnDemand) },
             discard = { staging.delete() },
         ) { result ->
             audioCall = null
             val ready = result.getOrNull() == true && staging.renameTo(wav(reply))
             staging.delete()
-            val autoplay = playWhenReady && !muted
+            val autoplay = playWhenReady
             playWhenReady = false
             if (ready && autoplay) audio.play(wav(reply))
-            if (!ready && requestCall == null) setStatus("Audio is unavailable. You can read the answer below.")
+            if (!ready && autoplay && requestCall == null) setStatus("Audio is unavailable. You can read the answer below.")
             render()
         }
     }
 
     private fun stopSpeech() {
+        audioCall?.cancel()
+        audioCall = null
         playWhenReady = false
         audio.stop()
+    }
+
+    private fun setReference(value: ReplyReference?) {
+        reference = value
+        store.reference = value
+        render()
+    }
+
+    internal fun followUp(reply: Answer, row: ResultRow? = null) {
+        setReference(reply.reference(row))
+        prompt.requestFocus()
+        findViewById<android.widget.ScrollView>(R.id.screen).smoothScrollTo(0, 0)
+        getSystemService(InputMethodManager::class.java).showSoftInput(prompt, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    internal fun isPinned(question: String?) = question in pins
+
+    internal fun togglePin(question: String) {
+        fun save(values: List<String>) {
+            store.savePins(values)
+            refreshPins()
+            render()
+        }
+        when {
+            question in pins -> save(pins - question)
+            pins.size < 3 -> save(pins + question)
+            else -> AlertDialog.Builder(this).setTitle(R.string.replace_pin)
+                .setItems(pins.toTypedArray()) { _, index ->
+                    save(pins.toMutableList().apply { set(index, question) })
+                }.setNegativeButton(android.R.string.cancel, null).show()
+        }
+    }
+
+    private fun refreshPins() {
+        pins = store.pinned()
+        val strip = findViewById<LinearLayout>(R.id.pins)
+        strip.removeAllViews()
+        for (question in pins) {
+            val button = Button(this, null, 0, R.style.PinnedQuestion).apply {
+                text = question
+                maxWidth = (200 * resources.displayMetrics.density).toInt()
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setOnClickListener {
+                    prompt.setText(question)
+                    sendNewPrompt()
+                }
+                setOnLongClickListener {
+                    AlertDialog.Builder(this@MainActivity).setMessage(question)
+                        .setPositiveButton(R.string.unpin_question) { _, _ -> togglePin(question) }
+                        .setNegativeButton(android.R.string.cancel, null).show()
+                    true
+                }
+            }
+            strip.addView(button)
+        }
+    }
+
+    private fun renderCard(reply: Answer?) {
+        val card = reply?.card
+        if (card === renderedCard) return
+        renderedCard = card
+        val panel = findViewById<LinearLayout>(R.id.result_card)
+        panel.removeAllViews()
+        panel.visibility = if (card == null) View.GONE else View.VISIBLE
+        if (card == null) return
+        val checked = card.checkedTime()
+        panel.addView(TextView(this, null, 0, R.style.Detail).apply { text = getString(R.string.measured_at, checked) })
+        for (reading in card.rows) {
+            val row = layoutInflater.inflate(R.layout.result_row, panel, false)
+            row.findViewById<TextView>(R.id.result_label).text = reading.label
+            row.findViewById<TextView>(R.id.result_detail).text = reading.detail
+            row.findViewById<View>(R.id.indicator).setBackgroundColor(getColor(if (reading.attention) R.color.gold else R.color.sage))
+            row.setOnClickListener { followUp(reply, reading) }
+            panel.addView(row)
+        }
+    }
+
+    internal fun copyReply(text: String) {
+        getSystemService(ClipboardManager::class.java)
+            .setPrimaryClip(ClipData.newPlainText(getString(R.string.reply), text))
+        if (Build.VERSION.SDK_INT < 33) Toast.makeText(this, R.string.reply_copied, Toast.LENGTH_SHORT).show()
+    }
+
+    internal fun clearReplyHistory(): Boolean {
+        if (!store.clearHistory()) {
+            Toast.makeText(this, R.string.clear_history_failed, Toast.LENGTH_SHORT).show()
+            return false
+        }
+        if (requestCall == null) stopSpeech()
+        answer?.let { wav(it).delete() }
+        answer = null
+        reference = null
+        render()
+        return true
     }
 
     private fun wav(reply: Answer) = File(cacheDir, "dorf-${reply.id}.wav")
 
     private fun render() {
+        val context = reference
+        findViewById<View>(R.id.reference_panel).visibility = if (context == null) View.GONE else View.VISIBLE
+        findViewById<TextView>(R.id.reference_label).text = context?.let { getString(R.string.reference_label, it.question) }
+        findViewById<View>(R.id.pin_strip).visibility =
+            if (prompt.text.isBlank() && context == null && pins.isNotEmpty() && requestCall == null) View.VISIBLE else View.GONE
+        val pin = findViewById<Button>(R.id.pin_question)
+        pin.visibility = if (answer?.prompt.isNullOrBlank()) View.GONE else View.VISIBLE
+        pin.setText(if (isPinned(answer?.prompt)) R.string.unpin_question else R.string.pin_question)
+        renderCard(answer)
         val request = pending
-        val samePrompt = request != null && request.prompt == prompt.text.toString()
-        send.text = if (samePrompt) "Ask again" else "Send"
+        val samePrompt = request != null && request.prompt == prompt.text.toString() && request.reference == reference
+        val action = when {
+            !samePrompt || requestCall != null -> R.string.send
+            request?.canRetry == true && request.id != null -> R.string.check_reply
+            request?.canRetry == true -> R.string.retry
+            else -> R.string.ask_again
+        }
+        send.setText(action)
         send.isEnabled = requestCall == null && prompt.text.isNotBlank()
-        retry.text = if (samePrompt) "Retry" else "Retry previous"
-        retry.visibility = if (request?.retryable == true && request.resume.not()) View.VISIBLE else View.GONE
-        retry.isEnabled = requestCall == null
+        retry.setText(when {
+            samePrompt -> R.string.ask_again
+            request?.id != null -> R.string.check_reply
+            else -> R.string.retry_previous
+        })
+        stopWaiting.visibility = if (requestCall != null && request?.id != null) View.VISIBLE else View.GONE
+        retry.visibility = if (request?.canRetry == true) View.VISIBLE else View.GONE
         val text = answer?.text.orEmpty()
         if (answerView.text.toString() != text) answerView.text = text
-        answerView.visibility = if (answer == null) View.GONE else View.VISIBLE
-        replay.isEnabled = !muted && answer != null && audioCall == null
-        stop.isEnabled = audio.active || playWhenReady && (audioCall != null || requestCall != null)
-        mute.text = if (muted) "Unmute" else "Mute"
+        answerPanel.visibility = if (answer == null) View.GONE else View.VISIBLE
+        answeredPrompt.text = answer?.prompt
+        answeredPrompt.visibility = if (answer?.prompt == null) View.GONE else View.VISIBLE
+        replay.isEnabled = answer != null && requestCall == null && audioCall == null &&
+            (server != null || answer?.let { wav(it).isFile } == true)
+        val canStop = audio.active || playWhenReady && (audioCall != null || requestCall != null)
+        stop.visibility = if (canStop) View.VISIBLE else View.GONE
     }
 
-    private fun showSettings() {
+    private fun showSettings(draftUrl: String? = null) {
         if (settingsDialog != null || requestCall != null) {
             if (requestCall != null) setStatus("Wait for the current reply before changing the connection.")
             return
         }
-        val fields = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            val inset = (24 * resources.displayMetrics.density).toInt()
-            setPadding(inset, inset / 2, inset, 0)
-        }
-        val url = EditText(this).apply {
-            hint = "HTTPS server URL"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setText(store.serverUrl.ifBlank { getString(R.string.default_server_url) })
-        }
-        val token = EditText(this).apply {
-            hint = "Pet API token"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-            setText(server?.token.orEmpty())
-        }
-        fields.addView(url)
-        fields.addView(token)
-        val feedback = TextView(this)
-        fields.addView(feedback)
-        val dialog = AlertDialog.Builder(this).setTitle("Connection")
-            .setView(fields).setNegativeButton("Cancel", null)
-            .setPositiveButton("Test & save", null).create()
+        val builder = AlertDialog.Builder(this)
+        val fields = LayoutInflater.from(builder.context).inflate(R.layout.connection_fields, null)
+        val url = fields.findViewById<EditText>(R.id.url)
+        val feedback = fields.findViewById<TextView>(R.id.feedback)
+        url.setText(draftUrl ?: store.serverUrl)
+        val dialog = builder.setTitle(R.string.connection).setView(fields)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setNeutralButton(R.string.test_connection, null)
+            .setPositiveButton(R.string.save, null).create()
         settingsDialog = dialog
         dialog.setOnDismissListener {
             settingsCall?.cancel()
             settingsCall = null
             settingsDialog = null
         }
-        token.requestFocus()
         dialog.show()
-        val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-        save.setOnClickListener {
-            val proposed = try {
-                Server.fromInput(url.text.toString(), token.text.toString())
-            } catch (error: IllegalArgumentException) {
-                feedback.text = error.message
-                return@setOnClickListener
-            }
-            save.isEnabled = false
-            feedback.text = "Checking the server…"
+        val test = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+        fun formChanged() {
+            settingsCall?.cancel()
+            settingsCall = null
+            test.isEnabled = true
+            feedback.visibility = View.GONE
+        }
+        val watcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) = formChanged()
+        }
+        url.addTextChangedListener(watcher)
+        formChanged()
+        url.requestFocus()
+
+        fun report(message: String) {
+            feedback.text = message
+            feedback.visibility = View.VISIBLE
+        }
+        fun proposed(): Server? = try {
+            Server.fromInput(url.text.toString())
+        } catch (error: IllegalArgumentException) {
+            report(error.message.orEmpty())
+            null
+        }
+        test.setOnClickListener {
+            val connection = proposed() ?: return@setOnClickListener
             val call = ApiCall()
             settingsCall = call
-            runIo(call, { DorfApi(proposed).checkConnection(call) }, requireVisible = false) { result ->
+            test.isEnabled = false
+            report(getString(R.string.testing))
+            runIo(call, { DorfApi(connection).checkConnection(call) }, requireVisible = false) { result ->
                 settingsCall = null
-                if (result.isFailure) {
-                    feedback.text = errorText(result.exceptionOrNull()!!)
-                    save.isEnabled = true
-                    return@runIo
-                }
-                if (runCatching { store.saveServer(proposed) }.getOrNull() != true) {
-                    feedback.text = "Couldn’t save the connection on this phone."
-                    save.isEnabled = true
-                    return@runIo
-                }
-                if (server?.url != proposed.url) {
-                    cancelCalls()
-                    stopSpeech()
-                    answer?.let { wav(it).delete() }
-                    answer = null
-                    pending = null
-                    remoteState = "idle"
-                }
-                server = proposed
-                dialog.dismiss()
-                setStatus("Connected.")
-                render()
+                test.isEnabled = true
+                report(result.fold({ getString(R.string.test_ok) }, ::errorText))
             }
+        }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val connection = proposed() ?: return@setOnClickListener
+            val changedServer = store.serverUrl != connection.url
+            if (runCatching { store.saveServer(connection) }.getOrNull() != true) {
+                report(getString(R.string.save_failed))
+                return@setOnClickListener
+            }
+            if (changedServer) {
+                cancelCalls()
+                stopSpeech()
+                answer?.let { wav(it).delete() }
+                answer = store.answer()
+                reference = store.reference
+                refreshPins()
+                pending = null
+            }
+            server = connection
+            restoreFailed = false
+            dialog.dismiss()
+            setStatus(getString(R.string.saved))
+            render()
+            val request = pending
+            if (visible && request?.resume == true) runRequest(request)
         }
     }
 
     private fun cancelCalls() {
         requestCall?.cancel()
         audioCall?.cancel()
-        avatarCall?.cancel()
+        stageCall?.cancel()
         requestCall = null
         audioCall = null
-        avatarCall = null
+        stageCall = null
     }
 
     private fun setStatus(message: String) {
-        status.text = message
+        if (status.text.toString() != message) status.text = message
+        status.visibility = if (message.isEmpty()) View.GONE else View.VISIBLE
     }
 
     private fun errorText(error: Throwable): String = when (error) {
@@ -434,7 +667,7 @@ class MainActivity : Activity() {
     }
 
     private companion object {
-        const val CONNECTION_OPEN = "connection_open"
+        const val CONNECTION_URL = "connection_url"
         const val DICTATE_PROMPT = 1
     }
 }

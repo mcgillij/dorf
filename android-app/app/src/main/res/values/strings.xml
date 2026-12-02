@@ -1,6 +1,51 @@
-<?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="app_name">Dorf</string>
+    <string name="prompt_label">Your question</string>
     <string name="prompt_hint">Ask Dorf a question</string>
     <string name="dictate">Dictate</string>
+    <string name="send">Send</string>
+    <string name="ask_again">Ask again</string>
+    <string name="retry">Retry</string>
+    <string name="retry_previous">Retry previous question</string>
+    <string name="read_aloud">Read replies aloud</string>
+    <string name="reply">Dorf’s reply</string>
+    <string name="copy_reply">Copy</string>
+    <string name="reply_copied">Reply copied</string>
+    <string name="replay">Replay</string>
+    <string name="stop">Stop audio</string>
+    <string name="stop_waiting">Stop waiting</string>
+    <string name="check_reply">Check for reply</string>
+    <string name="waiting_paused">Waiting paused. Check for the reply later, or send a new question to replace this request.</string>
+    <string name="pause_failed">Couldn’t save the paused request. Still waiting.</string>
+    <string name="recent_replies">Recent replies</string>
+    <string name="clear_history">Clear history</string>
+    <string name="clear_history_confirm">Delete all saved replies for this server from this device?</string>
+    <string name="clear_history_failed">Couldn’t clear the saved replies. Try again.</string>
+    <string name="connection">Connection</string>
+    <string name="setup">Open Connection to add your Dorf server URL.</string>
+    <string name="restore_failed">Check your saved server URL in Connection.</string>
+    <string name="server_url">HTTPS server URL</string>
+    <string name="login_help">Dorf uses the account signed in to Tailscale on this phone.</string>
+    <string name="test_connection">Test</string>
+    <string name="save">Save</string>
+    <string name="testing">Checking the server…</string>
+    <string name="test_ok">Connected through Tailscale. Dorf is ready.</string>
+    <string name="save_failed">Couldn’t save the connection on this device. Try again.</string>
+    <string name="saved">Connection saved on this device.</string>
+    <string name="sending">Sending question…</string>
+    <string name="waiting">Waiting for Dorf’s reply…</string>
+    <string name="request_paused">Your last question is waiting for a retry.</string>
+    <string name="request_failed">Your last question didn’t complete. Send it again to start a new request.</string>
     <string name="default_server_url" translatable="false" />
+    <string name="follow_up">Ask about this</string>
+    <string name="remove_reference">Remove</string>
+    <string name="reference_label">About %1$s</string>
+    <string name="pin_question">Pin question</string>
+    <string name="unpin_question">Unpin question</string>
+    <string name="replace_pin">Replace a pinned question</string>
+    <string name="queued">Queued</string>
+    <string name="working">Dorf is working…</string>
+    <string name="checking_services">Checking services…</string>
+    <string name="checking_gpu">Reading GPU sensors…</string>
+    <string name="measured_at">Checked %1$s</string>
 </resources>

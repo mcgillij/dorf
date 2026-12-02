@@ -20,6 +20,7 @@ def api(monkeypatch):
     fake = FakeStrictRedis(decode_responses=True)
     monkeypatch.setattr(main, "redis_client", fake)
     monkeypatch.setattr(main, "DORF_API_TOKEN", None)
+    monkeypatch.setattr(main, "DORF_TAILSCALE_LOGIN", "")
     monkeypatch.setattr(main, "RESPONSE_MAX_WAIT_S", 0.2)
     with TestClient(app) as c:
         yield c, fake
@@ -42,6 +43,25 @@ def test_pet_status_checks_token_and_queue_without_submitting(api, monkeypatch):
     monkeypatch.setattr(fake, "ping", lambda: False)
     assert client.get("/api/pet/status", headers=headers).status_code == 503
     assert fake.llen(main.RESPONSE_QUEUE) == 0
+
+
+def test_serve_identity_and_desktop_token(api, monkeypatch):
+    _, fake = api
+    monkeypatch.setattr(main, "DORF_TAILSCALE_LOGIN", "owner@example.com")
+    identity = {"Tailscale-User-Login": "owner@example.com"}
+    with TestClient(app, base_url="http://127.0.0.1:8100") as local:
+        assert local.get("/api/pet/status", headers=identity).json() == {"status": "ok"}
+        for headers, status in [({}, 401), ({"Tailscale-User-Login": "other@example.com"}, 403)]:
+            assert local.post("/api/process_query", json={"query": "hi"}, headers=headers).status_code == status
+        assert fake.llen(main.RESPONSE_QUEUE) == 0
+        monkeypatch.setattr(main, "DORF_API_TOKEN", "desktop-token")
+        assert local.get("/api/pet/status", headers=identity).status_code == 200
+        assert local.get("/api/pet/status", headers={"X-Dorf-Token": "desktop-token"}).status_code == 200
+        assert local.get("/api/pet/status", headers={"X-Dorf-Token": "wrong"}).status_code == 401
+        assert local.get("/api/pet/status", headers=list(identity.items()) * 2).status_code == 403
+
+    remote, _ = api
+    assert remote.get("/api/pet/status", headers=identity).status_code == 401
 
 
 def test_process_query_pushes_plain_text(api):
@@ -258,3 +278,31 @@ def test_tts_requires_token(api, monkeypatch):
         c.get("/api/tts/abc123", headers={"X-Dorf-Token": "sekrit"}).status_code
         == 404  # auth passed; key simply doesn't exist
     )
+
+
+def test_mobile_request_context_and_stages(api, monkeypatch):
+    c, fake = api
+    question = {"client": "android", "query": "What changed?", "context": {"question": "GPU load", "answer": "56°C"}}
+    assert c.post("/api/process_query", json=question).status_code == 503
+    assert c.get("/api/pet/requests/unknown").status_code == 503
+    monkeypatch.setattr(main, "DORF_API_TOKEN", "test")
+    assert c.post("/api/pet/requests/unknown/speech").status_code == 401
+    c.headers.update({"X-Dorf-Token": "test"})
+    assert c.get("/api/pet/requests/unknown").status_code == 404
+    for key, limit in (("question", 1000), ("answer", 4000)):
+        invalid = dict(question, context={**question["context"], key: "a" * (limit + 1)})
+        assert c.post("/api/process_query", json=invalid).status_code == 422
+    uid = c.post("/api/process_query", json=question).json()["unique_id"]
+    assert json.loads(fake.rpop(main.RESPONSE_QUEUE)) == {
+        "source": "android", "message": question["query"], "unique_id": uid, "context": question["context"]
+    }
+    path = f"/api/pet/requests/{uid}"
+    assert c.get(path).json() == {"stage": "queued"}
+    fake.set(f"pet_stage:{uid}", "working")
+    assert c.get(path).json() == {"stage": "working"}
+    value = {"response": "One measurement", "card": {"kind": "gpu", "rows": []}, "speech_on_demand": True}
+    fake.set(f"pet_result:{uid}", json.dumps(value))
+    assert c.get(path).json() == {"stage": "ready"}
+    assert c.post("/api/fetch_response", json={"unique_id": uid}).json() == value
+    fake.set(f"pet_result:{uid}", '{"response":""}')
+    assert c.get(path).json() == {"stage": "failed"}
