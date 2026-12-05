@@ -41,6 +41,14 @@ on `127.0.0.1:8100`. `just check` returns a failure if a dependency is unhealthy
 or an expected process or model is missing. From `client/`, `just up-logs`
 shows the stack logs.
 
+From this top level, `just up` starts every service (the Redis and Whisper
+containers, the whisper worker, the bot, and the API), waits for the
+endpoints, and prints each component's status. `just status` prints that
+status on its own, and `just restart` stops and starts everything, containers
+included. Note that `just restart` from `client/` is narrower: it restarts
+only the app processes and leaves the Redis and Whisper containers as they
+are, so it cannot recover a stopped container.
+
 `just down` stops this checkout's background processes and Compose containers.
 Redis data stays in its volume. Run `./kill --apps-only` from `client/` to
 stop the bot, worker, and API while leaving Redis and Whisper available.

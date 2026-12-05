@@ -30,13 +30,32 @@ export_path := "dist/dorf.x86_64"
 
 # --- stack delegation (the pet needs the dorf api on :8100) -----------------
 
-# Start the bot stack (redis + whisper + worker + bot + api)
+# Start the whole stack (redis + whisper containers, worker, bot, api),
+# wait for the endpoints, and print the status of every component.
 @up:
     cd client && ./startup
+    just ready
+    just status
 
-# Stop the bot stack
+# Stop everything, including the redis and whisper containers
 @down:
     cd client && ./kill
+
+# Full restart: stop and start every service, then show status.
+# Use this instead of client/'s `just restart`, which only restarts the
+# app processes and leaves redis/whisper containers as they are.
+@restart:
+    just down
+    just up
+
+# Component status (redis, whisper, model, bot, worker, api).
+# Exits non-zero when something is unhealthy.
+@status:
+    cd client && poetry run python -m scripts.check_stack
+
+# Wait until the api and whisper endpoints answer ({{timeout}}s budget).
+@ready timeout="30":
+    for i in $(seq 1 {{timeout}}); do curl -fsS http://127.0.0.1:8100/api/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:9191/ >/dev/null 2>&1 && exit 0; sleep 1; done; echo "stack endpoints not ready within {{timeout}}s" >&2; exit 1
 
 # Sanity-check the stack (redis/whisper/model/bot/worker/api)
 @check:
