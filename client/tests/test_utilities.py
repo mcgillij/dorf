@@ -58,3 +58,16 @@ def test_level_thresholds_increase():
 
 def test_level_thresholds_alias():
     assert LEVEL_THRESHOLDS is level_threshold
+
+
+def test_poll_timeout_covers_slow_read(monkeypatch):
+    import time
+
+    monkeypatch.setattr(utilities.redis_client, "getdel", lambda _: time.sleep(0.3))
+
+    async def check():
+        started = time.monotonic()
+        assert await utilities.poll_redis_for_key_with_timeout("missing", max_wait_s=0.05) is None
+        assert time.monotonic() - started < 0.2
+
+    asyncio.run(check())

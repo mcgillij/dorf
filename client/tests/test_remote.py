@@ -13,15 +13,9 @@ def test_remote_argv_quotes_args_for_the_remote_shell(monkeypatch):
 
 def test_resolve_hosts_skips_this_machine_under_its_own_name(monkeypatch):
     monkeypatch.setattr(remote, "SSH_HOSTS", ["ryzen", "ymir"])
-    hostname = remote.socket.gethostname().lower()
     # Simulate the bot running on ymir: ymir must not be queried twice.
     monkeypatch.setattr(remote.socket, "gethostname", lambda: "Ymir")
-    resolved = remote.resolve_hosts(None)
-    assert "ymir" not in resolved or hostname != "ymir"
-    if hostname == "ymir":
-        assert resolved == ["local", "ryzen"]
-    else:
-        assert resolved == ["local", "ryzen", "ymir"]
+    assert remote.resolve_hosts(None) == ["local", "ryzen"]
 
 
 def test_resolve_hosts_uses_requested_hosts_verbatim(monkeypatch):
@@ -90,3 +84,28 @@ def test_cached_returns_stored_value_within_ttl(monkeypatch):
     assert remote.cached("k", 60, produce) == "fresh"
     assert remote.cached("k", 60, produce) == "fresh"
     assert len(calls) == 1
+
+
+def test_host_checks_run_in_bounded_parallel_and_preserve_order():
+    from threading import Barrier, Lock
+
+    hosts = list(range(8))
+    gate = Barrier(4, timeout=2)
+    lock = Lock()
+    active = peak = 0
+
+    def check(host):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        gate.wait()
+        with lock:
+            active -= 1
+        if host == 2:
+            raise TimeoutError
+        return host
+
+    rows = remote.map_hosts(hosts, check, lambda host, exc: None)
+    assert peak == 4
+    assert rows == [0, 1, None, 3, 4, 5, 6, 7]

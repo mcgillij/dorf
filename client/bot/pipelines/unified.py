@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Awaitable, Callable, Optional
 
+from redis.exceptions import RedisError
+
 from bot.constants import LONG_RESPONSE_THRESHOLD, SUMMARIZER_RESPONSE_KEY
 from bot.redis_client import redis_client
 from bot.utilities import split_message, poll_redis_for_key_with_timeout
@@ -25,6 +27,10 @@ SENTENCE_END = re.compile(r"[.!?][\"'”’)]*(?=\s|$)")
 
 
 SendCallable = Callable[[str], Awaitable[None]]
+
+
+class EmptyModelResponse(RuntimeError):
+    """The model returned no usable text for this turn."""
 
 
 @dataclass(frozen=True)
@@ -92,26 +98,34 @@ async def summarize_if_needed(
         unique_id,
         len(response_text),
     )
-    await _redis_lpush(
-        summarizer_queue,
-        json.dumps({"unique_id": unique_id, "message": response_text}),
-    )
-
+    queued = time.time()
+    deadline = queued + SUMMARIZER_MAX_WAIT_S
     summary_key = f"{SUMMARIZER_RESPONSE_KEY}:{unique_id}"
-    summary = await poll_redis_for_key_with_timeout(
-        summary_key,
-        max_wait_s=SUMMARIZER_MAX_WAIT_S,
-        poll_interval_s=0.5,
-        delete=True,
-    )
+    try:
+        async with asyncio.timeout(SUMMARIZER_MAX_WAIT_S):
+            await _redis_lpush(
+                summarizer_queue,
+                json.dumps({
+                    "unique_id": unique_id, "message": response_text,
+                    "queued_at": queued, "deadline": deadline,
+                }),
+            )
+            summary = await poll_redis_for_key_with_timeout(
+                summary_key,
+                max_wait_s=SUMMARIZER_MAX_WAIT_S,
+                poll_interval_s=0.5,
+                delete=True,
+            )
+    except (TimeoutError, RedisError):
+        summary = None
 
     if summary is None:
         logger.error(
-            "summarize.timeout trace_id=%s unique_id=%s waited_s=%s summary_key=%s",
+            "summarize.unavailable trace_id=%s unique_id=%s waited_s=%.3f fallback_chars=%d",
             ctx.trace_id,
             unique_id,
-            SUMMARIZER_MAX_WAIT_S,
-            summary_key,
+            time.time() - queued,
+            len(response_text),
         )
         return response_text
 
@@ -210,6 +224,16 @@ async def run_unified_response_pipeline(
         ctx.user_id,
     )
 
+    # Older workers checkpointed blank replies and marked the empty chat
+    # stage sent. Keep prompt delivery progress when regenerating the answer.
+    cached = progress.get("llm_response")
+    if "llm_response" in progress and (not isinstance(cached, str) or not cached.strip()):
+        for key in (
+            "llm_response", "chat_sent", "chat_chunks_sent", "final_for_voice",
+            "summary_sent", "summary_chunks_sent", "tts_enqueued",
+        ):
+            progress.pop(key, None)
+
     delivery = dict(
         identity=f"{ctx.channel_id}\0{ctx.persona}\0{unique_id}",
         progress=progress,
@@ -219,7 +243,7 @@ async def run_unified_response_pipeline(
         await _send_response_stage(send, prompt_text, "prompt", **delivery)
 
     if "llm_response" in progress:
-        response_text = progress["llm_response"] or ""
+        response_text = progress["llm_response"]
         logger.info(
             "pipeline.resume_llm trace_id=%s unique_id=%s len=%s",
             ctx.trace_id,
@@ -229,7 +253,8 @@ async def run_unified_response_pipeline(
     else:
         llm_prompt = f"{NIC_VOICE_INSTRUCTION}\n\n{prompt_text}" if nic_voice else prompt_text
         response_text = await bot_instance.llm.get_response(llm_prompt)
-        response_text = response_text or ""
+        if not isinstance(response_text, str) or not response_text.strip():
+            raise EmptyModelResponse("No usable model reply")
         progress["llm_response"] = response_text
         if save_progress is not None:
             await save_progress()

@@ -5,6 +5,8 @@ from lmstudio import Chat
 from discord.ext import commands
 import logging
 
+from bot.guild_scope import in_configured_guild
+
 logger = logging.getLogger(__name__)
 
 DISCORD_MSG_LIMIT = 2000
@@ -54,7 +56,11 @@ class Adventure(commands.Cog):
         def _run():
             return self.model.respond(chat)
 
-        return await asyncio.to_thread(_run)
+        prediction = await asyncio.to_thread(_run)
+        content = prediction.content.strip()
+        if not content:
+            raise RuntimeError("Adventure received an empty model response")
+        return content
 
     async def send_adventure_message(self, ctx, content, add_reactions=True):
         """Helper to send a message and optionally add reaction options.
@@ -72,7 +78,7 @@ class Adventure(commands.Cog):
     @commands.command()
     async def adventure(self, ctx):
         """Start an Emoji adventure"""
-        leveling_cog = self.bot.get_cog("Leveling")
+        leveling_cog = self.bot.get_cog("Leveling") if in_configured_guild(ctx.guild) else None
         if leveling_cog:
             user_stats = await leveling_cog.get_user_stats(ctx)
         else:
@@ -199,7 +205,7 @@ class Adventure(commands.Cog):
 
                 if granted > 0:
                     await ctx.send(f"You gained **{granted} XP** from your journey!")
-                else:
+                elif leveling_cog:
                     await ctx.send(
                         "Your recent chatter dulled the reward — no XP this time!"
                     )

@@ -4,6 +4,7 @@ Tries nvidia-smi first (clean CSV query interface), falls back to rocm-smi
 text parsing. Read-only."""
 
 import logging
+import math
 import re
 
 from bot.config import GPU_CACHE_TTL
@@ -71,6 +72,8 @@ def _parse_rocm(output: str) -> list[str]:
         if "vram_used" in gpu_info and "vram_total" in gpu_info:
             used_gb = float(gpu_info["vram_used"]) / 1024**3
             total_gb = float(gpu_info["vram_total"]) / 1024**3
+            if not (math.isfinite(used_gb) and math.isfinite(total_gb) and 0 <= used_gb <= total_gb):
+                raise ValueError("Invalid VRAM measurements")
             vram = f"{used_gb:.1f}/{total_gb:.1f} GiB VRAM"
         else:
             # Some rocm-smi versions only report allocation as a percentage.
@@ -100,7 +103,8 @@ def _query_gpu(host: str) -> str:
 
 
 def collect_gpu_status(hosts: list[str]) -> str:
-    return "\n".join(_query_gpu(host) for host in hosts)
+    readings = remote.map_hosts(hosts, _query_gpu, lambda host, exc: f"{host}: GPU reading unavailable")
+    return "\n".join(readings)
 
 
 def get_gpu_status(hosts: str = "") -> str:

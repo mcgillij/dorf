@@ -104,3 +104,12 @@ def test_cache_failure_does_not_break_the_tool(monkeypatch):
     monkeypatch.setattr(ds, "redis_client", BrokenRedis())
     monkeypatch.setattr(ds, "_query_hosts", lambda hosts: "ymir: 1 running, 0 stopped")
     assert ds.collect_docker_status(["ymir"]) == "ymir: 1 running, 0 stopped"
+
+
+def test_malformed_docker_data_is_confined_to_one_host(monkeypatch):
+    hosts = ["one", "bad", "two"]
+    monkeypatch.setattr(ds, "_query_host", lambda host: [None] if host == "bad" else [_container()])
+    sections = ds._query_hosts(hosts).split("\n\n")
+    assert sections[0].startswith("one: 1 running")
+    assert sections[1].startswith("bad: unreachable")
+    assert sections[2].startswith("two: 1 running")

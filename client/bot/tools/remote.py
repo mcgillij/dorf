@@ -8,6 +8,7 @@ import logging
 import shlex
 import socket
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 from bot.config import SSH_HOSTS
 from bot.redis_client import redis_client
@@ -16,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 SSH_BASE_ARGS = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
 _DEFAULT_TIMEOUT_S = 10
+_HOST_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="host-check")
 
 
 def resolve_hosts(requested: list[str] | None = None) -> list[str]:
@@ -56,23 +58,38 @@ def remote_argv(host: str, args: list[str]) -> list[str]:
     return SSH_BASE_ARGS + [host, command]
 
 
-def _run(argv: list[str], timeout: int) -> str:
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+def _run(argv: list[str], timeout: int, *, merge_stderr=False) -> str:
+    proc = subprocess.run(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
+        text=True, timeout=timeout,
+    )
     if proc.returncode != 0:
-        stderr = (proc.stderr or "").strip().splitlines()
+        stderr = ((proc.stdout if merge_stderr else proc.stderr) or "").strip().splitlines()
         detail = stderr[-1] if stderr else f"exit code {proc.returncode}"
         raise RuntimeError(detail)
     return proc.stdout
 
 
-def run_local(args: list[str], timeout: int = _DEFAULT_TIMEOUT_S) -> str:
+def run_local(args: list[str], timeout: int = _DEFAULT_TIMEOUT_S, *, merge_stderr=False) -> str:
     """Run a fixed command on this host; raises RuntimeError on failure."""
-    return _run(args, timeout)
+    return _run(args, timeout, merge_stderr=merge_stderr)
 
 
-def run_remote(host: str, args: list[str], timeout: int = _DEFAULT_TIMEOUT_S) -> str:
+def run_remote(host: str, args: list[str], timeout: int = _DEFAULT_TIMEOUT_S, *, merge_stderr=False) -> str:
     """Run a fixed command on `host` over SSH; raises RuntimeError on failure."""
-    return _run(remote_argv(host, args), timeout)
+    return _run(remote_argv(host, args), timeout, merge_stderr=merge_stderr)
+
+
+def map_hosts(hosts, probe, on_error):
+    """Limit concurrent host probes across reports while preserving input order."""
+    def check(host):
+        try:
+            return probe(host)
+        except Exception as exc:
+            logger.warning("remote.host_failed error=%s", type(exc).__name__)
+            return on_error(host, exc)
+
+    return list(_HOST_POOL.map(check, hosts))
 
 
 def run_on_hosts(
@@ -80,17 +97,11 @@ def run_on_hosts(
 ) -> dict[str, str]:
     """Run `args` on every host. A down host never fails the report: its entry
     becomes '<host>: unreachable (<why>)' instead of raising."""
-    results = {}
-    for host in hosts:
-        try:
-            if host == "local":
-                results[host] = run_local(args, timeout)
-            else:
-                results[host] = run_remote(host, args, timeout)
-        except Exception as exc:
-            logger.warning("remote.run_on_hosts: host %s failed: %s", host, exc)
-            results[host] = f"unreachable ({exc})"
-    return results
+    def run(host):
+        return run_local(args, timeout) if host == "local" else run_remote(host, args, timeout)
+
+    outputs = map_hosts(hosts, run, lambda host, exc: f"unreachable ({exc})")
+    return dict(zip(hosts, outputs, strict=True))
 
 
 def cached(key: str, ttl: int, produce) -> str:
@@ -101,10 +112,10 @@ def cached(key: str, ttl: int, produce) -> str:
         if hit is not None:
             return hit
     except Exception:
-        logger.warning("remote.cached: cache read failed for %s", key)
+        logger.warning("remote.cached: cache read failed")
     value = produce()
     try:
         redis_client.set(key, value, ex=ttl)
     except Exception:
-        logger.warning("remote.cached: cache write failed for %s", key)
+        logger.warning("remote.cached: cache write failed")
     return value

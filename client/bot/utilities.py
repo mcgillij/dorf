@@ -1,11 +1,10 @@
 import re
 import os
 import uuid
-from random import randint, choice
+from random import choice
 import aiohttp
 import asyncio
 import logging
-import time
 
 from bot.redis_client import redis_client
 from bot.config import LLM_HOST
@@ -85,23 +84,15 @@ async def postprocess_mentions(ctx, response: str, mention_map: dict) -> str:
     Replace placeholders in LLM response with original mentions.
     Also handle any @IDs that match the mapped users.
     """
-    # First, replace placeholders
-    for placeholder, mention in mention_map.items():
-        response = response.replace(placeholder, mention)
+    replacements = mention_map.copy()
+    replacements.update({mention[1:-1]: mention for mention in mention_map.values()})
 
-    # Then, replace any @IDs that are in the map
-
-    def replace_id(match):
-        user_id = match.group(1)
-        mention = f"<@{user_id}>"
-        # Check if this ID is in our map (as value)
-        for m in mention_map.values():
-            if m == mention:
-                return mention
-        return match.group(0)  # Leave as is if not in map
-
-    response = re.sub(r"@(\d+)", replace_id, response)
-    return response
+    # Consume complete mentions as one token so their inner IDs stay untouched.
+    return re.sub(
+        r"\{\{user\d+\}\}|<@!?\d+>|(?<!\w)@\d+\b",
+        lambda match: replacements.get(match[0], match[0]),
+        response,
+    )
 
 
 def filter_message(message: str) -> bool:
@@ -132,16 +123,20 @@ async def poll_redis_for_key_with_timeout(
         - None if the deadline elapses.
     """
 
-    deadline = time.monotonic() + max_wait_s
     read = redis_client.getdel if delete else redis_client.get
-    while True:
-        response = await asyncio.to_thread(read, key)
-        if response is not None:
-            return response.decode("utf-8") if isinstance(response, bytes) else response
-
-        if time.monotonic() >= deadline:
-            return None
-        await asyncio.sleep(poll_interval_s)
+    # Zero is the existing single-read mode. Positive budgets cover both the
+    # Redis operation and the sleep, including a blocked executor.
+    try:
+        async with asyncio.timeout(max_wait_s if max_wait_s > 0 else 2):
+            while True:
+                response = await asyncio.to_thread(read, key)
+                if response is not None:
+                    return response.decode("utf-8") if isinstance(response, bytes) else response
+                if max_wait_s <= 0:
+                    return None
+                await asyncio.sleep(poll_interval_s)
+    except TimeoutError:
+        return None
 
 
 def split_message(message: str, max_length: int = 2000) -> list[str]:
@@ -153,10 +148,9 @@ def split_message(message: str, max_length: int = 2000) -> list[str]:
 
 
 class LLMClient:
-    def __init__(self, auth_token: str, workspace: str, session_id: str):
+    def __init__(self, auth_token: str, workspace: str):
         self.auth_token = auth_token
         self.workspace = workspace
-        self.session_id = session_id
 
     async def get_summarizer_response(self, message: str) -> str:
         url = f"http://{LLM_HOST}/api/v1/workspace/summarizer/chat"
@@ -168,7 +162,7 @@ class LLMClient:
         data = {
             "message": message,
             "mode": "chat",
-            "sessionId": randint(0, 1000000),
+            "sessionId": uuid.uuid4().hex,
             "attachments": [],
         }
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -178,18 +172,16 @@ class LLMClient:
                         json_response = await response.json()
                         return json_response.get("textResponse", "")
                     else:
-                        logger.error(
-                            f"Error: {response.status} - {await response.text()}"
-                        )
+                        logger.error("summarizer.failed status=%s", response.status)
                         return ""
             except asyncio.TimeoutError:
                 logger.error("Summarizer request timed out.")
                 return ""
             except Exception as e:
-                logger.error(f"Exception during summarizer API call: {e}")
+                logger.error("summarizer.failed error=%s", type(e).__name__)
                 return ""
 
-    async def get_response(self, message: str) -> str:
+    async def get_response(self, message: str, *, session_id: str | None = None) -> str:
         """Ask the LLM workspace for a response.
 
         Retries once, then raises LLMRequestError so callers can requeue/dead-
@@ -204,7 +196,8 @@ class LLMClient:
         data = {
             "message": message,
             "mode": "chat",
-            "sessionId": self.session_id,
+            # Voice, pets and legacy jobs have no implicit shared history.
+            "sessionId": session_id or uuid.uuid4().hex,
             "attachments": [],
         }
 
@@ -219,13 +212,7 @@ class LLMClient:
                         if response.status == 200:
                             json_response = await response.json()
                             return json_response.get("textResponse", "") or ""
-                        body = await response.text()
-                        logger.error(
-                            "llm.error attempt=%s status=%s body=%s",
-                            attempt,
-                            response.status,
-                            (body[:500] + "…") if len(body) > 500 else body,
-                        )
+                        logger.error("llm.error attempt=%s status=%s", attempt, response.status)
                         last_error = LLMRequestError(f"status {response.status}")
             except asyncio.TimeoutError:
                 logger.error("llm.timeout attempt=%s", attempt)
@@ -233,8 +220,8 @@ class LLMClient:
             except LLMRequestError:
                 raise
             except Exception as e:
-                logger.error("llm.exception attempt=%s error=%s", attempt, e)
-                last_error = LLMRequestError(str(e))
+                logger.error("llm.exception attempt=%s error=%s", attempt, type(e).__name__)
+                last_error = LLMRequestError(type(e).__name__)
 
             if attempt < attempts:
                 await asyncio.sleep(1.0)

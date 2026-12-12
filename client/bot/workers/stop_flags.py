@@ -4,7 +4,7 @@ import asyncio
 import logging
 
 from bot.constants import VOICE_STOP_KEY_PREFIX
-from bot.redis_client import redis_client
+from bot.redis_client import async_redis_client, redis_client
 from bot.voice_jobs import SpeechRequest, VoiceRoom
 
 logger = logging.getLogger(__name__)
@@ -29,10 +29,15 @@ async def record_stop(room: VoiceRoom, target: str, stopped_at_us: int) -> None:
 
 
 async def stop_requested(speech: SpeechRequest) -> bool:
-    try:
-        keys = [_stop_key(speech.room, target) for target in ("all", speech.persona)]
-        cutoffs = await asyncio.to_thread(redis_client.mget, keys)
-        return any(cutoff is not None and speech.started_at_us <= int(cutoff) for cutoff in cutoffs)
-    except Exception:
-        logger.warning("stop_flags.check_failed trace_id=%s", speech.trace_id, exc_info=True)
-        return False
+    keys = [_stop_key(speech.room, target) for target in ("all", speech.persona)]
+    for attempt in range(2):
+        try:
+            async with asyncio.timeout(1):
+                cutoffs = await async_redis_client.mget(keys)
+            return any(cutoff is not None and speech.started_at_us <= int(cutoff) for cutoff in cutoffs)
+        except Exception:
+            if attempt == 0:
+                await asyncio.sleep(0.1)
+    # Never speak over a possible stop when both checks have failed.
+    logger.warning("stop_flags.unavailable_suppressing_speech trace_id=%s", speech.trace_id)
+    return True

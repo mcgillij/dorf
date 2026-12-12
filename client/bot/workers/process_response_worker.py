@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 PET_RESPONSE_KEY_PREFIX = "pet_response"
 PET_TTS_KEY_PREFIX = "pet_tts"
 PET_TTS_QUEUE = "pet_tts_queue"
+PET_CHECK_QUEUE = "pet_check_queue"
 PET_TTS_TTL_S = 600
 _PET_AUDIO_SWEEP_INTERVAL_S = 60
 _PET_AUDIO_GRACE_S = 60
@@ -62,13 +64,40 @@ async def _publish_result(queue, raw, key, value, ttl, *, marker=None, pet_audio
 
 
 async def _answer_request(queue, raw, response_key_prefix, bot):
+    mobile_id = None
     try:
         task = json.loads(raw)
         unique_id = str(task["unique_id"]) if task["unique_id"] is not None else ""
+        if not _JOB_ID.fullmatch(unique_id):
+            raise ValueError("Invalid response job ID")
+        mobile = task.get("source") == "android"
+        if mobile:
+            mobile_id = unique_id
+        queued_at = float(task.get("queued_at", time.time()))
+        deadline = float(task.get("deadline", queued_at + 120))
+        if not math.isfinite(queued_at) or not math.isfinite(deadline):
+            raise ValueError("Invalid response job timing")
         message = task["message"]
-        if not _JOB_ID.fullmatch(unique_id) or not isinstance(message, str) or not message.strip():
+        if not isinstance(message, str) or not message.strip():
             raise ValueError("Invalid response job")
-    except (ValueError, TypeError, KeyError):
+        context = task.get("context") if mobile else None
+        # Mirror the submission limits before advancing the stage. An invalid
+        # claim left in flight would be picked up ahead of every subsequent job.
+        if context is not None and (
+            not isinstance(context, dict) or not all(
+                isinstance(context.get(key), str) and len(context[key]) <= limit
+                for key, limit in (("question", 1000), ("answer", 4000))
+            )
+        ):
+            raise ValueError("Invalid mobile context")
+    except (ValueError, TypeError, KeyError, OverflowError):
+        if mobile_id:
+            # Retrying a failed settlement must never overwrite a saved answer.
+            await queue.redis.set(
+                f"pet_result:{mobile_id}",
+                json.dumps({"response": "", "speech_on_demand": True}),
+                nx=True, ex=_RESPONSE_TTL_S,
+            )
         await _record_invalid_job(queue, raw)
         return
 
@@ -78,9 +107,10 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         await queue.settle(raw)
         return
 
-    mobile = task.get("source") == "android"
-    context = task.get("context") if mobile else None
-    check = CHECKS.get(message.strip().casefold()) if mobile and not context else None
+    # Only the trusted Discord/API producers set this flag. Older jobs and
+    # requests from the unauthenticated desktop mode get public tools only.
+    allow_diagnostics = task.get("allow_diagnostics") is True
+    check = CHECKS.get(message.strip().casefold()) if mobile and allow_diagnostics and not context else None
     if mobile:
         await queue.redis.set(f"pet_stage:{unique_id}", check[0] if check else "working", ex=_RESPONSE_TTL_S)
     question = message
@@ -89,30 +119,49 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
             f"Earlier question: {context['question']}\nEarlier reply: {context['answer']}\n"
             f"Follow-up question: {question}"
         )
+    session = task.get("discord_session") if "source" not in task else None
+
+    async def chat():
+        if isinstance(session, str) and re.fullmatch("[0-9a-f]{64}", session):
+            return await bot.llm.get_response(message, session_id=session)
+        return await bot.llm.get_response(message)
+
+    async def answer():
+        if check:
+            return await check[1]()
+        if queue.name == PET_CHECK_QUEUE:
+            raise ValueError("Only built-in cards are accepted on the check queue")
+        if uses_tools(question):
+            try:
+                return await query_with_tools(message, allow_diagnostics=allow_diagnostics), None
+            except Exception as e:
+                logger.error(
+                    "response_worker.tool_path_failed queue=%s unique_id=%s error=%s",
+                    queue.name, unique_id, type(e).__name__,
+                )
+        return await chat(), None
+
+    started = time.time()
+    remaining = min(120, deadline - started)
     card = None
     try:
-        if check:
-            response, card = await check[1]()
-        elif uses_tools(question):
-            # Tool questions (service status, date/time) run through the LM
-            # Studio tool path; on failure fall back to the normal chat LLM.
-            try:
-                response = await query_with_tools(message)
-            except Exception:
-                logger.exception(
-                    "response_worker.tool_path_failed queue=%s unique_id=%s",
-                    queue.name,
-                    unique_id,
-                )
-                response = await bot.llm.get_response(message) or ""
-        else:
-            response = await bot.llm.get_response(message) or ""
-        if not isinstance(response, str):
-            raise TypeError("Expected model response text")
-    except Exception:
-        # A definite model failure returns immediately to the existing caller.
-        logger.exception("response_worker.llm_failed queue=%s unique_id=%s", queue.name, unique_id)
-        response = ""
+        if remaining <= 0:
+            raise TimeoutError
+        # One budget includes queue wait, tools, fallback, retries and backoff.
+        async with asyncio.timeout(remaining):
+            response, card = await answer()
+        if not isinstance(response, str) or not response.strip():
+            raise ValueError("Expected nonempty model response text")
+    except Exception as e:
+        logger.error(
+            "response_worker.llm_failed queue=%s unique_id=%s error=%s",
+            queue.name, unique_id, type(e).__name__,
+        )
+        response, card = "", None
+    logger.info(
+        "response_worker.finished queue=%s unique_id=%s wait_s=%.3f execution_s=%.3f",
+        queue.name, unique_id, max(0, started - queued_at), time.time() - started,
+    )
 
     pet_audio = None
     if task.get("source") == "godot":
@@ -193,11 +242,31 @@ async def _sweep_pet_audio(redis) -> None:
         logger.info("response_worker.pet_tts_swept count=%s", removed)
 
 
+# A stale retry and a new attempt use the same filename. Only the holder
+# of the current request marker may publish. Desktop jobs have no marker,
+# and old mobile jobs used the literal "1" instead of an attempt ID.
+_PUBLISH_SPEECH = """
+if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
+local current = redis.call('GET', KEYS[3]) or ''
+local matches = current == ARGV[4] or (current == '1' and ARGV[4] == '')
+local published = 0
+if matches and redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3], 'NX') then
+    if current ~= '' then redis.call('EXPIRE', KEYS[3], ARGV[3]) end
+    published = 1
+end
+redis.call('LREM', KEYS[1], -1, ARGV[1])
+return published
+"""
+
+
 async def _serve_pet_tts(queue, raw):
     try:
         task = json.loads(raw)
         unique_id, response = task["unique_id"], task["response"]
         expires_at = float(task["expires_at"])
+        attempt = task.get("attempt", "")
+        if not isinstance(attempt, str) or (attempt and not _JOB_ID.fullmatch(attempt)):
+            raise ValueError("Invalid speech attempt")
         if not _JOB_ID.fullmatch(unique_id) or not isinstance(response, str):
             raise ValueError("Invalid pet audio job")
     except (ValueError, TypeError, KeyError, OverflowError):
@@ -217,10 +286,13 @@ async def _serve_pet_tts(queue, raw):
             # A recovered WAV gets a full grace period after its new serving window.
             await asyncio.to_thread(os.utime, path, None)
             status = str(path)
-        except Exception:
-            logger.exception("response_worker.pet_tts_failed unique_id=%s", unique_id)
-    await _publish_result(queue, raw, key, status, PET_TTS_TTL_S)
-    if status != "failed":
+        except Exception as e:
+            logger.error("response_worker.pet_tts_failed unique_id=%s error=%s", unique_id, type(e).__name__)
+    published = await queue.redis.eval(
+        _PUBLISH_SPEECH, 3, queue.inflight, key, f"pet_tts_requested:{unique_id}",
+        raw, status, PET_TTS_TTL_S, attempt,
+    )
+    if published and status != "failed":
         logger.info("response_worker.pet_tts_ready unique_id=%s", unique_id)
 
 
@@ -242,6 +314,10 @@ async def pet_tts_task(_bot):
         except Exception:
             logger.exception("response_worker.pet_tts_queue_error")
             await asyncio.sleep(1)
+
+
+async def process_pet_check_queue(bot):
+    await process_response_queue(PET_CHECK_QUEUE, DERF_RESPONSE_KEY, bot)
 
 
 async def process_derf_response_queue(bot):

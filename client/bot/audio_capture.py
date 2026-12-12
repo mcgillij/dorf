@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 # Keep capture conversion and queue writes off the event loop.
 _FLUSH_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="capture-flush")
+# Reuse allocations across pauses in conversation, then free silent speakers.
+_IDLE_BUFFER_SECONDS = 30.0
 
 
 class RingBuffer:
@@ -167,33 +169,36 @@ class RingBufferAudioSink(AudioSink):
             state.last_packet_at = now
             state.last_packet_at_us = voice_time_us()
 
+    def _drain_ready(self, key, now: float) -> tuple[bytes, int] | None:
+        with self._state_lock:
+            state = self._users.get(key)
+            if state is None:
+                return None
+            idle = now - state.last_packet_at
+            if state.started_at is None:
+                if idle >= _IDLE_BUFFER_SECONDS:
+                    del self._users[key]
+                return None
+            if idle < self.silence_seconds and now - state.started_at < self.max_chunk_seconds:
+                return None
+            pcm = state.buffer.drain()
+            state.started_at = None
+            return pcm, state.last_packet_at_us
+
     async def _flush_audio(self) -> None:
         while True:
             await asyncio.sleep(0.1)
             with self._state_lock:
                 users = list(self._users)
             for key in users:
-                now = time.monotonic()
-                with self._state_lock:
-                    state = self._users.get(key)
-                    if state is None or state.started_at is None:
-                        continue
-                    if (
-                        now - state.last_packet_at < self.silence_seconds
-                        and now - state.started_at < self.max_chunk_seconds
-                    ):
-                        continue
-                    pcm = state.buffer.drain()
-                    captured_at_us = state.last_packet_at_us
-                    state.started_at = None
-                if pcm:
+                chunk = self._drain_ready(key, time.monotonic())
+                if chunk is not None:
                     user_id, playing_persona = key
                     await self._loop.run_in_executor(
                         _FLUSH_EXECUTOR,
                         self._save_user_audio,
                         user_id,
-                        pcm,
-                        captured_at_us,
+                        *chunk,
                         playing_persona,
                     )
 

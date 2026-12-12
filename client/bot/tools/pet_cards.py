@@ -44,7 +44,7 @@ async def service_health():
 
 async def gpu_load():
     hosts = remote.resolve_hosts()
-    readings = await asyncio.gather(*(asyncio.to_thread(gpu_measurements, host) for host in hosts))
+    readings = await asyncio.to_thread(remote.map_hosts, hosts, gpu_measurements, lambda host, exc: [])
     rows = []
     for host, devices in zip(hosts, readings):
         for device in devices:

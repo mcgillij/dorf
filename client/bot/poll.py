@@ -5,70 +5,58 @@ from discord.ext import commands
 
 logger = logging.getLogger(__name__)
 
-active_polls = {}  # Dictionary to keep track of active polls
+POLL_SECONDS = 300
 
 
 class PollCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.active_polls = set()
+
+    async def cog_unload(self):
+        for task in self.active_polls:
+            task.cancel()
+        await asyncio.gather(*self.active_polls, return_exceptions=True)
 
     @commands.command(name="poll", aliases=["p"])
     async def poll(self, ctx, *, question: str):
         """Create a poll that automatically ends after 5 minutes. format: <question>:str"""
-        poll_id = str(ctx.message.id)
-        active_polls[poll_id] = {
-            "question": question,
-            "yes": 0,
-            "no": 0,
-            "channel_id": ctx.channel.id,
-            "message_id": None,
-        }
-
         embed = discord.Embed(
             title="📊 New Poll!",
             description=f"{question}\n\n*Poll ends in 5 minutes!*",
             color=discord.Color.blue(),
         )
-        view = PollView(poll_id)
-        message = await ctx.send(embed=embed, view=view)
+        view = PollView()
+        try:
+            message = await ctx.send(embed=embed, view=view)
+        except (Exception, asyncio.CancelledError):
+            view.close_poll()
+            raise
 
-        active_polls[poll_id]["message_id"] = message.id
+        def release(task):
+            # A task cancelled before its first step never enters a finally block.
+            view.close_poll()
+            self.active_polls.discard(task)
+            if not task.cancelled() and task.exception():
+                logger.error("Poll close failed", exc_info=task.exception())
 
-        # Keep the task referenced (active_polls entry is popped on close) —
-        # an unreferenced task can be garbage-collected mid-sleep. asyncio.
-        # create_task also drops the deprecated bot.loop accessor.
-        active_polls[poll_id]["closer"] = asyncio.create_task(
-            close_poll_after_delay(ctx, poll_id, view)
-        )
+        task = asyncio.create_task(close_poll_after_delay(message, question, view))
+        self.active_polls.add(task)
+        task.add_done_callback(release)
 
 
-async def close_poll_after_delay(ctx, poll_id, view):
-    await asyncio.sleep(300)  # 5 minutes
+async def close_poll_after_delay(message, question, view):
+    await asyncio.sleep(POLL_SECONDS)
     view.close_poll()
-
-    poll = active_polls.get(poll_id)
-    if not poll:
-        return
-
-    channel = ctx.bot.get_channel(poll["channel_id"])
-    if not channel:
-        return
-
-    try:
-        message = await channel.fetch_message(poll["message_id"])
-    except discord.NotFound:
-        return
-
-    # Update the embed to show "Poll Ended"
     embed = discord.Embed(
         title="📋 Poll Ended!",
-        description=f"**{poll['question']}**\n\n👍 Yes: {poll['yes']}\n👎 No: {poll['no']}",
+        description=f"**{question}**\n\n👍 Yes: {view.votes_yes}\n👎 No: {view.votes_no}",
         color=discord.Color.gold(),
     )
-    await message.edit(embed=embed, view=view)
-
-    # Clean up
-    active_polls.pop(poll_id, None)
+    try:
+        await message.edit(embed=embed, view=view)
+    except discord.NotFound:
+        pass  # Message or channel was removed while the poll was open.
 
 
 async def setup(bot):
@@ -77,9 +65,8 @@ async def setup(bot):
 
 
 class PollView(discord.ui.View):
-    def __init__(self, poll_id):
+    def __init__(self):
         super().__init__(timeout=None)
-        self.poll_id = poll_id
         self.is_closed = False
         self.votes_yes = 0
         self.votes_no = 0
@@ -104,7 +91,6 @@ class PollView(discord.ui.View):
 
         self.voters.add(interaction.user.id)
         self.votes_yes += 1
-        active_polls[self.poll_id]["yes"] = self.votes_yes
         await interaction.response.send_message("✅ You voted YES!", ephemeral=True)
 
     @discord.ui.button(
@@ -126,11 +112,11 @@ class PollView(discord.ui.View):
 
         self.voters.add(interaction.user.id)
         self.votes_no += 1
-        active_polls[self.poll_id]["no"] = self.votes_no
         await interaction.response.send_message("✅ You voted NO!", ephemeral=True)
 
     def close_poll(self):
         self.is_closed = True
+        self.stop()
         for child in self.children:
             if isinstance(child, discord.ui.Button):
                 child.disabled = True  # Disable all buttons

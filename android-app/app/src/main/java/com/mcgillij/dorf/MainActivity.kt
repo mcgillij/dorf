@@ -70,13 +70,26 @@ class MainActivity : Activity() {
     private var frame = 0
     private var displayedSprite = -1
 
+    private var draftDirty = false
+    private val writeDraft = Runnable { flushDraft() }
+
+    private fun flushDraft() {
+        main.removeCallbacks(writeDraft)
+        // A reply saved during rotation may already have consumed this draft.
+        if (!draftDirty) return
+        val draft = prompt.text.toString()
+        if (draft != store.draft) store.draft = draft
+        draftDirty = false
+    }
+
     private val stagePoll = object : Runnable {
         override fun run() {
             if (!visible) return
             val connection = server
             val id = pending?.id
             val waiting = requestCall
-            if (connection != null && id != null && waiting != null && stageCall == null) {
+            if (connection != null && pending?.serverUrl == connection.url && id != null &&
+                waiting != null && stageCall == null && !saving) {
                 val call = ApiCall()
                 stageCall = call
                 runIo(call, { DorfApi(connection).requestStage(call, id) }) { result ->
@@ -125,9 +138,7 @@ class MainActivity : Activity() {
             restoreFailed = true
             null
         }
-        pending = store.pending()?.let {
-            if (it.expiresNow()) it.copy(resume = false, retryable = false) else it
-        }
+        pending = restoredPending()
         answer = store.answer()
         reference = store.reference
         muted = store.muted
@@ -144,12 +155,16 @@ class MainActivity : Activity() {
         stop = findViewById(R.id.stop)
         pet = findViewById(R.id.pet)
         audio = PetAudio(this, ::render) { setStatus("The answer’s audio couldn’t be played.") }
+        // Android's default EditText restoration is not scoped to the saved server.
+        prompt.isSaveEnabled = false
         prompt.setText(store.draft)
         prompt.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(value: Editable?) {
-                store.draft = value.toString()
+                draftDirty = true
+                main.removeCallbacks(writeDraft)
+                main.postDelayed(writeDraft, 300)
                 render()
             }
         })
@@ -195,7 +210,7 @@ class MainActivity : Activity() {
         }
         setStatus(initialStatus)
         render()
-        state?.getString(CONNECTION_URL)?.let { showSettings(it) }
+        state?.getString(CONNECTION_URL)?.let { showSettings(it) } ?: offerLegacyDraft()
     }
 
     override fun onStart() {
@@ -203,11 +218,45 @@ class MainActivity : Activity() {
         visible = true
         main.post(animate)
         main.post(stagePoll)
-        val request = pending
-        if (server != null && request != null && request.resume) runRequest(request)
+        if (writesInFlight > 0) {
+            // A previous instance may still be saving the acknowledgement or reply.
+            persist({ true }) { reloadRequest() }
+        } else {
+            reloadRequest()
+        }
+    }
+
+    private fun offerLegacyDraft() {
+        val text = store.unassignedDraft ?: return
+        val connection = server ?: return
+        if (text.isBlank() || prompt.text.isNotEmpty() || settingsDialog != null) return
+        AlertDialog.Builder(this)
+            .setTitle("Restore previous draft?")
+            .setMessage("This draft has no saved server. Restore it for ${connection.url}?\n\n$text")
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                if (visible && server == connection && prompt.text.isEmpty()) {
+                    store.claimDraft()
+                    prompt.setText(store.draft)
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null).show()
+    }
+
+    private fun restoredPending() = store.pending()?.let {
+        if (it.expiresNow()) it.copy(resume = false, retryable = false) else it
+    }
+
+    private fun reloadRequest() {
+        if (!draftDirty && store.draft != prompt.text.toString()) prompt.setText(store.draft)
+        pending = restoredPending()
+        answer = store.answer()
+        reference = store.reference
+        render()
+        pending?.takeIf { it.resume }?.let(::runRequest)
     }
 
     override fun onStop() {
+        flushDraft()
         visible = false
         main.removeCallbacks(animate)
         main.removeCallbacks(stagePoll)
@@ -218,6 +267,7 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(state: Bundle) {
         super.onSaveInstanceState(state)
+        flushDraft()
         settingsDialog?.findViewById<EditText>(R.id.url)?.let {
             state.putString(CONNECTION_URL, it.text.toString())
         }
@@ -264,16 +314,30 @@ class MainActivity : Activity() {
     private fun sendNewPrompt() {
         val text = prompt.text.toString()
         if (text.isNotBlank()) {
-            submitFromScreen(PendingRequest(text, UUID.randomUUID().toString(), System.currentTimeMillis(), reference = reference))
+            submitFromScreen(PendingRequest(text, UUID.randomUUID().toString(), System.currentTimeMillis(), reference = reference, serverUrl = server?.url))
         }
     }
 
     private fun submitFromScreen(request: PendingRequest) {
         if (requestCall != null) return
-        if (server == null) {
+        val connection = server
+        if (connection == null) {
             showSettings()
             return
         }
+        if (request.serverUrl == null) {
+            val preview = listOfNotNull(request.prompt, request.reference?.question, request.reference?.answer)
+            AlertDialog.Builder(this)
+                .setTitle("Confirm previous server")
+                .setMessage("This request has no saved server. Retry it with ${connection.url}?\n\n" +
+                    preview.joinToString("\n\n"))
+                .setPositiveButton(R.string.retry) { _, _ ->
+                    if (visible && connection == server) submitFromScreen(request.copy(serverUrl = connection.url))
+                }
+                .setNegativeButton(android.R.string.cancel, null).show()
+            return
+        }
+        flushDraft()
         audioCall?.cancel()
         audioCall = null
         audio.stop()
@@ -282,29 +346,64 @@ class MainActivity : Activity() {
         runRequest(request)
     }
 
-    private fun runRequest(request: PendingRequest) {
-        if (requestCall != null || !request.retryable) return
-        val connection = server ?: return
-        if (!store.savePending(request)) {
-            if (pending?.key == request.key) pending = request.copy(resume = false)
-            playWhenReady = false
-            setStatus("Couldn’t save the request on this phone. Try again.")
-            render()
-            return
+    private var saving = false
+
+    // A single writer outlives configuration changes. Network work may only
+    // start after the corresponding prompt or acknowledgement is durable.
+    private fun persist(write: () -> Boolean, complete: (Boolean) -> Unit) {
+        val call = ApiCall()
+        requestCall = call
+        saving = true
+        writesInFlight++
+        render()
+        writer.execute {
+            val saved = runCatching(write).getOrDefault(false)
+            main.post {
+                writesInFlight--
+                if (visible && requestCall === call) {
+                    requestCall = null
+                    saving = false
+                    complete(saved)
+                }
+            }
         }
+    }
+
+    private fun runRequest(request: PendingRequest) {
+        val connection = server ?: return
+        if (requestCall != null || !request.retryable || request.serverUrl != connection.url) return
+        setStatus(getString(if (request.id == null) R.string.sending else R.string.waiting))
+        persist({ store.savePending(request) }) { saved ->
+            if (saved) {
+                startNetwork(connection, request)
+            } else {
+                if (pending?.key == request.key) pending = request.copy(resume = false)
+                playWhenReady = false
+                setStatus("Couldn’t save the request on this phone. Try again.")
+                render()
+            }
+        }
+    }
+
+    private fun startNetwork(connection: Server, request: PendingRequest) {
         pending = request
         val call = ApiCall()
         requestCall = call
-        val api = DorfApi(connection)
-        setStatus(getString(if (request.id == null) R.string.sending else R.string.waiting))
         render()
-        runIo(call, { api.advanceRequest(call, request) }) { result ->
+        runIo(call, { DorfApi(connection).advanceRequest(call, request) }) { result ->
             requestCall = null
+            cancelStage()
             result.fold(
                 onSuccess = { progress ->
                     when (progress) {
                         is RequestProgress.Acknowledged -> runRequest(progress.request)
-                        is RequestProgress.Completed -> receiveAnswer(progress.answer.copy(prompt = request.prompt), request.reference)
+                        is RequestProgress.Completed -> {
+                            val reply = progress.answer.copy(prompt = request.prompt)
+                            flushDraft()
+                            persist({ store.saveAnswer(reply, request.reference) }) { saved ->
+                                receiveAnswer(reply, request.reference, saved)
+                            }
+                        }
                     }
                 },
                 onFailure = { failRequest(request, it) },
@@ -313,34 +412,39 @@ class MainActivity : Activity() {
     }
 
     private fun pauseWaiting() {
+        if (saving) return
         val request = pending ?: return
         val call = requestCall ?: return
         val paused = request.copy(resume = false)
-        if (!store.savePending(paused)) {
-            setStatus(getString(R.string.pause_failed))
-            return
-        }
         call.cancel()
-        requestCall = null
-        pending = paused
+        cancelStage()
         playWhenReady = false
-        setStatus(getString(R.string.waiting_paused))
-        render()
+        persist({ store.savePending(paused) }) { saved ->
+            if (!saved) {
+                setStatus(getString(R.string.pause_failed))
+                server?.let { startNetwork(it, request) }
+            } else {
+                pending = paused
+                setStatus(getString(R.string.waiting_paused))
+                render()
+            }
+        }
     }
 
     private fun failRequest(request: PendingRequest, error: Throwable) {
         playWhenReady = false
-        pending = request.copy(resume = false, retryable = (error as? ApiFailure)?.retryable ?: true)
-            .also { store.savePending(it) }
-        setStatus(errorText(error))
-        render()
+        val failed = request.copy(resume = false, retryable = (error as? ApiFailure)?.retryable ?: true)
+        persist({ store.savePending(failed) }) { saved ->
+            pending = failed
+            setStatus(if (saved) errorText(error) else "Couldn’t save this request’s status.")
+            render()
+        }
     }
 
-    private fun receiveAnswer(reply: Answer, submittedReference: ReplyReference?) {
+    private fun receiveAnswer(reply: Answer, submittedReference: ReplyReference?, saved: Boolean) {
         audioCall?.cancel()
         audioCall = null
         audio.stop()
-        val saved = store.saveAnswer(reply, submittedReference)
         answer?.takeIf { it.id != reply.id }?.let { wav(it).delete() }
         answer = reply
         pending = null
@@ -348,7 +452,11 @@ class MainActivity : Activity() {
         if (saved && reply.prompt == prompt.text.toString() && submittedReference == reference) {
             reference = null
             prompt.text.clear()
+        } else if (saved && reference != store.reference) {
+            // A new edit can arrive between the writer's snapshot and this callback.
+            store.reference = reference
         }
+        flushDraft()
         (fragmentManager.findFragmentByTag(ReplyHistoryDialog.LIST) as? ReplyHistoryDialog)
             ?.updateRows(store.recentReplies())
         render()
@@ -388,7 +496,10 @@ class MainActivity : Activity() {
             val autoplay = playWhenReady
             playWhenReady = false
             if (ready && autoplay) audio.play(wav(reply))
-            if (!ready && autoplay && requestCall == null) setStatus("Audio is unavailable. You can read the answer below.")
+            if (!ready && autoplay && requestCall == null) {
+                val reason = result.exceptionOrNull() as? ApiFailure
+                setStatus(reason?.message ?: "Audio is unavailable. You can read the answer below.")
+            }
             render()
         }
     }
@@ -482,6 +593,8 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT < 33) Toast.makeText(this, R.string.reply_copied, Toast.LENGTH_SHORT).show()
     }
 
+    internal fun recentReplies(): List<Answer> = store.recentReplies()
+
     internal fun clearReplyHistory(): Boolean {
         if (!store.clearHistory()) {
             Toast.makeText(this, R.string.clear_history_failed, Toast.LENGTH_SHORT).show()
@@ -495,7 +608,9 @@ class MainActivity : Activity() {
         return true
     }
 
-    private fun wav(reply: Answer) = File(cacheDir, "dorf-${reply.id}.wav")
+    private fun wav(reply: Answer) = File(
+        cacheDir, "dorf-${UUID.nameUUIDFromBytes(store.serverUrl.toByteArray())}-${reply.id}.wav"
+    )
 
     private fun render() {
         val context = reference
@@ -522,8 +637,8 @@ class MainActivity : Activity() {
             request?.id != null -> R.string.check_reply
             else -> R.string.retry_previous
         })
-        stopWaiting.visibility = if (requestCall != null && request?.id != null) View.VISIBLE else View.GONE
-        retry.visibility = if (request?.canRetry == true) View.VISIBLE else View.GONE
+        stopWaiting.visibility = if (!saving && requestCall != null && request?.id != null) View.VISIBLE else View.GONE
+        retry.visibility = if (requestCall == null && request?.canRetry == true) View.VISIBLE else View.GONE
         val text = answer?.text.orEmpty()
         if (answerView.text.toString() != text) answerView.text = text
         answerPanel.visibility = if (answer == null) View.GONE else View.VISIBLE
@@ -596,6 +711,7 @@ class MainActivity : Activity() {
         }
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val connection = proposed() ?: return@setOnClickListener
+            flushDraft()
             val changedServer = store.serverUrl != connection.url
             if (runCatching { store.saveServer(connection) }.getOrNull() != true) {
                 report(getString(R.string.save_failed))
@@ -604,11 +720,11 @@ class MainActivity : Activity() {
             if (changedServer) {
                 cancelCalls()
                 stopSpeech()
-                answer?.let { wav(it).delete() }
                 answer = store.answer()
                 reference = store.reference
+                pending = restoredPending()
+                prompt.setText(store.draft)
                 refreshPins()
-                pending = null
             }
             server = connection
             restoreFailed = false
@@ -623,9 +739,14 @@ class MainActivity : Activity() {
     private fun cancelCalls() {
         requestCall?.cancel()
         audioCall?.cancel()
-        stageCall?.cancel()
+        cancelStage()
         requestCall = null
         audioCall = null
+        saving = false
+    }
+
+    private fun cancelStage() {
+        stageCall?.cancel()
         stageCall = null
     }
 
@@ -667,6 +788,8 @@ class MainActivity : Activity() {
     }
 
     private companion object {
+        val writer = Executors.newSingleThreadExecutor()
+        var writesInFlight = 0 // main thread only
         const val CONNECTION_URL = "connection_url"
         const val DICTATE_PROMPT = 1
     }

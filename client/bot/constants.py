@@ -76,8 +76,6 @@ else:
     WORKSPACE = "a-new-workspace"  # used on my desktop
 
 NIC_WORKSPACE = "nic"
-SESSION_ID = "my-session-id"
-NIC_SESSION_ID = "my-session-id"
 
 SPACK_DIR = "spack/"
 FRIEREN_DIR = "frieren/"

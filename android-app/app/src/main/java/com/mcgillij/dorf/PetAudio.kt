@@ -40,17 +40,20 @@ internal class PetAudio(
             FileInputStream(file).use { voice.setDataSource(it.fd) }
             voice.setOnPreparedListener { if (player === voice) voice.start() }
             voice.setOnCompletionListener { if (player === voice) stop() }
-            voice.setOnErrorListener { _, _, _ ->
+            voice.setOnErrorListener { _, _, extra ->
                 if (player === voice) {
                     stop()
+                    if (extra == MediaPlayer.MEDIA_ERROR_MALFORMED || extra == MediaPlayer.MEDIA_ERROR_UNSUPPORTED ||
+                        extra == MediaPlayer.MEDIA_ERROR_IO) file.delete()
                     onError()
                 }
                 true
             }
             voice.prepareAsync()
             onChange()
-        } catch (_: Exception) {
+        } catch (error: Exception) {
             stop()
+            if (error is java.io.IOException || error is IllegalArgumentException) file.delete()
             onError()
         }
     }

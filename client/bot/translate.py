@@ -15,8 +15,8 @@ class Translate(commands.Cog):
         """Translates from Marathi to English"""
         try:
             translated_text = await translate_to_english(text)
-        except Exception:
-            logger.exception("Translation command failed")
+        except Exception as e:
+            logger.error("translation.failed error=%s", type(e).__name__)
             await ctx.send(
                 "Translation failed — LM Studio may be down or misconfigured."
             )
@@ -29,8 +29,8 @@ class Translate(commands.Cog):
         """Translates from English to Marathi"""
         try:
             translated_text = await translate_to_indian(text)
-        except Exception:
-            logger.exception("Translation command failed")
+        except Exception as e:
+            logger.error("translation.failed error=%s", type(e).__name__)
             await ctx.send(
                 "Translation failed — LM Studio may be down or misconfigured."
             )

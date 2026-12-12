@@ -2,7 +2,7 @@ import logging
 
 from discord.ext import commands
 
-from bot.config import OWNER_DISCORD_ID
+from bot.config import discord_diagnostics_allowed
 from bot.lms import query_with_tools
 from bot.utilities import split_message
 
@@ -14,10 +14,7 @@ def owner_only():
     Left open when no owner is configured."""
 
     async def predicate(ctx):
-        if not OWNER_DISCORD_ID:
-            logger.warning("services: OWNER_DISCORD_ID unset; allowing %s", ctx.author)
-            return True
-        return str(ctx.author.id) == OWNER_DISCORD_ID
+        return discord_diagnostics_allowed(ctx.author.id)
 
     return commands.check(predicate)
 
@@ -33,9 +30,9 @@ class ServicesCog(commands.Cog):
         """Ask about service/container status, e.g. !services how is ymir doing"""
         query = message.strip() or "How are my services doing? Summarize the status of each host."
         try:
-            results = await query_with_tools(query)
-        except Exception:
-            logger.exception("services command failed")
+            results = await query_with_tools(query, allow_diagnostics=True)
+        except Exception as e:
+            logger.error("services.failed error=%s", type(e).__name__)
             await ctx.send("Service check failed — LM Studio may be down.")
             return
         for msg in split_message(results):

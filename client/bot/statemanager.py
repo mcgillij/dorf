@@ -1,5 +1,7 @@
+import asyncio
 import logging
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
+from threading import Lock
 
 from discord.ext import commands
 
@@ -84,9 +86,43 @@ def get_current_state() -> str:
         return row[0] if row else AvatarState.IDLE.value
 
 
+@asynccontextmanager
+async def avatar_activity(bot, state: AvatarState):
+    """Own only this operation's state, including on failure and cancellation."""
+    # Look up the optional cog for every operation, including after a reload.
+    get_cog = getattr(bot, "get_cog", None)
+    manager = get_cog("StateManager") if get_cog else getattr(bot, "statemanager", None)
+    if manager is None:
+        yield
+        return
+    owner = object()
+
+    async def publish(value):
+        try:
+            write = asyncio.create_task(asyncio.to_thread(manager.update_state, value, owner=owner))
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # A thread outlives cancellation. Finish the write before releasing
+            # this owner, or a delayed "thinking" could overwrite the cleanup.
+            await asyncio.gather(write, return_exceptions=True)
+            raise
+        except Exception:
+            logger.warning("avatar_state.write_failed state=%s", value.value)
+
+    try:
+        await publish(state)
+        yield
+    finally:
+        await publish(AvatarState.IDLE)
+
+
 class StateManager(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        # Jobs started by an older cog may finish after it has been reloaded.
+        if not hasattr(bot, "_avatar_activities"):
+            bot._avatar_activities = (Lock(), {})
+        self._state_lock, self._active = bot._avatar_activities
         self.db_path = AVATAR_STATE_DB_PATH
         self._initialize_database()
 
@@ -94,9 +130,18 @@ class StateManager(commands.Cog):
         """Creates the database and table if they don't exist."""
         _initialize_database(self.db_path)
 
-    def update_state(self, state: AvatarState):
-        """Updates the avatar state in the database."""
-        update_state(state)
+    def update_state(self, state: AvatarState, *, owner=None):
+        # Different owners keep older completions from hiding active work.
+        with self._state_lock:
+            if state == AvatarState.IDLE:
+                self._active.pop(owner, None)
+            else:
+                self._active[owner] = state
+            for priority in (AvatarState.TALKING, AvatarState.DRAWING, AvatarState.THINKING):
+                if priority in self._active.values():
+                    update_state(priority)
+                    return
+            update_state(AvatarState.IDLE)
 
     def update_state_idle(self):
         logger.info("Updating state to IDLE")

@@ -29,7 +29,8 @@ class ReplyHistoryDialog : DialogFragment() {
                 }.create()
         }
 
-        val entries = PetStore(screen).recentReplies()
+        // Another window can change the saved connection while this screen remains open.
+        val entries = screen.recentReplies()
         val selected = entries.find { it.id == arguments?.getString(REPLY_ID) }
         if (selected != null) {
             val readings = selected.card?.rows.orEmpty().map { "${it.label}: ${it.detail}" }

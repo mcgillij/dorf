@@ -32,8 +32,8 @@ def test_stop_cutoff_matches_room_persona_and_request_age(monkeypatch):
     from bot.workers import stop_flags
 
     cutoffs = {"voice_stop_before:1:10:derf": "100", "voice_stop_before:2:10:all": "200"}
-    redis = Mock(mget=Mock(side_effect=lambda keys: [cutoffs.get(key) for key in keys]))
-    monkeypatch.setattr(stop_flags, "redis_client", redis)
+    redis = Mock(mget=AsyncMock(side_effect=lambda keys: [cutoffs.get(key) for key in keys]))
+    monkeypatch.setattr(stop_flags, "async_redis_client", redis)
 
     async def scenario():
         assert await stop_flags.stop_requested(SPEECH)
@@ -47,15 +47,23 @@ def test_stop_cutoff_matches_room_persona_and_request_age(monkeypatch):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("second,skip", [([None, None], False), (TimeoutError(), True)])
+def test_stop_lookup_retries_once_and_suppresses_unverifiable_audio(monkeypatch, second, skip):
+    from bot.workers import stop_flags
+
+    redis = Mock(mget=AsyncMock(side_effect=[ConnectionError(), second]))
+    monkeypatch.setattr(stop_flags, "async_redis_client", redis)
+    assert asyncio.run(stop_flags.stop_requested(SPEECH)) is skip
+    assert redis.mget.await_count == 2
+
+
 def test_control_rejects_wrong_room_and_targets_only_the_named_persona(monkeypatch):
     from bot.workers import voice_control_worker as control
 
     session = SimpleNamespace(room=ROOM, stop_speech=Mock())
     bot = SimpleNamespace(persona="derf", voice_session=session)
     record = AsyncMock()
-    redis = Mock()
     monkeypatch.setattr(control, "record_stop", record)
-    monkeypatch.setattr(control, "redis_client", redis)
     data = {
         "action": "stop",
         "target": "derf",
@@ -74,16 +82,13 @@ def test_control_rejects_wrong_room_and_targets_only_the_named_persona(monkeypat
     asyncio.run(scenario())
     record.assert_awaited_once_with(ROOM, "derf", 100)
     session.stop_speech.assert_called_once_with(ROOM, 100)
-    assert not redis.mock_calls
 
 
 def test_all_stop_reaches_both_bots_without_forwarding_twice(monkeypatch):
     from bot.workers import voice_control_worker as control
 
     record = AsyncMock()
-    redis = Mock()
     monkeypatch.setattr(control, "record_stop", record)
-    monkeypatch.setattr(control, "redis_client", redis)
     derf = SimpleNamespace(
         persona="derf", voice_session=SimpleNamespace(room=ROOM, stop_speech=Mock())
     )
@@ -99,17 +104,47 @@ def test_all_stop_reaches_both_bots_without_forwarding_twice(monkeypatch):
     }
 
     async def scenario():
-        await control._handle_stop(derf, data)
-        queue, raw = redis.lpush.call_args.args
+        queue, raw, marker = await control._handle_stop(derf, data)
         assert queue == control.CONTROL_QUEUES["nic"]
-        await control._handle_stop(nic, json.loads(raw))
+        assert marker.endswith(":nic:100")
+        assert await control._handle_stop(nic, json.loads(raw)) is None
 
     asyncio.run(scenario())
     assert record.await_count == 2
     assert all(call.args == (ROOM, "all", 100) for call in record.await_args_list)
-    assert redis.lpush.call_count == 1
     derf.voice_session.stop_speech.assert_called_once_with(ROOM, 100)
     nic.voice_session.stop_speech.assert_called_once_with(ROOM, 100)
+
+
+@pytest.mark.parametrize("failure", ["record", "forward"])
+def test_interrupted_stop_reuses_claim_and_original_cutoff(monkeypatch, failure):
+    from bot.workers import voice_control_worker as control
+
+    raw = json.dumps({"action": "stop", "target": "all"})
+    bot = SimpleNamespace(persona="derf", voice_session=SimpleNamespace(room=ROOM, stop_speech=Mock()))
+    redis = SimpleNamespace(lset=AsyncMock())
+    queue = SimpleNamespace(redis=redis, inflight="controls:inflight", settle=AsyncMock())
+    record = AsyncMock()
+    monkeypatch.setattr(control, "record_stop", record)
+    monkeypatch.setattr(control, "voice_time_us", lambda: 100)
+    interrupted = record if failure == "record" else queue.settle
+    interrupted.side_effect = [ConnectionError(), None]
+    with pytest.raises(ConnectionError):
+        asyncio.run(control._process_control(bot, queue, raw))
+    bot.voice_session.stop_speech.assert_called_once_with(ROOM, 100)
+    if failure == "record":
+        queue.settle.assert_not_awaited()
+    recovered = redis.lset.await_args.args[-1]
+    monkeypatch.setattr(control, "voice_time_us", lambda: 200)
+    asyncio.run(control._process_control(bot, queue, recovered))
+    redis.lset.assert_awaited_once()
+    assert record.await_count == 2
+    record.assert_awaited_with(ROOM, "all", 100)
+    claimed, destination, payload = queue.settle.await_args.args
+    assert claimed == recovered
+    assert destination == control.CONTROL_QUEUES["nic"]
+    assert json.loads(payload)["stopped_at_us"] == 100
+    assert queue.settle.await_args.kwargs["marker"].endswith(":nic:100")
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -325,6 +360,92 @@ def test_voice_response_uses_its_original_room_and_timestamp(monkeypatch, channe
             assert speech == SpeechRequest(ROOM, "derf", "trace", 100, expires_at_us)
     else:
         run_pipeline.assert_not_awaited()
+
+
+@pytest.fixture
+def voice_reply(monkeypatch):
+    from bot.pipelines import unified
+    from bot.workers import voice_queue_processor as processor
+
+    checkpoints = {}
+
+    async def save(key, value, *, ex):
+        checkpoints[key] = value
+
+    redis = SimpleNamespace(get=AsyncMock(side_effect=checkpoints.get), set=AsyncMock(side_effect=save))
+    claim = SimpleNamespace(redis=redis, name="voice", settle=AsyncMock())
+    send, ask, push = AsyncMock(), AsyncMock(), AsyncMock()
+    bot = SimpleNamespace(
+        persona="derf",
+        statemanager=None,
+        llm=SimpleNamespace(get_response=ask),
+        voice_session=SimpleNamespace(room=ROOM, has_listeners=lambda _: True),
+        get_channel=lambda _: SimpleNamespace(send=send),
+    )
+    monkeypatch.setattr(processor, "ECHO_PROMPT_TO_CHAT", False)
+    monkeypatch.setattr(unified, "_redis_lpush", push)
+
+    async def process(raw):
+        await processor._process_response(claim, raw, bot, "summary")
+        return claim.settle.await_args.args
+
+    return SimpleNamespace(
+        send=send, ask=ask, push=push, process=process, checkpoints=checkpoints, processor=processor
+    )
+
+
+def test_blank_model_reply_is_retried_before_delivery(voice_reply):
+    reply = voice_reply
+    reply.ask.side_effect = ["", "answer"]
+    raw = json.dumps({"unique_id": "id", "message": "prompt"})
+    original, queue, retry = asyncio.run(reply.process(raw))
+    assert (original, queue, json.loads(retry)["attempt"]) == (raw, "voice", 2)
+    assert not reply.checkpoints
+    reply.send.assert_not_awaited()
+    reply.push.assert_not_awaited()
+
+    assert asyncio.run(reply.process(retry)) == (retry,)
+    assert asyncio.run(reply.process(raw)) == (raw,)
+    assert reply.ask.await_count == 2
+    reply.send.assert_awaited_once()
+    assert reply.send.await_args.args == ("answer",)
+    reply.push.assert_awaited_once()
+    assert json.loads(reply.push.await_args.args[1])["text"] == "answer"
+
+
+def test_repeated_empty_replies_are_dead_lettered(voice_reply):
+    reply = voice_reply
+    reply.ask.side_effect = [None, "", " \t\n"]
+    raw = json.dumps({"unique_id": "id", "message": "prompt"})
+    for attempt in range(1, reply.processor.MAX_PIPELINE_ATTEMPTS + 1):
+        original, destination, payload = asyncio.run(reply.process(raw))
+        assert original == raw
+        if attempt < reply.processor.MAX_PIPELINE_ATTEMPTS:
+            assert destination == "voice"
+            raw = payload
+    assert destination == reply.processor.VOICE_RESPONSE_DEAD_QUEUE
+    assert json.loads(payload)["dead_reason"] == "pipeline_error:EmptyModelResponse"
+    assert reply.ask.await_count == reply.processor.MAX_PIPELINE_ATTEMPTS
+    assert not reply.checkpoints
+    reply.send.assert_not_awaited()
+    reply.push.assert_not_awaited()
+
+
+def test_blank_legacy_checkpoint_regenerates_without_repeating_prompt(voice_reply, monkeypatch):
+    reply = voice_reply
+    monkeypatch.setattr(reply.processor, "ECHO_PROMPT_TO_CHAT", True)
+    reply.ask.return_value = "answer"
+    reply.send.side_effect = [None, ConnectionError("retry chat"), None]
+    raw = json.dumps({
+        "unique_id": "id", "message": "prompt", "llm_response": "", "chat_sent": True,
+        "final_for_voice": "",
+    })
+    _, _, retry = asyncio.run(reply.process(raw))
+    assert asyncio.run(reply.process(retry)) == (retry,)
+    reply.ask.assert_awaited_once()
+    assert [call.args[0] for call in reply.send.await_args_list] == ["prompt", "answer", "answer"]
+    assert reply.send.await_args_list[1] == reply.send.await_args_list[2]
+    reply.push.assert_awaited_once()
 
 
 @pytest.mark.parametrize("restart", [False, True])

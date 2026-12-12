@@ -1,3 +1,4 @@
+import logging
 import subprocess
 import sys
 from unittest.mock import Mock
@@ -28,13 +29,18 @@ def test_stop_uses_recorded_process_and_ignores_other_checkout(monkeypatch, tmp_
     try:
         foreign = capture_child(command, cwd=other, start_new_session=True)
         stack.launch("bot", command, stack.client_dir, "test.log")
+        monkeypatch.setattr(manage_stack, "LAUNCH_LOG_MAX_BYTES", 0)
+        stack.launch("bot", command, stack.client_dir, "test.log")
+        assert len(started) == 3
+        assert not (stack.runtime / "bot.previous.log").exists()
         assert manage_stack.checkout_app_pids(stack.client_dir)["bot"] == {
             stack.processes["bot"]["pid"]
         }
 
         stack.stop(apps_only=True)
 
-        assert started[1].wait(timeout=2) != 0
+        assert started[2].wait(timeout=2) != 0
+        assert started[1].wait(timeout=2) == 0
         assert foreign.poll() is None
         assert not stack.processes
     finally:
@@ -42,6 +48,78 @@ def test_stop_uses_recorded_process_and_ignores_other_checkout(monkeypatch, tmp_
             if child.poll() is None:
                 child.terminate()
             child.wait(timeout=2)
+
+
+@pytest.mark.parametrize(
+    "name,log",
+    [("bot", "bot.nohup.log"), ("worker", "whisper_worker.nohup.log"), ("redis-logs", "logs/redis.log")],
+)
+def test_launch_rotates_only_oversized_output_and_keeps_one_backup(monkeypatch, tmp_path, name, log):
+    stack = manage_stack.Stack(tmp_path)
+    stack.runtime.mkdir()
+    current = tmp_path / log
+    previous = stack.runtime / f"{name}.previous.log"
+    monkeypatch.setattr(manage_stack, "LAUNCH_LOG_MAX_BYTES", 6)
+    monkeypatch.setattr(manage_stack, "process_start_ticks", lambda pid: 12)
+    monkeypatch.setattr(manage_stack, "open_owned_process", lambda record: None)
+    children = []
+    spawn = subprocess.Popen
+
+    def launch(args, **kwargs):
+        if "env" in kwargs:
+            assert kwargs["stderr"] == subprocess.STDOUT
+            if name == "bot":
+                assert kwargs["env"]["DORF_BACKGROUND_BOT"] == "1"
+            else:
+                assert kwargs["env"] is None
+        child = spawn(args, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(manage_stack.subprocess, "Popen", launch)
+
+    def write(data):
+        stack.launch(name, (sys.executable, "-c", f"import os; os.write(2, {data!r})"), tmp_path, log)
+        assert children.pop().wait(timeout=5) == 0
+        assert children.pop().wait(timeout=5) == 0
+
+    write(b"abc")
+    write(b"def")
+    assert current.read_bytes() == b"abcdef"
+    assert not previous.exists()
+    write(b"second")
+    assert previous.read_bytes() == b"abcdef"
+    assert current.read_bytes() == b"second"
+    # One large write, without restarting or relying on line boundaries.
+    write(b"third!fourthlast")
+    assert previous.read_bytes() == b"fourth"
+    assert current.read_bytes() == b"last"
+    assert current.stat().st_mode & 0o077 == 0
+    assert list(stack.runtime.glob("*.log")) == [previous]
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_only_foreground_bot_duplicates_file_logs_to_console(monkeypatch, tmp_path, background):
+    from bot import log_config
+
+    if background:
+        monkeypatch.setenv("DORF_BACKGROUND_BOT", "1")
+    else:
+        monkeypatch.delenv("DORF_BACKGROUND_BOT", raising=False)
+    monkeypatch.setattr(log_config, "_BASE_DIR", tmp_path)
+    configure = Mock()
+    monkeypatch.setattr(logging, "basicConfig", configure)
+    log_config.setup_logging()
+    handlers = configure.call_args.kwargs["handlers"]
+    try:
+        assert isinstance(handlers[0], log_config.RotatingFileHandler)
+        assert handlers[0].baseFilename == str(tmp_path / "bot.log")
+        assert len(handlers) == (1 if background else 2)
+        if not background:
+            assert isinstance(handlers[1], logging.StreamHandler)
+    finally:
+        for handler in handlers:
+            handler.close()
 
 
 def test_stale_process_record_does_not_signal_a_reused_pid(tmp_path):

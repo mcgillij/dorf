@@ -4,12 +4,15 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.ClipboardManager
 import android.os.Looper
+import android.media.AudioManager
 import android.widget.Switch
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okio.Buffer
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.util.ReflectionHelpers
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import android.view.View
 import android.widget.Button
@@ -50,7 +53,7 @@ class MainActivityTest {
     fun `a retryable question has one retry action even after editing the draft`() {
         val store = PetStore(RuntimeEnvironment.getApplication())
         store.draft = "Original"
-        store.savePending(PendingRequest(store.draft, "key", System.currentTimeMillis(), resume = false))
+        store.savePending(PendingRequest(store.draft, "key", System.currentTimeMillis(), resume = false, serverUrl = store.serverUrl))
         Robolectric.buildActivity(MainActivity::class.java).use { controller ->
             val activity = controller.setup().get()
             val send = activity.findViewById<Button>(R.id.send)
@@ -61,6 +64,31 @@ class MainActivityTest {
             assertEquals(activity.getString(R.string.send), send.text)
             assertEquals(View.VISIBLE, retry.visibility)
             assertEquals(activity.getString(R.string.retry_previous), retry.text)
+        }
+    }
+
+    @Test
+    fun `history and follow up stay on the open screen's server when another window changes the connection`() {
+        val first = PetStore(RuntimeEnvironment.getApplication())
+        first.saveServer(Server.fromInput("https://first.example"))
+        first.saveAnswer(Answer("same-id", "First private reply", "First question"))
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            val other = PetStore(activity)
+            other.saveServer(Server.fromInput("https://second.example"))
+            other.saveAnswer(Answer("same-id", "Second private reply", "Second question"))
+
+            activity.findViewById<Button>(R.id.history).performClick()
+            val main = shadowOf(Looper.getMainLooper())
+            main.idle()
+            val list = ShadowAlertDialog.getLatestAlertDialog()
+            assertEquals("First question", (list.listView.adapter.getItem(0) as Answer).prompt)
+            list.listView.performItemClick(null, 0, 0)
+            main.idle()
+            ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_NEUTRAL).performClick()
+            main.idle()
+            assertEquals("First private reply", first.reference?.answer)
+            assertEquals(null, other.reference)
         }
     }
 
@@ -95,22 +123,23 @@ class MainActivityTest {
 
     @Test
     fun `pause checks the acknowledged id and keeps a draft typed during the wait`() {
-        val store = PetStore(RuntimeEnvironment.getApplication())
-        store.muted = true
         MockWebServer().use { api ->
+            val endpoint = Server(api.url("/").toString().trimEnd('/'))
+            val store = PetStore(RuntimeEnvironment.getApplication())
+            store.saveServer(endpoint)
+            store.muted = true
             api.enqueue(MockResponse().setBody("""{"unique_id":"ack"}"""))
             api.enqueue(MockResponse().setHeadersDelay(1, TimeUnit.SECONDS).setBody("""{"response":"Old wait"}"""))
             api.enqueue(MockResponse().setBody("""{"response":"Recovered"}"""))
             Robolectric.buildActivity(MainActivity::class.java).use { controller ->
                 val activity = controller.setup().get()
                 shadowOf(Looper.getMainLooper()).idle()
-                val endpoint = Server(api.url("/").toString().trimEnd('/'))
                 ReflectionHelpers.setField(activity, "server", endpoint)
                 activity.findViewById<EditText>(R.id.prompt).setText("First")
                 activity.findViewById<Button>(R.id.send).performClick()
                 awaitUi { api.requestCount == 2 && store.pending()?.id == "ack" }
                 activity.findViewById<Button>(R.id.stop_waiting).performClick()
-                assertEquals(false, store.pending()?.resume)
+                awaitUi { store.pending()?.resume == false && activity.findViewById<Button>(R.id.retry).isShown }
                 controller.recreate()
                 val reopened = controller.get()
                 shadowOf(Looper.getMainLooper()).idle()
@@ -119,7 +148,7 @@ class MainActivityTest {
                 val check = reopened.findViewById<Button>(R.id.retry)
                 assertEquals(reopened.getString(R.string.check_reply), check.text)
                 check.performClick()
-                awaitUi { store.answer()?.text == "Recovered" }
+                awaitUi { reopened.findViewById<TextView>(R.id.answer).text.toString() == "Recovered" }
                 assertEquals("New draft", reopened.findViewById<EditText>(R.id.prompt).text.toString())
                 assertEquals("New draft", store.draft)
                 assertEquals(listOf("/api/process_query", "/api/fetch_response", "/api/fetch_response"),
@@ -130,16 +159,19 @@ class MainActivityTest {
 
     @Test
     fun `muted reply clears the submitted draft and fetches speech only on first replay`() {
-        val store = PetStore(RuntimeEnvironment.getApplication())
         MockWebServer().use { api ->
+            val store = PetStore(RuntimeEnvironment.getApplication())
+            store.saveServer(Server(api.url("/").toString().trimEnd('/')))
             api.enqueue(MockResponse().setBody("""{"unique_id":"quiet"}"""))
             api.enqueue(MockResponse().setBody("""{"response":"Text answer","speech_on_demand":true}"""))
             api.enqueue(MockResponse().setResponseCode(202).setBody("""{"status":"accepted"}"""))
-            val wav = ByteArray(48)
-            "RIFF".toByteArray().copyInto(wav)
-            wav[4] = 40
-            "WAVE".toByteArray().copyInto(wav, 8)
-            api.enqueue(MockResponse().setBody(Buffer().write(wav)))
+            val broken = ByteArray(48)
+            "RIFF".toByteArray().copyInto(broken)
+            broken[4] = 40
+            "WAVE".toByteArray().copyInto(broken, 8)
+            api.enqueue(MockResponse().setBody(Buffer().write(broken)))
+            api.enqueue(MockResponse().setResponseCode(202).setBody("""{"status":"accepted"}"""))
+            api.enqueue(MockResponse().setBody(Buffer().write(DorfApiTest.pcmWav())))
             Robolectric.buildActivity(MainActivity::class.java).use { controller ->
                 val activity = controller.setup().get()
                 shadowOf(Looper.getMainLooper()).idle()
@@ -148,16 +180,23 @@ class MainActivityTest {
                 val input = activity.findViewById<EditText>(R.id.prompt)
                 input.setText("Question")
                 activity.findViewById<Button>(R.id.send).performClick()
-                awaitUi { store.answer()?.id == "quiet" }
+                awaitUi { input.text.isEmpty() && store.answer()?.id == "quiet" }
                 assertEquals("", input.text.toString())
                 assertEquals(2, api.requestCount)
                 val replay = activity.findViewById<Button>(R.id.replay)
                 assertTrue(replay.isEnabled)
                 replay.performClick()
-                awaitUi { activity.cacheDir.resolve("dorf-quiet.wav").isFile && replay.isEnabled }
+                awaitUi { api.requestCount == 4 && replay.isEnabled }
+                fun cached() = activity.cacheDir.listFiles().orEmpty().any { it.name.endsWith("-quiet.wav") }
+                assertTrue(!cached())
+                shadowOf(activity.getSystemService(AudioManager::class.java))
+                    .setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
                 replay.performClick()
-                assertEquals(4, api.requestCount)
-                val requests = List(4) { api.takeRequest(1, TimeUnit.SECONDS)!! }
+                awaitUi { cached() && replay.isEnabled }
+                replay.performClick()
+                assertTrue(cached())
+                assertEquals(6, api.requestCount)
+                val requests = List(6) { api.takeRequest(1, TimeUnit.SECONDS)!! }
                 assertEquals("POST", requests[2].method)
                 assertEquals("/api/pet/requests/quiet/speech", requests[2].path)
                 assertEquals("/api/tts/quiet", requests[3].path)
@@ -185,6 +224,87 @@ class MainActivityTest {
             assertEquals(null, store.reference)
             reopened.togglePin("When was the backup?")
             assertEquals(listOf("Service health", "GPU load", "When was the backup?"), PetStore(context).pinned())
+        }
+    }
+
+    @Test
+    fun `switching connections restores drafts independently across recreation`() {
+        val store = PetStore(RuntimeEnvironment.getApplication())
+        val first = Server.fromInput("https://one.example")
+        val second = Server.fromInput("https://two.example")
+        store.saveServer(first)
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            fun switchTo(server: Server) {
+                controller.get().findViewById<Button>(R.id.settings).performClick()
+                val dialog = ShadowAlertDialog.getLatestAlertDialog()
+                dialog.findViewById<EditText>(R.id.url).setText(server.url)
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+            controller.setup()
+            fun input() = controller.get().findViewById<EditText>(R.id.prompt)
+            input().setText("First draft")
+            switchTo(second)
+            assertEquals("", input().text.toString())
+            input().setText("Second draft")
+            controller.recreate()
+            assertEquals("Second draft", input().text.toString())
+            switchTo(first)
+            assertEquals("First draft", input().text.toString())
+        }
+    }
+
+    @Test
+    fun `typing coalesces writes and delayed storage blocks submission without blocking edits`() {
+        MockWebServer().use { api ->
+            val endpoint = Server(api.url("/").toString().trimEnd('/'))
+            val store = PetStore(RuntimeEnvironment.getApplication())
+            store.saveServer(endpoint)
+            store.muted = true
+            api.enqueue(MockResponse().setBody("""{"unique_id":"ack"}"""))
+            api.enqueue(MockResponse().setBody("""{"response":"Saved"}"""))
+            Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+                val activity = controller.setup().get()
+                ReflectionHelpers.setField(activity, "server", endpoint)
+                val input = activity.findViewById<EditText>(R.id.prompt)
+                input.setText("First")
+                input.append(" question")
+                assertEquals("", store.draft)
+                val gate = CountDownLatch(1)
+                val writer = ReflectionHelpers.getStaticField<ExecutorService>(MainActivity::class.java, "writer")
+                writer.execute { gate.await(5, TimeUnit.SECONDS) }
+                try {
+                    activity.findViewById<Button>(R.id.send).performClick()
+                    input.setText("Second draft")
+                    assertEquals("First question", store.draft)
+                    assertEquals(0, api.requestCount)
+                    assertEquals(null, store.pending())
+                } finally {
+                    gate.countDown()
+                }
+                awaitUi { activity.findViewById<TextView>(R.id.answer).text.toString() == "Saved" }
+                assertEquals("Second draft", store.draft)
+                assertEquals(2, api.requestCount)
+            }
+        }
+    }
+
+    @Test
+    fun `unbound retries require confirmation for the current base URL`() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val store = PetStore(context)
+        store.saveServer(Server.fromInput("https://new.example/dorf"))
+        val request = PendingRequest("Private", "old", System.currentTimeMillis())
+        context.getSharedPreferences("dorf", Context.MODE_PRIVATE).edit().putString("pending", request.encode()).commit()
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            val retry = activity.findViewById<Button>(R.id.retry)
+            assertEquals(View.VISIBLE, retry.visibility)
+            retry.performClick()
+            val confirm = ShadowAlertDialog.getLatestAlertDialog()
+            assertTrue(shadowOf(confirm).message.toString().contains(store.serverUrl))
+            confirm.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+            assertEquals(false, store.pending()?.resume)
         }
     }
 

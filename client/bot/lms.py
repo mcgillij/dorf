@@ -1,10 +1,12 @@
 import lmstudio as lms
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
 from typing import List, Dict
 import logging
 
 from bot.tools.searxng_search import search_internet
-from bot.tools.registry import DEFAULT_TOOLS, TOOL_QUERY_SUFFIX
+from bot.tools.registry import DIAGNOSTIC_TOOLS, PUBLIC_TOOLS, TOOL_QUERY_SUFFIX
 
 from bot.constants import MAX_PREDICTION_ROUNDS
 from bot.chroma import RAGContextBuilder, collection
@@ -20,6 +22,24 @@ class LLMConfigError(RuntimeError):
 _LLM_CALL_TIMEOUT_S = 120
 _ACT_CALL_TIMEOUT_S = 300
 
+# Cancellation cannot stop synchronous SDK work. Keep its slot occupied
+# until the real call exits and avoid flooding the default I/O executor.
+_tool_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="model-tools")
+_tool_slots = BoundedSemaphore(2)
+
+
+async def _run_tool_call(call):
+    if not _tool_slots.acquire(blocking=False):
+        raise RuntimeError("Model tool capacity exhausted")
+    try:
+        work = _tool_pool.submit(call)
+    except BaseException:
+        _tool_slots.release()
+        raise
+    work.add_done_callback(lambda _: _tool_slots.release())
+    return await asyncio.wrap_future(work)
+
+
 _model = None
 _model_lock = asyncio.Lock()
 
@@ -30,7 +50,7 @@ async def get_model():
     if _model is None:
         async with _model_lock:
             if _model is None:
-                _model = await asyncio.to_thread(lms.llm)
+                _model = await _run_tool_call(lms.llm)
     return _model
 
 
@@ -38,7 +58,6 @@ async def wrap_model_to_indian_translate(
     model, query, on_message=None, callback=None
 ) -> str:
     """Wrap a synchronous call in an async context if necessary."""
-    logger.info("in the wrapper")
     loop = asyncio.get_event_loop()
     chat = lms.Chat(
         "you translate the text from english to indian marathi language. no preamble / notes",
@@ -57,11 +76,8 @@ async def wrap_model_to_indian_translate(
         )
         return result  # assuming this is text
     except Exception as e:
-        logger.error(f"Error in wrap_model_to_indian_translate: {e}")
+        logger.error("model.failed stage=wrap_model_to_indian_translate error=%s", type(e).__name__)
         if "bosToken" in str(e) or "ValidationError" in str(e):
-            logger.exception(
-                "Model configuration error: The LMStudio model is missing required prompt template fields."
-            )
             raise LLMConfigError(
                 "Model configuration issue: the LM Studio model's prompt template is missing required fields. Please check your LM Studio model configuration."
             ) from e
@@ -70,7 +86,6 @@ async def wrap_model_to_indian_translate(
 
 async def wrap_model_qa_insult(model) -> str:
     """Wrap a synchronous call in an async context if necessary."""
-    logger.info("in the wrapper")
     loop = asyncio.get_event_loop()
     chat = lms.Chat(
         "You come up with 1 sick burn / insult aimed at someone's QA skills (pytest, bdd, selenium, etc). no preamble / notes, just 1 burn",
@@ -89,11 +104,8 @@ async def wrap_model_qa_insult(model) -> str:
         )
         return result  # assuming this is text
     except Exception as e:
-        logger.error(f"Error in wrap_model_qa_insult: {e}")
+        logger.error("model.failed stage=wrap_model_qa_insult error=%s", type(e).__name__)
         if "bosToken" in str(e) or "ValidationError" in str(e):
-            logger.exception(
-                "Model configuration error: The LMStudio model is missing required prompt template fields."
-            )
             raise LLMConfigError(
                 "Model configuration issue: the LM Studio model's prompt template is missing required fields. Please check your LM Studio model configuration."
             ) from e
@@ -104,7 +116,6 @@ async def wrap_model_from_indian_translate(
     model, query, on_message=None, callback=None
 ) -> str:
     """Wrap a synchronous call in an async context if necessary."""
-    logger.info("in the wrapper")
     loop = asyncio.get_event_loop()
     chat = lms.Chat(
         "you translate the text from the indian marathi language to english. no preamble / notes",
@@ -123,11 +134,8 @@ async def wrap_model_from_indian_translate(
         )
         return result  # assuming this is text
     except Exception as e:
-        logger.error(f"Error in wrap_model_from_indian_translate: {e}")
+        logger.error("model.failed stage=wrap_model_from_indian_translate error=%s", type(e).__name__)
         if "bosToken" in str(e) or "ValidationError" in str(e):
-            logger.exception(
-                "Model configuration error: The LMStudio model is missing required prompt template fields."
-            )
             raise LLMConfigError(
                 "Model configuration issue: the LM Studio model's prompt template is missing required fields. Please check your LM Studio model configuration."
             ) from e
@@ -136,7 +144,6 @@ async def wrap_model_from_indian_translate(
 
 async def wrap_model(model, query, on_message=None, callback=None) -> str:
     """Wrap a synchronous call in an async context if necessary."""
-    logger.info("in the wrapper")
     loop = asyncio.get_event_loop()
     chat = lms.Chat(
         "You summarize the most relevant context information based on the query, bullet points are preferred. no preamble / notes",
@@ -155,11 +162,8 @@ async def wrap_model(model, query, on_message=None, callback=None) -> str:
         )
         return result  # assuming this is text
     except Exception as e:
-        logger.error(f"Error in wrap_model: {e}")
+        logger.error("model.failed stage=wrap_model error=%s", type(e).__name__)
         if "bosToken" in str(e) or "ValidationError" in str(e):
-            logger.exception(
-                "Model configuration error: The LMStudio model is missing required prompt template fields. Please check the model configuration in LMStudio."
-            )
             raise LLMConfigError(
                 "Model configuration issue: the model's prompt template is missing required fields (bosToken). Please check your LM Studio model configuration."
             ) from e
@@ -168,40 +172,26 @@ async def wrap_model(model, query, on_message=None, callback=None) -> str:
 
 async def wrap_model_act(model, query, tools, on_message=None, callback=None) -> str:
     """Wrap a synchronous call in an async context if necessary."""
-    logger.info("in the wrapper")
-    loop = asyncio.get_event_loop()
 
     search_results = []
 
-    def append_search(param):
-        logger.info(f"-----------------------> Appending: {param=}")
-        search_results.append(param)
-
     try:
         await asyncio.wait_for(
-            loop.run_in_executor(
-                None,
+            _run_tool_call(
                 lambda: model.act(
                     query,
                     tools,
-                    on_message=append_search,
+                    on_message=search_results.append,
                     max_prediction_rounds=MAX_PREDICTION_ROUNDS,
                 ),
             ),
             timeout=_ACT_CALL_TIMEOUT_S,
         )
-        logger.info(f"********************** {search_results=}")
-        parsed_result = parse_all_texts(search_results)
-        # parsed_result = parse_search_result(search_results)
-
-        logger.info(f"********************** {parsed_result=}")
-        return parsed_result
+        logger.info("model.tools_completed messages=%d", len(search_results))
+        return parse_all_texts(search_results)
     except Exception as e:
-        logger.error(f"Error in wrap_model_act: {e}")
+        logger.error("model.failed stage=wrap_model_act error=%s", type(e).__name__)
         if "bosToken" in str(e) or "ValidationError" in str(e):
-            logger.exception(
-                "Model configuration error: The LMStudio model is missing required prompt template fields. Please check the model configuration in LMStudio."
-            )
             raise LLMConfigError(
                 "Model configuration issue: the model's prompt template is missing required fields (bosToken). Please check your LM Studio model configuration."
             ) from e
@@ -211,7 +201,6 @@ async def wrap_model_act(model, query, tools, on_message=None, callback=None) ->
 async def qa_insult() -> str:
     """QA Insult"""
     model = await get_model()
-    logger.info("model loaded")
 
     response = await wrap_model_qa_insult(
         model,
@@ -226,7 +215,6 @@ async def qa_insult() -> str:
 async def translate_to_indian(query: str, callback=None) -> str:
     """translate"""
     model = await get_model()
-    logger.info("model loaded")
 
     response = await wrap_model_to_indian_translate(
         model,
@@ -242,7 +230,6 @@ async def translate_to_indian(query: str, callback=None) -> str:
 async def translate_to_english(query: str, callback=None) -> str:
     """translate"""
     model = await get_model()
-    logger.info("model loaded")
 
     response = await wrap_model_from_indian_translate(
         model,
@@ -258,7 +245,6 @@ async def translate_to_english(query: str, callback=None) -> str:
 async def summarize(query: str, callback) -> str:
     """summarize"""
     model = await get_model()
-    logger.info("model loaded")
 
     response = await wrap_model(
         model,
@@ -276,13 +262,11 @@ async def search_with_tool(query: str, callback) -> str:
 
     def search_tool(query: str) -> List[Dict]:
         """Searches the internet for a given query"""
-        logger.info("Searching the internet for: %s", query)
         return asyncio.run(search_internet(query, callback=callback))
 
-    logger.info(f"Searching using RAG flow for: {query}")
+    logger.info("model.search_started")
 
     model = await get_model()
-    logger.info("model loaded")
 
     # Use RAG builder
     docs = await rag_builder.retrieve(query, callback=callback)
@@ -298,7 +282,6 @@ Context:
 Query:
 {query}
 """
-        logger.info(f"Final query to model: {final_query}")
 
         # Send it to the model
         response = await wrap_model(
@@ -307,8 +290,6 @@ Query:
             callback=callback,
         )
         content = extract_content(response)
-        logger.info(f"********************************  Content: {content}")
-        logger.info(f"********************************  Response: {response}")
         if not content:
             raise RuntimeError("search: empty model response")
         return content
@@ -320,7 +301,6 @@ Query:
             + "Always use the 'search_tool' if you cannot answer from the provided Context. Give your response in text, never JSON"
         )
 
-    logger.info(f"Final query to model: {final_query}")
     tools = [search_tool]
 
     # Send it to the model
@@ -333,40 +313,30 @@ Query:
     return response
 
 
-async def query_with_tools(query: str, callback=None) -> str:
-    """Answer a query using the default tool set from the registry.
-
-    The generic entry point for tool-augmented questions (service status,
-    date/time, and future tools). search_with_tool stays separate because it
-    owns the RAG flow and a callback-carrying search tool."""
+async def query_with_tools(query: str, callback=None, *, allow_diagnostics: bool = False) -> str:
+    """Offer host tools only when the caller explicitly authorized them."""
     model = await get_model()
-    logger.info("Tool-path query: %s", query)
+    logger.info("model.tools_started")
     response = await wrap_model_act(
         model,
         query + TOOL_QUERY_SUFFIX,
-        DEFAULT_TOOLS,
+        DIAGNOSTIC_TOOLS if allow_diagnostics else PUBLIC_TOOLS,
         callback=callback,
     )
     return response
 
 
 def parse_all_texts(search_results: list) -> str:
-    results = []
-    for msg in search_results:
-        content = getattr(msg, "content", None)
-        if not content:
-            continue
-
-        for part in content:
-            text = getattr(part, "text", None)
-            if (
-                text
-                and "json" not in text.lower()
-                and "function call" not in text.lower()
-            ):
-                results.append(text.strip())
-
-    return "\n\n".join(results) if results else "No valid response found."
+    """Return only the final assistant turn, excluding tool requests and results."""
+    if search_results and search_results[-1].role == "assistant":
+        parts = search_results[-1].content
+        if not any(part.type == "toolCallRequest" for part in parts):
+            text = "\n\n".join(
+                part.text.strip() for part in parts if part.type == "text" and part.text.strip()
+            )
+            if text:
+                return text
+    raise RuntimeError("Tool model returned no final assistant text")
 
 
 def extract_content(prediction_result):

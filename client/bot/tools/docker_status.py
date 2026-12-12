@@ -33,7 +33,7 @@ def _query_host(host: str) -> List[dict]:
         try:
             containers.append(json.loads(line))
         except json.JSONDecodeError:
-            logger.warning("docker_status: unparseable line from %s: %r", host, line[:120])
+            logger.warning("docker_status.invalid_record chars=%d", len(line))
     return containers
 
 
@@ -61,15 +61,10 @@ def _render_host(host: str, containers: List[dict], max_stopped: int = 8) -> Lis
 
 
 def _query_hosts(hosts: List[str]) -> str:
-    sections = []
-    for host in hosts:
-        try:
-            containers = _query_host(host)
-        except Exception as exc:
-            logger.warning("docker_status: host %s failed: %s", host, exc)
-            sections.append(f"{host}: unreachable ({exc})")
-            continue
-        sections.append("\n".join(_render_host(host, containers)))
+    def render(host):
+        return "\n".join(_render_host(host, _query_host(host)))
+
+    sections = remote.map_hosts(hosts, render, lambda host, exc: f"{host}: unreachable ({exc})")
     return "\n\n".join(sections)
 
 

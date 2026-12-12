@@ -17,6 +17,7 @@ DEPENDENCIES = ("redis", "whisper")
 WORKING_DIR_LABEL = "com.docker.compose.project.working_dir"
 SERVICE_LABEL = "com.docker.compose.service"
 SHUTDOWN_TIMEOUT_S = 35
+LAUNCH_LOG_MAX_BYTES = 50 * 1024 * 1024
 
 
 class StackError(Exception):
@@ -187,15 +188,41 @@ class Stack:
             del self.processes[name]
         log_path = self.client_dir / log
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("ab") as output:
-            process = subprocess.Popen(
-                args,
-                cwd=cwd,
-                stdin=subprocess.DEVNULL,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+        # Give stdout and stderr one reader that can rotate the file without
+        # copying or truncating a live descriptor. It drains to EOF on stop.
+        # Its inherited lock prevents a rapid restart racing the final writes.
+        previous = self.runtime / f"{name}.previous.log"
+        env = {**os.environ, "DORF_BACKGROUND_BOT": "1"} if name == "bot" else None
+        with (self.runtime / f"{name}.capture.lock").open("ab") as lock:
+            deadline = time.monotonic() + 3
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise StackError(f"Previous {name} log is still draining.") from None
+                    time.sleep(0.02)
+            if log_path.is_file() and not log_path.is_symlink() and log_path.stat().st_size >= LAUNCH_LOG_MAX_BYTES:
+                log_path.replace(previous)
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+            with os.fdopen(os.open(log_path, flags, 0o600), "ab") as output:
+                reader = subprocess.Popen(
+                    (sys.executable, "-IS", CLIENT_DIR / "scripts/capture_log.py",
+                     log_path, previous, str(LAUNCH_LOG_MAX_BYTES)),
+                    stdin=subprocess.PIPE, stdout=output, start_new_session=True,
+                    pass_fds=(lock.fileno(),),
+                )
+            with reader.stdin:
+                process = subprocess.Popen(
+                    args,
+                    cwd=cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=reader.stdin,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
         start_ticks = process_start_ticks(process.pid)
         if start_ticks is None:
             raise StackError(f"{name} exited during launch. Check {log}.")

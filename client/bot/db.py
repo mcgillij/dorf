@@ -1,4 +1,6 @@
+import asyncio
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 import logging
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -24,6 +26,20 @@ SQLITE_FILES = (
 )
 
 BUSY_TIMEOUT_MS = 5000
+
+
+class EventWriter:
+    """One ordered writer per activity database, independent of Discord I/O."""
+
+    def __init__(self, name):
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"sqlite-{name}")
+        self._slots = asyncio.Semaphore(32)
+
+    async def run(self, transaction, *args):
+        # Backpressure stays on the async side. The SQLite transaction owns
+        # its connection from open through commit/rollback and close.
+        async with self._slots:
+            return await asyncio.get_running_loop().run_in_executor(self._worker, transaction, *args)
 
 
 def open_db(path: str, *, timeout: float = 5.0) -> sqlite3.Connection:

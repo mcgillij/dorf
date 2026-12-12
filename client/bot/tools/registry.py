@@ -4,7 +4,7 @@ To add a tool:
   1. Write a typed function with a docstring in bot/tools/ (the LM Studio SDK
      derives the JSON schema from the signature and docstring, and executes
      the function when the model calls it).
-  2. Append it to DEFAULT_TOOLS here.
+  2. Append it to DIAGNOSTIC_TOOLS here unless it is safe for public chat.
 
 Tools execute synchronously inside model.act() on an executor thread, so
 blocking work (subprocess, sync requests) is fine; for async helpers, bridge
@@ -26,12 +26,13 @@ from bot.tools.ssl_expiry import get_ssl_expiry
 from bot.tools.tailscale import get_tailscale_status
 from bot.tools.weather import get_current_weather
 
-DEFAULT_TOOLS = [
-    get_current_datetime,
+PUBLIC_TOOLS = [get_current_datetime, get_current_weather]
+
+DIAGNOSTIC_TOOLS = [
+    *PUBLIC_TOOLS,
     get_docker_status,
     get_disk_usage,
     get_tailscale_status,
-    get_current_weather,
     get_ssl_expiry,
     get_container_logs,
     get_memory_and_load,

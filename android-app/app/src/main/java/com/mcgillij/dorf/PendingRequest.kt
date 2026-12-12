@@ -10,6 +10,7 @@ internal data class PendingRequest(
     val resume: Boolean = true,
     val retryable: Boolean = true,
     val reference: ReplyReference? = null,
+    val serverUrl: String? = null, // absent on upgrades from the original global queue
 ) {
     val canRetry: Boolean get() = !resume && retryable
 
@@ -17,6 +18,7 @@ internal data class PendingRequest(
 
     fun encode(): String = JSONObject()
         .put("prompt", prompt).put("key", key)
+        .put("server_url", serverUrl)
         .put("created_at", createdAt).put("id", id)
         .put("context", reference?.json())
         .put("resume", resume).put("retryable", retryable)
@@ -33,6 +35,7 @@ internal data class PendingRequest(
                 prompt = value.getString("prompt"), key = value.getString("key"),
                 createdAt = value.getLong("created_at"), id = id,
                 resume = value.getBoolean("resume"), retryable = value.getBoolean("retryable"),
+                serverUrl = value.opt("server_url") as? String,
                 reference = ReplyReference.read(value.optJSONObject("context")),
             )
         }

@@ -17,11 +17,7 @@ def setup_logging():
         backupCount=5,
         encoding="utf-8",
     )
-    logging.basicConfig(
-        level=level,
-        format=FORMAT,
-        handlers=[
-            handler,
-            logging.StreamHandler(),  # Optional: also print logs to console
-        ],
-    )
+    handlers = [handler]
+    if os.getenv("DORF_BACKGROUND_BOT") != "1":
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(level=level, format=FORMAT, handlers=handlers)

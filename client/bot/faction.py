@@ -1,22 +1,25 @@
 import asyncio
 import random
 import logging
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import discord
 from discord.ext import commands, tasks
 from bot.constants import FACTION_DB, DEFAULT_FACTIONS
-from bot.db import open_db
-from bot.config import CHAT_CHANNEL_ID
+from bot.db import EventWriter, open_db
+from bot.guild_scope import GuildCog, configured_channel, in_configured_guild
 from bot.emoji import extract_emojis
 from bot.redis_client import redis_client
 
 logger = logging.getLogger(__name__)
+_writer = EventWriter("faction")
 
 
-class FactionCog(commands.Cog):
+class FactionCog(GuildCog):
     def __init__(self, bot):
         self.bot = bot
+        self._announcement_lock = asyncio.Lock()
         self.init_db()
         self.check_war_end.start()
         self.check_war_warnings.start()
@@ -70,6 +73,13 @@ class FactionCog(commands.Cog):
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 started_at TIMESTAMP
             )
+            """)
+
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS war_announcements (
+                    started_at TEXT PRIMARY KEY,
+                    message TEXT NOT NULL
+                )
             """)
 
             # Add warning columns if they don't exist yet (safe even if they already exist)
@@ -139,6 +149,12 @@ class FactionCog(commands.Cog):
 
     @tasks.loop(minutes=5)
     async def check_war_warnings(self):
+        try:
+            await self._send_war_warnings()
+        except Exception:
+            logger.exception("War warning failed, retrying on the next tick")
+
+    async def _send_war_warnings(self):
         WAR_DURATION_DAYS = 7
         with open_db(FACTION_DB) as conn:
             c = conn.cursor()
@@ -157,7 +173,9 @@ class FactionCog(commands.Cog):
 
             warning_24h_sent, warning_12h_sent, warning_1h_sent = row[1:]
 
-            channel = self.bot.get_channel(CHAT_CHANNEL_ID)
+            if time_left.total_seconds() <= 0:
+                return
+            channel = configured_channel(self.bot)
             if channel is None:
                 return  # channel doesn't exist, fail silently
 
@@ -185,44 +203,16 @@ class FactionCog(commands.Cog):
                 # Save which warnings fired
                 set_clause = ", ".join([f"{key} = ?" for key in updates])
                 params = list(updates.values())
-                params.append(1)  # WHERE id = 1
-                c.execute(f"UPDATE war_state SET {set_clause} WHERE id = ?", params)
+                params.append(row[0])
+                c.execute(f"UPDATE war_state SET {set_clause} WHERE id = 1 AND started_at = ?", params)
                 conn.commit()
 
-    def assign_faction(self, user_id):
-        with open_db(FACTION_DB) as conn:
-            c = conn.cursor()
-
-            c.execute("""
-                SELECT factions.id, COUNT(user_factions.user_id) as count
-                FROM factions
-                LEFT JOIN user_factions ON factions.id = user_factions.faction_id
-                GROUP BY factions.id
-            """)
-            faction_counts = c.fetchall()
-            min_count = min(fc[1] for fc in faction_counts)
-            least_filled = [fc[0] for fc in faction_counts if fc[1] == min_count]
-            chosen_faction = random.choice(least_filled)
-
-            c.execute(
-                "INSERT INTO user_factions (user_id, faction_id) VALUES (?, ?) "
-                # Upsert heals a stale row (dead faction id) instead of
-                # dying on the user_id PRIMARY KEY.
-                "ON CONFLICT(user_id) DO UPDATE SET faction_id = excluded.faction_id",
-                (user_id, chosen_faction),
-            )
-            conn.commit()
-            return chosen_faction
-
-    def get_user_faction(self, user_id):
-        """The user's faction id — only if that faction still exists.
-
-        reset_factions reseeds factions with fresh autoincrement ids; a
-        pre-reset user_factions row then points at a dead id, which sent
-        every emoji score to an orphan faction (invisible to warstatus)
-        and crashed factioninfo on the None lookup. The JOIN returns None
-        for stale rows so the caller re-assigns."""
-        with open_db(FACTION_DB) as conn:
+    @staticmethod
+    def _score(user_id, emojis):
+        # Assignment, validation after a reset and all increments must
+        # observe the same war, even when a rollover starts concurrently.
+        with closing(open_db(FACTION_DB)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             c = conn.cursor()
             c.execute(
                 """
@@ -234,11 +224,39 @@ class FactionCog(commands.Cog):
                 (user_id,),
             )
             result = c.fetchone()
-            return result[0] if result else None
+            if result:
+                chosen_faction = result[0]
+            else:
+                c.execute("""
+                    SELECT factions.id, COUNT(user_factions.user_id) as count
+                    FROM factions
+                    LEFT JOIN user_factions ON factions.id = user_factions.faction_id
+                    GROUP BY factions.id
+                """)
+                faction_counts = c.fetchall()
+                min_count = min(fc[1] for fc in faction_counts)
+                least_filled = [fc[0] for fc in faction_counts if fc[1] == min_count]
+                chosen_faction = random.choice(least_filled)
+
+                c.execute(
+                    "INSERT INTO user_factions (user_id, faction_id) VALUES (?, ?) "
+                    # Upsert heals a stale row (dead faction id) instead of
+                    # dying on the user_id PRIMARY KEY.
+                    "ON CONFLICT(user_id) DO UPDATE SET faction_id = excluded.faction_id",
+                    (user_id, chosen_faction),
+                )
+            c.executemany("""
+                INSERT INTO faction_scores (faction_id, emoji, usage_count)
+                VALUES (?, ?, 1)
+                ON CONFLICT(faction_id, emoji) DO UPDATE SET
+                    usage_count = usage_count + 1,
+                    last_used = CURRENT_TIMESTAMP
+            """, [(chosen_faction, emoji) for emoji in emojis])
+            return chosen_faction
 
     @commands.Cog.listener()
     async def on_reaction_add(self, reaction, user):
-        if user.bot:
+        if user.bot or not in_configured_guild(reaction.message.guild):
             return
 
         # Get the emoji as a string
@@ -263,27 +281,11 @@ class FactionCog(commands.Cog):
             )
             return
 
-        faction_id = self.get_user_faction(user_id)
-        if not faction_id:
-            faction_id = self.assign_faction(user_id)
-
-        with open_db(FACTION_DB) as conn:
-            c = conn.cursor()
-            c.execute(
-                """
-                INSERT INTO faction_scores (faction_id, emoji, usage_count)
-                VALUES (?, ?, 1)
-                ON CONFLICT(faction_id, emoji) DO UPDATE SET
-                    usage_count = usage_count + 1,
-                    last_used = CURRENT_TIMESTAMP
-            """,
-                (faction_id, emoji),
-            )
-            conn.commit()
+        await _writer.run(self._score, user_id, [emoji])
 
     @commands.Cog.listener()
     async def on_message(self, message):
-        if message.author.bot:
+        if message.author.bot or not in_configured_guild(message.guild):
             return
 
         user_id = message.author.id
@@ -291,33 +293,13 @@ class FactionCog(commands.Cog):
         if not emojis:
             return
 
-        faction_id = self.get_user_faction(user_id)
-        if not faction_id:
-            faction_id = self.assign_faction(user_id)
-
-        with open_db(FACTION_DB) as conn:
-            c = conn.cursor()
-            for emj in emojis:
-                c.execute(
-                    """
-                    INSERT INTO faction_scores (faction_id, emoji, usage_count)
-                    VALUES (?, ?, 1)
-                    ON CONFLICT(faction_id, emoji) DO UPDATE SET
-                        usage_count = usage_count + 1,
-                        last_used = CURRENT_TIMESTAMP
-                """,
-                    (faction_id, emj),
-                )
-            conn.commit()
+        await _writer.run(self._score, user_id, emojis)
 
     @commands.command(name="factioninfo", aliases=["fi"])
     async def factioninfo(self, ctx):
         """Gives the faction information for the user."""
         user_id = ctx.author.id
-        faction_id = self.get_user_faction(user_id)
-
-        if not faction_id:
-            faction_id = self.assign_faction(user_id)
+        faction_id = await _writer.run(self._score, user_id, [])
 
         with open_db(FACTION_DB) as conn:
             c = conn.cursor()
@@ -328,8 +310,7 @@ class FactionCog(commands.Cog):
             )
             row = c.fetchone()
             if not row:
-                # Dead faction id (shouldn't happen — get_user_faction
-                # validates the join) but never crash the command on it.
+                # A reset can race the lookup.
                 await ctx.send("Your faction data was stale — try again.")
                 return
             name, symbol, color = row
@@ -403,8 +384,10 @@ class FactionCog(commands.Cog):
         await ctx.send(embed=embed)
 
     @commands.command(name="factionleaderboard", aliases=["fl"])
-    async def factionleaderboard(self, ctx):
-        """Show the faction leaderboard."""
+    async def factionleaderboard(self, ctx, page: int = 1):
+        """Show standings and a page of up to 20 members per faction."""
+        page = max(1, page)
+        page_size = 20
         with open_db(FACTION_DB) as conn:
             c = conn.cursor()
 
@@ -428,15 +411,18 @@ class FactionCog(commands.Cog):
             """)
             rows = c.fetchall()
 
-            # Get faction members
-            c.execute("""
-                SELECT user_id, faction_id
-                FROM user_factions
-            """)
-            all_members = c.fetchall()
+            member_counts = dict(c.execute(
+                "SELECT faction_id, COUNT(*) FROM user_factions GROUP BY faction_id"
+            ))
             member_map = {}
-            for user_id, faction_id in all_members:
-                member_map.setdefault(faction_id, []).append(user_id)
+            for faction_id, *_ in rows:
+                member_map[faction_id] = [
+                    row[0] for row in c.execute(
+                        """SELECT user_id FROM user_factions WHERE faction_id = ?
+                           ORDER BY user_id LIMIT ? OFFSET ?""",
+                        (faction_id, page_size, (page - 1) * page_size),
+                    )
+                ]
 
         if not rows:
             await ctx.send("No faction scores yet!")
@@ -464,13 +450,13 @@ class FactionCog(commands.Cog):
                     member.display_name if member else f"User ID {member_id}"
                 )
 
-            member_list = ", ".join(members) if members else "No members"
-            if len(member_list) > 1024:
-                member_list = member_list[:1020] + "..."
-
+            count = member_counts.get(fid, 0)
+            pages = max(1, (count + page_size - 1) // page_size)
+            prefix = f"**Score:** `{score or 0}`\n**Members ({count}), page {page}/{pages}:** "
+            value = prefix + (", ".join(members) if members else "No members on this page")
             embed.add_field(
                 name=f"{medal} {symbol} {name}",
-                value=f"**Score:** `{score or 0}`\n**Members ({len(members)}):** {member_list}",
+                value=value if len(value) <= 1024 else value[:1021] + "...",
                 inline=False,
             )
 
@@ -567,139 +553,97 @@ class FactionCog(commands.Cog):
     @commands.command(name="startwar")
     @commands.has_permissions(manage_guild=True)
     async def startwar(self, ctx):
-        """Start a emoji war if one isn't already on-going"""
-        with open_db(FACTION_DB) as conn:
-            c = conn.cursor()
-            c.execute("SELECT started_at FROM war_state WHERE id = 1")
-            row = c.fetchone()
-
-            if row and row[0]:
-                started_at = datetime.fromisoformat(row[0]).replace(tzinfo=timezone.utc)
-                delta = datetime.now(timezone.utc) - started_at
-                if delta.days < 7:
-                    await ctx.send(
-                        f":warning: An emoji war is already ongoing! It started on `{started_at.date()}`."
-                    )
-                    return
-
-            now = datetime.now(timezone.utc).isoformat()
-            # Reset warning flags too — otherwise the next war gets no
-            # 24h/12h/1h countdown warnings (they stayed set from the last one).
-            c.execute(
-                "UPDATE war_state SET started_at = ?, warning_24h_sent = 0, "
-                "warning_12h_sent = 0, warning_1h_sent = 0 WHERE id = 1",
-                (now,),
+        """Start an emoji war after archiving any expired war."""
+        active = self._advance_war(start=True)
+        if active is not None:
+            await ctx.send(
+                f":warning: An emoji war is already ongoing! It started on `{active.date()}`."
             )
-            c.execute("DELETE FROM faction_scores")
-            conn.commit()
-
+            return
         await ctx.send(
             ":crossed_swords: A new emoji war has begun! Use emojis to represent your faction!"
         )
+        await self._deliver_announcements()
+
+    def _advance_war(self, *, start=False):
+        """Serialize timer and manual rollover, committing before any Discord I/O."""
+        with closing(open_db(FACTION_DB)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            started_at, = db.execute("SELECT started_at FROM war_state WHERE id = 1").fetchone()
+            now = datetime.now(timezone.utc)
+            if started_at:
+                active = datetime.fromisoformat(started_at).replace(tzinfo=timezone.utc)
+                if now - active < timedelta(weeks=1):
+                    return active
+
+                scores = db.execute("""
+                    SELECT f.id, f.name, f.symbol, COALESCE(SUM(s.usage_count), 0) AS score
+                    FROM factions f LEFT JOIN faction_scores s ON f.id = s.faction_id
+                    GROUP BY f.id ORDER BY score DESC, f.id
+                """).fetchall()
+                db.executemany(
+                    "INSERT INTO war_history (faction_id, usage_count) VALUES (?, ?)",
+                    [(fid, score) for fid, _, _, score in scores],
+                )
+                db.execute(
+                    "INSERT INTO war_announcements (started_at, message) VALUES (?, ?)",
+                    (started_at, self._war_result(scores)),
+                )
+                # Keep the faction definitions and IDs referenced by the history.
+                db.execute("DELETE FROM user_factions")
+
+            if started_at or start:
+                db.execute("DELETE FROM faction_scores")
+                db.execute(
+                    """UPDATE war_state SET started_at = ?, warning_24h_sent = 0,
+                       warning_12h_sent = 0, warning_1h_sent = 0
+                       WHERE id = 1 AND started_at IS ?""",
+                    (now.isoformat() if start else None, started_at),
+                )
+        return None
+
+    @staticmethod
+    def _war_result(scores):
+        if not scores or not scores[0][3]:
+            return ":trophy: The emoji war has ended, but no scores were recorded!"
+        _, winner, symbol, score = scores[0]
+        lines = [
+            ":trophy: The emoji war has ended!",
+            f"🏆 **Winner:** {symbol} **{winner}** with **{score:,}** points!",
+            "📊 **Final Standings:**",
+        ]
+        for medal, (_, name, symbol, score) in zip(("🥇", "🥈", "🥉"), scores):
+            lines.append(f"{medal} {symbol} **{name}** - {score:,} points")
+        return "\n".join(lines)
+
+    async def _deliver_announcements(self):
+        # A manual start must not wait for a previous send to finish.
+        if self._announcement_lock.locked():
+            return
+        async with self._announcement_lock:
+            channel = configured_channel(self.bot)
+            if channel is None:
+                return
+            with closing(open_db(FACTION_DB)) as db:
+                pending = db.execute(
+                    "SELECT started_at, message FROM war_announcements ORDER BY started_at"
+                ).fetchall()
+            for started_at, message in pending:
+                try:
+                    await channel.send(message)
+                except Exception:
+                    logger.exception("War announcement failed, retrying on the next tick")
+                    return
+                with closing(open_db(FACTION_DB)) as db, db:
+                    db.execute("DELETE FROM war_announcements WHERE started_at = ?", (started_at,))
 
     @tasks.loop(minutes=5)
     async def check_war_end(self):
-        logger.debug("Checking if the emoji war should end.")
-        with open_db(FACTION_DB) as conn:
-            c = conn.cursor()
-            c.execute("SELECT started_at FROM war_state WHERE id = 1")
-            result = c.fetchone()
-            if not result or not result[0]:
-                return
-            start_time = datetime.fromisoformat(result[0]).replace(tzinfo=timezone.utc)
-            if datetime.now(timezone.utc) - start_time >= timedelta(weeks=1):
-                # Fetch faction scores
-                c.execute("""
-                    SELECT factions.name, factions.symbol, SUM(faction_scores.usage_count) as score
-                    FROM factions
-                    LEFT JOIN faction_scores ON factions.id = faction_scores.faction_id
-                    GROUP BY factions.id
-                    ORDER BY score DESC
-                    """)
-                scores = c.fetchall()
-
-                # Prepare the announcement message
-                if scores:
-                    winner_name, winner_symbol, winner_score = scores[0]
-                    # Guard against None scores
-                    winner_score = winner_score or 0
-                    message = (
-                        f":trophy: The emoji war has ended!\n\n"
-                        f"🏆 **Winner:** {winner_symbol} **{winner_name}** with **{winner_score:,}** points!\n\n"
-                        f"📊 **Final Standings:**\n"
-                    )
-                    medals = ["🥇", "🥈", "🥉"]
-                    for idx, (name, symbol, score) in enumerate(scores[:3]):
-                        medal = medals[idx] if idx < len(medals) else ""
-                        message += (
-                            f"{medal} {symbol} **{name}** - {score or 0:,} points\n"
-                        )
-                else:
-                    message = (
-                        ":trophy: The emoji war has ended, but no scores were recorded!"
-                    )
-
-                # Send the announcement
-                channel = discord.utils.get(
-                    self.bot.get_all_channels(), name="bot-spam"
-                )
-                if channel:
-                    await channel.send(message)
-
-                # Archive scores and reset war state
-                for name, symbol, score in scores:
-                    # You need faction_id and emoji for war_history, but scores only has name, symbol, score
-                    # So, you can't insert faction_id and emoji here. Instead, just archive total score per faction.
-                    c.execute(
-                        "INSERT INTO war_history (faction_id, usage_count, ended_at) VALUES ((SELECT id FROM factions WHERE name = ?), ?, CURRENT_TIMESTAMP)",
-                        (name, score),
-                    )
-                c.execute("DELETE FROM faction_scores")
-                c.execute("UPDATE war_state SET started_at = NULL WHERE id = 1")
-                conn.commit()
-                await self.reset_factions()
-
-    async def reset_factions(self):
-        with open_db(FACTION_DB) as conn:
-            c = conn.cursor()
-            try:
-                # Transactional reset: dropping factions without reseeding left
-                # assign_faction/factioninfo/war_history broken until restart,
-                # and user_factions rows dangling (docs/improvement.md P0-8).
-                c.execute("DELETE FROM faction_scores")
-                c.execute("DELETE FROM user_factions")
-                c.execute("DELETE FROM factions")
-                # Explicit ids: a plain INSERT would advance the
-                # autoincrement every reset (1..3 -> 4..6 -> ...), so any
-                # stale reference drifted further from the live table.
-                for idx, faction in enumerate(DEFAULT_FACTIONS, start=1):
-                    c.execute(
-                        "INSERT INTO factions (id, name, symbol, color) "
-                        "VALUES (?, ?, ?, ?)",
-                        (idx, faction["name"], faction["symbol"], faction["color"]),
-                    )
-                c.execute(
-                    "UPDATE war_state SET warning_24h_sent = 0, "
-                    "warning_12h_sent = 0, warning_1h_sent = 0 WHERE id = 1"
-                )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-
-        return "All factions and scores have been reset. Ready for the next war!"
-
-    # Error handlers keep the loops alive: without them a single transient
-    # sqlite error stops war-end/warning detection until restart.
-    @check_war_end.error
-    async def check_war_end_error(self, error):
-        logger.exception("faction.check_war_end failed (loop continues)", exc_info=error)
-
-    @check_war_warnings.error
-    async def check_war_warnings_error(self, error):
-        logger.exception(
-            "faction.check_war_warnings failed (loop continues)", exc_info=error
-        )
+        try:
+            self._advance_war()
+            await self._deliver_announcements()
+        except Exception:
+            logger.exception("War rollover failed, retrying on the next tick")
 
     @commands.command(name="war_history")
     async def show_war_history(self, ctx):

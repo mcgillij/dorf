@@ -16,6 +16,9 @@ var dorf_idle := load("res://assets/images/dorf.png")
 var dorf_talking := load("res://assets/images/dorf_talking.png")
 var dorf_thinking := load("res://assets/images/dorf_thinking.png")
 
+const STATE_POLL_S := 0.5
+const STATE_BACKOFF_MAX_S := 8.0
+var _state_poll_interval := STATE_POLL_S
 var time_accumulator: float = 0.0
 # Last known avatar state; kept on failed polls so a transient api outage
 # doesn't snap the pet back to idle.
@@ -32,6 +35,8 @@ var _tts_http: AwaitableHTTPRequest
 # A newly submitted query invalidates an older audio download.
 var _tts_fetch_seq := 0
 var _tts_loading := false
+# Keep the ID after a transient audio timeout so Replay can retry just the WAV.
+var _answer_audio_id := ""
 var _play_when_ready := false
 var _audio_muted := false
 var _request_in_progress := false
@@ -79,10 +84,14 @@ func _poll_state() -> void:
 	var resp := await state_http.async_request(
 		fastapi_endpoint + "/api/avatar_state", _api_headers()
 	)
+	var valid := false
 	if resp.success() and resp.status_ok():
 		var body: Variant = resp.body_as_json()
-		if body is Dictionary and body.has("state"):
-			current_state = str(body["state"])
+		if body is Dictionary and body.get("state") is String:
+			current_state = body["state"]
+			valid = true
+	_state_poll_interval = STATE_POLL_S if valid else minf(_state_poll_interval * 2.0, STATE_BACKOFF_MAX_S)
+	time_accumulator = 0.0
 	state_machine(current_state)
 
 func state_machine(state: String) -> void:
@@ -106,7 +115,7 @@ func state_machine(state: String) -> void:
 
 func _process(delta: float) -> void:
 	time_accumulator += delta
-	if time_accumulator >= 0.5:
+	if time_accumulator >= _state_poll_interval:
 		time_accumulator = 0.0
 		_poll_state()
 
@@ -143,9 +152,11 @@ func _on_input_window_send(query: String) -> void:
 	_response_id = ""
 	_retry_deadline_ms = Time.get_ticks_msec() + REQUEST_RETRY_WINDOW_MS
 	_tts_fetch_seq += 1
+	_answer_audio_id = ""
 	_tts_loading = false
 	_play_when_ready = not _audio_muted
 	_tts_player.stop()
+	_tts_player.stream = null
 	_run_prompt_request()
 
 func _on_input_window_retry() -> void:
@@ -186,10 +197,9 @@ func _run_prompt_request() -> void:
 
 	_request_in_progress = false
 	_request_key = ""
-	_tts_player.stop()
-	_tts_player.stream = null
+	_answer_audio_id = _response_id
 	prompt_window.show_response(reply["response"])
-	_fetch_and_play_tts(_response_id, _tts_fetch_seq)
+	_fetch_and_play_tts(_answer_audio_id, _tts_fetch_seq)
 	timer.start()
 
 func _show_http_failure(result: HTTPResult) -> void:
@@ -251,6 +261,7 @@ func _download_answer_audio(unique_id: String, seq: int) -> AudioStreamWAV:
 				return null if resp.bytes.is_empty() else AudioStreamWAV.load_from_buffer(resp.bytes)
 			var state: String = resp.headers.get("x-dorf-tts-state", "")
 			if state in ["failed", "unavailable"] or resp.status in [401, 403]:
+				_answer_audio_id = ""
 				return null
 		await _sleep_s(TTS_POLL_INTERVAL_S)
 	return null
@@ -268,17 +279,21 @@ func _stop_answer_audio() -> void:
 	_update_audio_controls()
 
 func _replay_answer_audio() -> void:
-	if _audio_muted or _tts_player.stream == null:
+	if _audio_muted or _tts_loading or _request_in_progress or _answer_audio_id.is_empty():
 		return
-	_tts_player.play()
-	_update_audio_controls()
+	if _tts_player.stream == null:
+		_play_when_ready = true
+		_fetch_and_play_tts(_answer_audio_id, _tts_fetch_seq)
+	else:
+		_tts_player.play()
+		_update_audio_controls()
 
 func _update_audio_controls() -> void:
 	var pending := _play_when_ready and (_tts_loading or _request_in_progress)
 	prompt_window.show_audio_controls(
 		_audio_muted,
 		_tts_player.playing or pending,
-		not _audio_muted and _tts_player.stream != null,
+		not _audio_muted and not _tts_loading and not _request_in_progress and not _answer_audio_id.is_empty(),
 	)
 	state_machine(current_state)
 

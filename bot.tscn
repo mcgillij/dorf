@@ -52,6 +52,7 @@ state_http = NodePath("StatePoll")
 script = ExtResource("2_noa4f")
 
 [node name="StatePoll" type="HTTPRequest" parent="."]
+timeout = 2.0
 script = ExtResource("2_noa4f")
 
 [node name="TextInputWindow" parent="." instance=ExtResource("2_4qqjq")]

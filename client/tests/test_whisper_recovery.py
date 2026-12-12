@@ -1,11 +1,12 @@
 import asyncio
 import json
+import os
 import sqlite3
 from collections import defaultdict
 from contextlib import closing
 from types import SimpleNamespace
 from threading import Event
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -19,6 +20,7 @@ class DispatchRedis:
         self.values = {}
         self.queues = defaultdict(list)
         self.dispatch_failure = None
+        self.now_us = 10_000
 
     def get(self, key):
         return self.values.get(key)
@@ -26,11 +28,18 @@ class DispatchRedis:
     def mget(self, keys):
         return [self.get(key) for key in keys]
 
+    def llen(self, key):
+        return len(self.queues[key])
+
+    def lrange(self, key, start, end):
+        return self.queues[key][start:end + 1 if end != -1 else None]
+
     def eval(self, script, key_count, *parts):
         keys = parts[:key_count]
         args = parts[key_count:]
         module = self.module
-        if self.get(keys[-1]) != args[-1]:
+        token = args[-2] if script in (module._DISPATCH_LUA, module._MOVE_JOB_LUA) else args[-1]
+        if self.get(keys[-1]) != token:
             return None if script == module._PREPARE_DISPATCH_LUA else -1
         if script == module._LOCK_RELEASE_LUA:
             self.values.pop(keys[0])
@@ -49,14 +58,17 @@ class DispatchRedis:
         if script == module._DISPATCH_LUA:
             if self.dispatch_failure == "before":
                 raise ConnectionError("Before dispatch")
-            _, destination, done, pending, session, _ = keys
+            _, destination, done, pending, session, timestamp, _ = keys
             already_dispatched = done in self.values
             if raw not in inflight:
                 return 2 if already_dispatched else 0
             if not already_dispatched:
                 self.queues[destination].append(args[1])
                 self.values[done] = "1"
-                self.values[session] = args[2]
+                captured = args[6]
+                if captured > self.values.get(timestamp, 0) and captured + args[3] * 1_000_000 > self.now_us:
+                    self.values[session] = args[2]
+                    self.values[timestamp] = captured
             inflight.remove(raw)
             self.values.pop(pending, None)
             if self.dispatch_failure == "after":
@@ -66,7 +78,9 @@ class DispatchRedis:
         if script == module._MOVE_JOB_LUA:
             if raw not in inflight:
                 return 0
-            self.queues[keys[1]].append(args[1])
+            self.queues[keys[1]].insert(0, args[1])
+            if args[3]:
+                del self.queues[keys[1]][args[3]:]
             inflight.remove(raw)
             return 1
         if script == module._ACK_JOB_LUA:
@@ -119,6 +133,7 @@ def recovery(monkeypatch, tmp_path):
     audio_path.write_bytes(b"stub audio")
     redis = DispatchRedis(worker)
     monkeypatch.setattr(worker, "redis_client", redis)
+    monkeypatch.setattr(worker, "blocking_redis_client", redis)
     monkeypatch.setattr(worker, "db", db)
     monkeypatch.setattr(worker, "VOICE_ROOM", VoiceRoom(1, 10))
     monkeypatch.setattr(worker, "_wav_info", lambda _: {})
@@ -200,6 +215,38 @@ def test_direct_address_routes_to_nick(recovery, text):
 
     assert not recovery.redis.queues[module.VOICE_RESPONSE_QUEUE]
     assert len(recovery.redis.queues[module.VOICE_NIC_RESPONSE_QUEUE]) == 1
+
+
+def test_reordered_turns_cannot_reverse_or_inherit_a_later_session(recovery):
+    module, redis = recovery.module, recovery.redis
+    worker = recovery.start_worker()
+    worker._session_ttl_s = 60
+    session_key = "voice_session:1:10:7"
+
+    async def deliver(trace_id, capture, text):
+        recovery.audio_path.write_bytes(b"audio")
+        data = {**recovery.path_info, "trace_id": trace_id, "captured_at_us": capture}
+        raw = json.dumps(data)
+        recovery.inflight(raw)
+        recovery.whisper.get_text.return_value = text
+        await worker._process_job(recovery.whisper, raw, data)
+
+    async def scenario():
+        await deliver("new", 2000, "Nick, say hello")
+        await deliver("retry", 1000, "Derf, say hello")
+        await deliver("old", 1500, "What next?")
+        await deliver("follow", 3000, "What next?")
+        assert redis.values[session_key] == "nic"
+        assert redis.values[f"{session_key}:captured_at_us"] == 3000
+        assert [json.loads(raw)["trace_id"] for raw in redis.queues[module.VOICE_NIC_RESPONSE_QUEUE]] == ["new", "follow"]
+        assert [json.loads(raw)["trace_id"] for raw in redis.queues[module.VOICE_RESPONSE_QUEUE]] == ["retry"]
+        redis.values.pop(session_key)
+        redis.values.pop(f"{session_key}:captured_at_us")
+        redis.now_us = 61_000_000
+        await deliver("expired", 4000, "Derf, say hello")
+        assert session_key not in redis.values
+
+    asyncio.run(scenario())
 
 
 def test_lost_dispatch_reply_cannot_resurrect_or_duplicate_job(recovery):
@@ -407,3 +454,65 @@ def test_cancellation_waits_for_pending_redis_pop(recovery):
                 await asyncio.wait_for(command, timeout=1)
 
     asyncio.run(scenario())
+
+
+def test_busy_queue_still_reaps_stranded_claims_and_sweeps(recovery, monkeypatch):
+    module, redis = recovery.module, recovery.redis
+    worker = recovery.start_worker()
+    worker._lease_s = 120
+    redis.ping = Mock(return_value=True)
+    worker._acquire_singleton_lock = AsyncMock()
+    worker._refresh_singleton_lock = AsyncMock(return_value=True)
+    worker._sweep_history = AsyncMock()
+    clock = [0]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    pending = redis.queues[module.WHISPER_QUEUE]
+    pending.extend(['{"n": 2}', '{"n": 1}'])
+    delivered = []
+
+    def pop(src, dst, timeout):
+        if len(delivered) == 3:
+            raise asyncio.CancelledError
+        raw = redis.queues[src].pop()
+        redis.queues[dst].insert(0, raw)
+        return raw
+
+    async def process(client, raw, data):
+        if not clock[0]:
+            # Simulate an interrupted handoff leaving its claim behind.
+            clock[0] = 121
+            pending.insert(0, '{"n": 3}')
+            return
+        assert await worker._ack_job(raw)
+        delivered.append(data["n"])
+
+    redis.brpoplpush = pop
+    worker._process_job = process
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(asyncio.wait_for(worker.process_audio(), timeout=3))
+    assert delivered == [2, 3, 1]
+    assert not redis.queues[module.WHISPER_INFLIGHT_QUEUE]
+    worker._sweep_history.assert_awaited_once()
+
+
+def test_sweep_preserves_queued_and_inflight_audio_and_checks_lease(recovery, tmp_path):
+    module, redis = recovery.module, recovery.redis
+    worker = recovery.start_worker()
+    worker._audio_root = str(tmp_path)
+    for name, queue in [
+        ("queued", module.WHISPER_QUEUE), ("active", module.WHISPER_INFLIGHT_QUEUE), ("old", None)
+    ]:
+        path = tmp_path / f"chunk-{name}.wav"
+        path.write_bytes(b"audio")
+        os.utime(path, (0, 0))
+        if queue:
+            redis.queues[queue].append(json.dumps({"audio_path": path.name}))
+    redis.queues[module.WHISPER_QUEUE].extend(["bad-json"] * 501)
+    other = recovery.start_worker()
+    with pytest.raises(module.WorkerLeaseLost):
+        worker._sweep_old_audio_sync()
+    other._audio_root = str(tmp_path)
+    assert other._sweep_old_audio_sync() == (1, 5, 0)
+    assert (tmp_path / "chunk-queued.wav").exists()
+    assert (tmp_path / "chunk-active.wav").exists()
+    assert not (tmp_path / "chunk-old.wav").exists()

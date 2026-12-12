@@ -3,6 +3,8 @@ import os
 import time
 import discord
 import logging
+from bot.config import AvatarState
+from bot.statemanager import avatar_activity
 from bot.constants import DERF_PLAYBACK_QUEUE, NIC_PLAYBACK_QUEUE
 from bot.redis_client import async_redis_client
 from bot.voice_jobs import PlaybackJob, voice_time_us
@@ -10,6 +12,7 @@ from bot.workers.speech_queue import SpeechQueue
 from bot.workers.stop_flags import stop_requested
 
 logger = logging.getLogger(__name__)
+_RECONNECT_TIMEOUT_S = 15.0
 
 
 class PlaybackError(RuntimeError):
@@ -62,7 +65,7 @@ async def _play_item(bot_instance, job: PlaybackJob) -> bool:
 
 
 async def _play_in_room(bot_instance, job: PlaybackJob) -> bool:
-    unique_id, opus_path, speech = job.unique_id, job.opus_path, job.speech
+    unique_id, speech = job.unique_id, job.speech
     if speech.is_expired():
         logger.info("playback_worker.speech_expired trace_id=%s", speech.trace_id)
         return False
@@ -77,10 +80,22 @@ async def _play_in_room(bot_instance, job: PlaybackJob) -> bool:
     voice_client = guild.voice_client
 
     if not voice_client or not voice_client.is_connected():
+        if not session.has_listeners(speech.room) or session.speech_cancelled(speech):
+            return False
+        budget = _RECONNECT_TIMEOUT_S
+        if speech.expires_at_us is not None:
+            budget = min(budget, (speech.expires_at_us - voice_time_us()) / 1_000_000)
+            if budget <= 0:
+                return False
         logger.info("Voice client not connected. Attempting to reconnect...")
         try:
-            await bot_instance.voice_session.reconcile()
+            async with asyncio.timeout(budget):
+                await session.reconcile(occupied_only=True)
+            if speech.is_expired() or session.channel_for(speech.room) is not channel:
+                return False
             voice_client = guild.voice_client
+        except TimeoutError as error:
+            raise PlaybackError("voice_connect_timeout") from error
         except discord.ClientException as error:
             raise PlaybackError("voice_connect_failed") from error
 
@@ -96,10 +111,12 @@ async def _play_in_room(bot_instance, job: PlaybackJob) -> bool:
         )
         return False
 
-    # state for godot bot (sync sqlite — keep it off the event loop)
-    if bot_instance.statemanager:
-        await asyncio.to_thread(bot_instance.statemanager.update_state_talking)
+    async with avatar_activity(bot_instance, AvatarState.TALKING):
+        return await _play_connected(session, voice_client, channel, job)
 
+
+async def _play_connected(session, voice_client, channel, job: PlaybackJob) -> bool:
+    unique_id, opus_path, speech = job.unique_id, job.opus_path, job.speech
     audio_source = None
     played = False
     try:
@@ -191,8 +208,6 @@ async def _play_in_room(bot_instance, job: PlaybackJob) -> bool:
             # Discord's player owns the source once play() succeeds.
             if audio_source is not None and not played:
                 audio_source.cleanup()
-            if bot_instance.statemanager:
-                await asyncio.to_thread(bot_instance.statemanager.update_state_idle)
     return played
 
 

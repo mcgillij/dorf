@@ -18,7 +18,7 @@ def get_tailscale_status() -> str:
         try:
             output = remote.run_local(TS_STATUS_ARGS)
         except Exception as exc:
-            logger.warning("tailscale_status failed: %s", exc)
+            logger.warning("tailscale_status.failed error=%s", type(exc).__name__)
             return f"tailscale status failed: {exc}"
         peers = [line for line in output.splitlines() if line.strip()]
         offline = sum(1 for line in peers if "offline" in line)

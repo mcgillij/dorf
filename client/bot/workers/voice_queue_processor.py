@@ -4,7 +4,7 @@ import logging
 import os
 from hashlib import sha256
 
-from bot.config import CHAT_CHANNEL_ID
+from bot.config import AvatarState, CHAT_CHANNEL_ID
 from bot.constants import (
     DERF_AUDIO_QUEUE,
     DERF_RESPONSE_QUEUE,
@@ -16,6 +16,7 @@ from bot.constants import (
 )
 from bot.pipelines.unified import RequestContext, run_unified_response_pipeline
 from bot.redis_client import async_redis_client
+from bot.statemanager import avatar_activity
 from bot.voice_jobs import VOICE_SPEECH_MAX_AGE_US, SpeechRequest, VoiceRoom
 from bot.workers.speech_queue import SpeechQueue
 
@@ -52,14 +53,6 @@ async def _retry_or_record(queue, raw, data, attempt, reason):
         )
 
 
-async def _set_avatar_state(bot, state):
-    if bot.statemanager:
-        try:
-            await asyncio.to_thread(getattr(bot.statemanager, f"update_state_{state}"))
-        except Exception:
-            logger.exception("voice_pipeline.avatar_state_failed state=%s", state)
-
-
 async def _process_response(queue, raw, bot, summarizer_queue_name):
     session = bot.voice_session
     try:
@@ -89,18 +82,20 @@ async def _process_response(queue, raw, bot, summarizer_queue_name):
     identity = sha256(f"{queue.name}\0{unique_id}".encode()).hexdigest()
     checkpoint_key = f"voice_response_progress:{identity}"
     recorded = await queue.redis.get(checkpoint_key)
-    progress = {key: data[key] for key in _LEGACY_CHECKPOINT_FIELDS if key in data}
-    if recorded is not None:
+    if recorded is None:
+        progress = {key: data[key] for key in _LEGACY_CHECKPOINT_FIELDS if key in data}
+    else:
+        # Saved checkpoints are complete snapshots. Merging in legacy fields
+        # could restore stale delivery flags after regenerating a blank reply.
         try:
-            checkpoint = json.loads(recorded)
-            if not isinstance(checkpoint, dict):
+            progress = json.loads(recorded)
+            if not isinstance(progress, dict):
                 raise ValueError("Expected a response checkpoint object")
         except ValueError:
             failed = {**data, "dead_reason": "invalid_checkpoint", "stage": "response"}
             await queue.settle(raw, VOICE_RESPONSE_DEAD_QUEUE, json.dumps(failed), limit=200)
             logger.warning("voice_pipeline.invalid_checkpoint trace_id=%s", trace_id)
             return
-        progress.update(checkpoint)
     if progress.get("completed"):
         await queue.settle(raw)
         return
@@ -130,29 +125,28 @@ async def _process_response(queue, raw, bot, summarizer_queue_name):
         trace_id, unique_id, persona, audio_queue,
     )
 
-    if not progress.get("tts_enqueued"):
-        await _set_avatar_state(bot, "thinking")
     try:
-        await run_unified_response_pipeline(
-            bot_instance=bot,
-            send=channel.send,
-            prompt_text=message,
-            unique_id=unique_id,
-            summarizer_queue_name=summarizer_queue_name,
-            audio_queue_name=audio_queue,
-            ctx=RequestContext(
-                trace_id=trace_id,
-                guild_id=room.guild_id,
-                channel_id=room.channel_id,
-                user_id=data.get("user_id"),
-                source="voice",
-                persona=persona,
-                speech=speech,
-            ),
-            echo_prompt_to_chat=ECHO_PROMPT_TO_CHAT,
-            progress=progress,
-            save_progress=save_progress,
-        )
+        async with avatar_activity(bot, AvatarState.THINKING):
+            await run_unified_response_pipeline(
+                bot_instance=bot,
+                send=channel.send,
+                prompt_text=message,
+                unique_id=unique_id,
+                summarizer_queue_name=summarizer_queue_name,
+                audio_queue_name=audio_queue,
+                ctx=RequestContext(
+                    trace_id=trace_id,
+                    guild_id=room.guild_id,
+                    channel_id=room.channel_id,
+                    user_id=data.get("user_id"),
+                    source="voice",
+                    persona=persona,
+                    speech=speech,
+                ),
+                echo_prompt_to_chat=ECHO_PROMPT_TO_CHAT,
+                progress=progress,
+                save_progress=save_progress,
+            )
     except CheckpointError:
         # Keep the claim in Redis. The next pass resumes the last saved stage.
         raise
@@ -163,9 +157,6 @@ async def _process_response(queue, raw, bot, summarizer_queue_name):
         progress["completed"] = True
         await save_progress()
         await queue.settle(raw)
-    finally:
-        if not progress.get("tts_enqueued"):
-            await _set_avatar_state(bot, "idle")
 
 
 async def process_response_queue(queue_name, bot_instance, summarizer_queue_name):

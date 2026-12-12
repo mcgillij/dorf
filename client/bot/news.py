@@ -1,18 +1,17 @@
 import aiohttp
 import logging
-import datetime
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 from urllib.parse import quote_plus
 
 import discord
 from discord.ext import commands
 
-from bot.config import CHAT_CHANNEL_ID
 from bot.constants import NEWS_DB
 from bot.lms import summarize
 from bot.scheduled_base import ScheduledTaskCog
 from bot.tools.searxng_search import search_source
+from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
 
@@ -41,30 +40,23 @@ class NewsAgent(ScheduledTaskCog):
         )
         """)
 
-    async def execute_task_logic(self, task_id: int, task_name: str):
-        logger.info(f"Executing task {task_name} (ID: {task_id})")
-
-        user_id = self.get_user_id(task_id, task_name)
-        if not user_id:
-            logger.info("userid not found")
-            return
-
+    async def task_messages(self, user_id, task_name):
         preferences = await self.get_user_preferences(user_id)
-        if not preferences:
-            logger.info("preferences not found")
-            return
+        if preferences:
+            results = await self.fetch_updates(preferences)
+            summary = await summarize(str(results), None)
+            response = self.prepare_response(task_name, results)
+            for text in (f"Updates for task '{task_name}':\n{summary}", response):
+                for chunk in split_message(text):
+                    yield {"content": chunk}
+        if self.has_location(user_id):
+            yield {"embed": await self.fetch_weather_embed(user_id)}
 
-        logger.info("fetching updates")
-        results = await self.fetch_updates(preferences)
-        logger.info("fetching weather embed")
-        weather_embed = await self.fetch_weather_data(user_id)
-
-        response = self.prepare_response(task_name, results)
-        summarized_response = await summarize(str(results), None)
-        await self.notify_channel(
-            task_name, summarized_response, response, weather_embed
-        )
-        self.update_task(task_id, last_run=datetime.datetime.now(), status="running")
+    def has_location(self, user_id):
+        return self.db.execute(
+            "SELECT 1 FROM users WHERE user_id = ? AND location IS NOT NULL AND country IS NOT NULL",
+            (user_id,),
+        ).fetchone() is not None
 
     async def get_user_preferences(self, user_id: int) -> List[Tuple[str, str]]:
         cursor = self.db.cursor()
@@ -73,11 +65,6 @@ class NewsAgent(ScheduledTaskCog):
             (user_id,),
         )
         preferences = cursor.fetchall()
-        logger.debug(f"preferences: {preferences}")
-
-        if not preferences:
-            logger.warning(f"No preferences found for user_id {user_id}")
-            return []
 
         return preferences
 
@@ -86,23 +73,12 @@ class NewsAgent(ScheduledTaskCog):
     ) -> List[Dict[str, str]]:
         results = []
         for topic, source in preferences:
-            logger.info(f"in fetch_updates: {topic=}, {source=}")
             try:
-                logger.debug(f"Fetching updates for topic: {topic}, source: {source}")
                 results.extend(await search_source(source, topic))
             except Exception as e:
-                logger.error(
-                    f"Error fetching updates for topic '{topic}' from source '{source}': {e}"
-                )
-        logger.debug(f"results: {results}")
+                logger.error("news.fetch_failed error=%s", type(e).__name__)
+        logger.debug("news.results count=%d", len(results))
         return results
-
-    async def fetch_weather_data(self, user_id: int) -> Optional[discord.Embed]:
-        try:
-            return await self.fetch_weather_embed(user_id)
-        except Exception as e:
-            logger.error(f"Weather fetch error: {e}")
-            return None
 
     def prepare_response(self, task_name: str, results: List[Dict[str, str]]) -> str:
         if results:
@@ -112,102 +88,24 @@ class NewsAgent(ScheduledTaskCog):
         else:
             return f"No updates found for task '{task_name}'."
 
-    async def notify_channel(
-        self,
-        task_name: str,
-        summary: str,
-        response: str,
-        weather_embed: Optional[discord.Embed],
-    ):
-        channel = self.bot.get_channel(CHAT_CHANNEL_ID)
-        if channel:
-            try:
-                await channel.send(f"Updates for task '{task_name}':\n{summary}")
-                await channel.send(f"\n{response}")
-                if weather_embed:
-                    await channel.send(embed=weather_embed)
-                logger.info(f"Message sent to channel {CHAT_CHANNEL_ID}")
-            except Exception as e:
-                logger.error(
-                    f"Failed to send updates to channel {CHAT_CHANNEL_ID}: {e}"
-                )
-        else:
-            logger.error(f"Channel with ID {CHAT_CHANNEL_ID} not found.")
-
     @commands.command(name="add_task")
     async def add_task_command(self, ctx, task_name: str, interval: int):
-        """Add a new scheduled task to the database. format: <name>:str <interval>:int(in minutes)"""
+        """Schedule news or weather with an interval in minutes."""
         user_id = ctx.author.id
-        cursor = self.db.cursor()
-
-        # Check if the user has preferences or location set
-        cursor.execute(
-            "SELECT 1 FROM users WHERE user_id = ? AND location IS NOT NULL AND country IS NOT NULL",
-            (user_id,),
-        )
-        user_has_location = cursor.fetchone()
-
-        cursor.execute(
-            "SELECT 1 FROM preferences WHERE user_id = ? LIMIT 1", (user_id,)
-        )
-        user_has_preferences = cursor.fetchone()
-
-        if not user_has_location and not user_has_preferences:
-            logger.info("No location or preferences")
-            raise ValueError(
-                "Cannot add a task without user preferences or location set."
-            )
-
-        cursor.execute(
-            "SELECT COUNT(*) FROM scheduled_tasks WHERE user_id = ?",
-            (user_id,),
-        )
-        if cursor.fetchone()[0] >= 5:
-            await ctx.send("You already have 5 tasks — remove one first.")
+        if not self.has_location(user_id) and not await self.get_user_preferences(user_id):
+            await ctx.send("Set your location or add a news topic before scheduling updates.")
             return
-
-        interval = max(5, interval)  # interval 0 would busy-loop the LLM
-        self.add_task(user_id, task_name, interval)
-        await ctx.send(
-            f"Task '{task_name}' added with an interval of {interval} minutes."
-        )
+        await self.schedule(ctx, task_name, interval)
 
     @commands.command(name="remove_task")
     async def remove_task_command(self, ctx, task_id: int):
-        """Remove task id. format: <id>:int"""
-        """Remove a scheduled task by its ID."""
-        cursor = self.db.cursor()
-        cursor.execute(
-            "SELECT user_id FROM scheduled_tasks WHERE id = ?", (task_id,)
-        )
-        row = cursor.fetchone()
-        if not row:
-            await ctx.send(f"No task with ID {task_id}.")
-            return
-        is_owner = row[0] == ctx.author.id
-        is_mod = bool(ctx.guild and ctx.author.guild_permissions.manage_guild)
-        if not (is_owner or is_mod):
-            await ctx.send("You can only remove your own tasks.")
-            return
-        self.remove_task(task_id)
-        await ctx.send(f"Task with ID {task_id} has been removed.")
+        """Remove a scheduled task by ID."""
+        await self.remove_schedule(ctx, task_id)
 
     @commands.command(name="list_tasks")
     async def list_tasks_command(self, ctx):
-        """List all scheduled tasks."""
-        tasks = self.list_task_rows()
-
-        if tasks:
-            response = "\n".join(
-                [
-                    f"ID: {task[0]}, Name: {task[1]}, Interval: {task[2]} mins, Last Run: {task[3] or 'Never'}, Status: {task[4]}, User ID: {task[5]}"
-                    for task in tasks
-                ]
-            )
-        else:
-            response = "No scheduled tasks found."
-
-        await ctx.send(response)
+        """List your scheduled tasks."""
+        await self.show_schedules(ctx)
 
     @commands.command(name="add_topic")
     async def add_topic(self, ctx, topic: str, source: str):
@@ -250,15 +148,13 @@ class NewsAgent(ScheduledTaskCog):
         else:
             response = "You have no topics in your preferences."
 
-        await ctx.send(response)
+        for chunk in split_message(response):
+            await ctx.send(chunk)
 
     @commands.command(name="news")
     async def news(self, ctx):
         """Search for news articles based on your preferences."""
-        # Query user preferences
-        user_preferences = await self.get_user_preferences(
-            ctx.author.id
-        )  # Assuming this function exists
+        user_preferences = await self.get_user_preferences(ctx.author.id)
 
         if not user_preferences:
             await ctx.send("No preferences found. Please set your preferences first.")
@@ -266,12 +162,7 @@ class NewsAgent(ScheduledTaskCog):
 
         await ctx.send("Searching for news for you based on your preferences.")
 
-        # Iterate over sources and topics from user preferences
-        results = []
-        for source, topic in user_preferences:
-            if topic is None:
-                topic = ""  # Default to an empty string if topic is None
-            results.extend(await search_source(source, topic))
+        results = await self.fetch_updates(user_preferences)
 
         if results:
             response = "\n".join(
@@ -280,7 +171,8 @@ class NewsAgent(ScheduledTaskCog):
         else:
             response = "No results found."
 
-        await ctx.send(response)
+        for chunk in split_message(response):
+            await ctx.send(chunk)
 
     @commands.command(name="update_location")
     async def update_location(self, ctx, location: str, country: str):

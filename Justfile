@@ -53,9 +53,9 @@ export_path := "dist/dorf.x86_64"
 @status:
     cd client && poetry run python -m scripts.check_stack
 
-# Wait until the api and whisper endpoints answer ({{timeout}}s budget).
+# Wait for the API's Redis check and configured Whisper endpoint.
 @ready timeout="30":
-    for i in $(seq 1 {{timeout}}); do curl -fsS http://127.0.0.1:8100/api/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:9191/ >/dev/null 2>&1 && exit 0; sleep 1; done; echo "stack endpoints not ready within {{timeout}}s" >&2; exit 1
+    cd client && poetry run python -m scripts.check_stack --ready {{quote(timeout)}}
 
 # Sanity-check the stack (redis/whisper/model/bot/worker/api)
 @check:

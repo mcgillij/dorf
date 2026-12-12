@@ -26,7 +26,7 @@ async def message_dispatcher(bot):
         try:
             await channel.send(content)
         except Exception as e:
-            print(f"Failed to send message: {e}")
+            logger.error("search.delivery_failed error=%s", type(e).__name__)
         await asyncio.sleep(1)  # Adjust this to control rate
 
 
@@ -56,8 +56,8 @@ class SearchCog(commands.Cog):
 
         try:
             results = await search_with_tool(message, callback)
-        except Exception:
-            logger.exception("Search command failed")
+        except Exception as e:
+            logger.error("search.failed error=%s", type(e).__name__)
             await ctx.send("Search failed — LM Studio may be down.")
             return
         for msg in split_message(results):

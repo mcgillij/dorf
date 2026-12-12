@@ -60,14 +60,13 @@ async def sweep_old_documents(max_age_days: int = 90) -> int:
         if deleted:
             logger.info("chroma.sweep_done deleted=%s max_age_days=%s", deleted, max_age_days)
         return deleted
-    except Exception:
-        logger.exception("chroma.sweep_failed")
+    except Exception as e:
+        logger.error("chroma.sweep_failed error=%s", type(e).__name__)
         return 0
 
 
 async def query_chromadb(q: str, top_k: int = 5) -> List[Dict]:
     """Query ChromaDB for relevant documents matching the query."""
-    logger.info(f"Querying ChromaDB for: {q}")
 
     results = collection.query(
         query_texts=[q],
@@ -87,7 +86,7 @@ async def query_chromadb(q: str, top_k: int = 5) -> List[Dict]:
                     "distance": distance,
                 }
             )
-    logger.info(f"Found {len(matches)} ChromaDB matches for query '{q}'")
+    logger.info("chroma.matches count=%d", len(matches))
     return matches
 
 
@@ -99,20 +98,31 @@ class RAGContextBuilder:
 
     async def retrieve(self, query: str, callback=None) -> List[Dict]:
         """Main entrypoint: retrieve relevant documents from ChromaDB and live search."""
-        logger.info(f"Retrieving context for query: {query}")
 
-        chroma_results = await asyncio.to_thread(
-            self.search_chroma, query, callback=callback
+        # Always request fresh results. A failed source must not suppress
+        # the other's results, and a fresh page takes priority over its cache.
+        live, cached = await asyncio.gather(
+            self.search_fn(query, callback=callback),
+            asyncio.to_thread(self.search_chroma, query, callback=callback),
+            return_exceptions=True,
         )
-        live_search_results = await self.search_fn(query, callback=callback)
-
-        combined = chroma_results + live_search_results
-        logger.info(f"Retrieved {len(combined)} documents total")
+        by_url = {}
+        for source in (live, cached):
+            if isinstance(source, BaseException):
+                if isinstance(source, asyncio.CancelledError):
+                    raise source
+                logger.warning("search.source_failed error=%s", type(source).__name__)
+                continue
+            for doc in source:
+                url = (doc.get("url") or "").partition("#")[0]
+                if url and doc.get("content"):
+                    by_url.setdefault(url, doc)
+        combined = list(by_url.values())[:10]
+        logger.info("Retrieved %d documents total", len(combined))
         return combined
 
     def search_chroma(self, query: str, callback=None) -> List[Dict]:
         """Semantic search from Chroma."""
-        logger.info(f"Searching Chroma for query: {query}")
         try:
             search_result = self.collection.query(
                 query_texts=[query],
@@ -120,7 +130,7 @@ class RAGContextBuilder:
                 include=["documents", "metadatas", "distances"],
             )
         except Exception as e:
-            logger.exception(f"Chroma search failed: {e}")
+            logger.error("chroma.search_failed error=%s", type(e).__name__)
             return []
 
         results = []
@@ -154,10 +164,15 @@ class RAGContextBuilder:
     def build_context_text(self, documents: List[Dict]) -> str:
         """Merge documents into a single context string."""
         sections = []
+        remaining = 12000
         for doc in documents:
-            title = doc.get("title", "Untitled")
-            url = doc.get("url", "No URL")
-            content = doc.get("content", "")
-            sections.append(f"**{title}**\n{content}\nSource: {url}\n")
+            title = (doc.get("title") or "Untitled")[:200]
+            url = doc.get("url") or "No URL"
+            content = (doc.get("content") or "")[:2000]
+            section = f"**{title}**\n{content}\nSource: {url}\n"
+            if len(section) > remaining:
+                continue
+            sections.append(section)
+            remaining -= len(section) + 2
 
         return "\n\n".join(sections)

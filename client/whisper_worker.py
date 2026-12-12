@@ -2,6 +2,7 @@ import os
 import re
 import json
 import time
+from time import monotonic
 import wave
 import uuid
 import logging
@@ -10,7 +11,7 @@ import asyncio
 import fnmatch
 import aiohttp
 from bot.db import SQLiteDB, ensure_sqlite_pragmas, sweep_voice_responses
-from bot.redis_client import redis_client
+from bot.redis_client import blocking_redis_client, redis_client
 from bot.config import GUILD_ID, VOICE_CHANNEL_ID
 from bot.voice_jobs import VoiceRoom
 from bot.constants import (
@@ -32,6 +33,8 @@ _MOVE_JOB_LUA = """
 if redis.call('GET', KEYS[3]) ~= ARGV[3] then return -1 end
 if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
 redis.call('LPUSH', KEYS[2], ARGV[2])
+local limit = tonumber(ARGV[4])
+if limit > 0 then redis.call('LTRIM', KEYS[2], 0, limit - 1) end
 redis.call('LREM', KEYS[1], 1, ARGV[1])
 return 1
 """
@@ -55,13 +58,21 @@ return ARGV[1]
 """
 
 _DISPATCH_LUA = """
-if redis.call('GET', KEYS[6]) ~= ARGV[6] then return -1 end
+if redis.call('GET', KEYS[7]) ~= ARGV[6] then return -1 end
 local dispatched = redis.call('EXISTS', KEYS[3])
 if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 2 * dispatched end
 if dispatched == 0 then
+    local captured = tonumber(ARGV[7])
+    local previous = tonumber(redis.call('GET', KEYS[6]) or '0')
+    local now = redis.call('TIME')
+    local expires = math.floor(captured / 1000) + tonumber(ARGV[4]) * 1000
+    local current = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
     redis.call('LPUSH', KEYS[2], ARGV[2])
     redis.call('SET', KEYS[3], '1', 'EX', ARGV[5])
-    redis.call('SET', KEYS[5], ARGV[3], 'EX', ARGV[4])
+    if captured > previous and expires > current then
+        redis.call('SET', KEYS[5], ARGV[3], 'PXAT', expires)
+        redis.call('SET', KEYS[6], ARGV[7], 'PXAT', expires)
+    end
 end
 redis.call('LREM', KEYS[1], 1, ARGV[1])
 redis.call('DEL', KEYS[4])
@@ -70,6 +81,7 @@ return 1 + dispatched
 
 # Outlive normal retries and cover a full day of captured audio by default.
 _DISPATCH_TTL_S = 24 * 60 * 60
+_DEAD_LETTER_LIMIT = 200
 
 # Singleton lock: only one worker may consume whisper_queue. A second
 # worker's reaper would steal in-flight jobs from the live one and produce
@@ -293,7 +305,7 @@ class WhisperWorker:
         # wake-word turn, without needing the wake word again.
         self._session_ttl_s = max(1, int(os.getenv("VOICE_SESSION_TTL_S", "60")))
         # A job stuck in inflight longer than this is considered stranded
-        # (requeued by the idle reaper). Must exceed the whisper HTTP timeout.
+        # (requeued by the periodic reaper). Must exceed the whisper HTTP timeout.
         self._lease_s = int(os.getenv("WHISPER_LEASE_S", "120"))
         # The hourly sweep removes old WAVs left by failed or abandoned jobs.
         self._audio_root = os.getenv("USER_AUDIO_DIR", "user_audio")
@@ -386,6 +398,21 @@ class WhisperWorker:
         thread; per-file failures are logged and skipped.
         """
         cutoff = time.time() - self._retention_hours * 3600.0
+        # This worker is between claims. Concurrent capture only prepends
+        # new files, so walking from the tail keeps offsets stable.
+        protected = set()
+        for queue in (WHISPER_QUEUE, WHISPER_INFLIGHT_QUEUE):
+            for offset in range(0, redis_client.llen(queue), 500):
+                for raw in redis_client.lrange(queue, -offset - 500, -offset - 1):
+                    try:
+                        item = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(item, dict) and isinstance(item.get("audio_path"), str):
+                        protected.add(os.path.abspath(item["audio_path"]))
+        if redis_client.get(_WORKER_LOCK_KEY) != self._lock_token:
+            raise WorkerLeaseLost
+
         root_abs = os.path.abspath(self._audio_root)
         deleted_files = 0
         deleted_bytes = 0
@@ -407,7 +434,7 @@ class WhisperWorker:
                         exc_info=True,
                     )
                     continue
-                if st.st_mtime >= cutoff:
+                if st.st_mtime >= cutoff or os.path.abspath(path) in protected:
                     continue
                 try:
                     os.remove(path)
@@ -433,6 +460,32 @@ class WhisperWorker:
                 continue
             deleted_dirs += 1
         return deleted_files, deleted_bytes, deleted_dirs
+
+    async def _sweep_history(self):
+        try:
+            await self.sweep_old_audio()
+        except WorkerLeaseLost:
+            raise
+        except Exception:
+            logger.exception("whisper.audio_sweep_failed")
+        try:
+            pruned = await asyncio.to_thread(
+                sweep_voice_responses, "voice_responses.db", 30
+            )
+            if pruned:
+                logger.info(
+                    "whisper.voice_responses_sweep pruned=%s", pruned
+                )
+        except Exception:
+            logger.exception("whisper.voice_responses_sweep_failed")
+        try:
+            # Lazy import: chromadb is heavy and the STT
+            # worker otherwise never needs it.
+            from bot.chroma import sweep_old_documents
+
+            await sweep_old_documents(max_age_days=90)
+        except Exception:
+            logger.exception("whisper.chroma_sweep_failed")
 
     async def process_audio(self):
         """Process audio paths from the Redis queue."""
@@ -465,43 +518,38 @@ class WhisperWorker:
         timeout = aiohttp.ClientTimeout(total=60)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             whisper_client = WhisperClient(session, url=self._whisper_url)
-            last_job_time = time.time()
+            last_job_time = monotonic()
             last_idle_log = 0.0
-            last_sweep = 0.0
-            last_lock_refresh = 0.0
-            last_reap = 0.0
+            next_sweep = last_job_time + 10.0
+            next_reap = last_job_time + self._lease_s
             while True:
                 raw_value = path_info = None
                 try:
-                    # Use an inflight list so jobs are not silently lost if the worker
-                    # crashes or Whisper errors out. 10s block: the idle branch
-                    # (lock refresh, sweep, reap) must run far more often than
-                    # the lock TTL — a 30s block raced the 30s TTL and starved
-                    # the refresh on every quiet period.
+                    # Between claims a singleton worker owns no active job.
+                    # Run maintenance here even when the queue never empties.
+                    now = monotonic()
+                    if now >= next_reap:
+                        next_reap = now + self._lease_s
+                        await self._requeue_stranded_inflight()
+                    if now >= next_sweep:
+                        next_sweep = now + 3600.0
+                        if not await self._refresh_singleton_lock():
+                            raise WorkerLeaseLost
+                        await self._sweep_history()
+                        if not await self._refresh_singleton_lock():
+                            raise WorkerLeaseLost
+
                     raw_value = await _finish_redis_call_on_cancel(
-                        redis_client.brpoplpush,
+                        blocking_redis_client.brpoplpush,
                         WHISPER_QUEUE,
                         WHISPER_INFLIGHT_QUEUE,
                         10,
                     )
 
                     if not raw_value:
-                        now = time.time()
-                        # Keep the singleton lock alive while idle.
-                        if now - last_lock_refresh >= 10.0:
-                            if not await self._refresh_singleton_lock():
-                                logger.error(
-                                    "whisper.singleton_lock_lost — another worker "
-                                    "took over; exiting."
-                                )
-                                return
-                            last_lock_refresh = now
-                        # Idle reaper: we hold no job (we're in the idle branch)
-                        # and the singleton lock guarantees no other live worker,
-                        # so anything sitting in inflight is stranded. Requeue it.
-                        if now - max(last_job_time, last_reap) > self._lease_s:
-                            last_reap = now
-                            await self._requeue_stranded_inflight()
+                        now = monotonic()
+                        if not await self._refresh_singleton_lock():
+                            raise WorkerLeaseLost
                         # Heartbeat: show queue length periodically when idle.
                         if now - last_idle_log >= 30.0:
                             try:
@@ -525,36 +573,6 @@ class WhisperWorker:
                                 idle_for,
                             )
                             last_idle_log = now
-                        # Periodic retention sweep: wavs from unrouted,
-                        # failed and dead-lettered jobs are never unlinked
-                        # on the job paths, so remove stale ones here. Also
-                        # prunes transcript history (voice_responses.db) and
-                        # the chroma article store. A sweep failure must
-                        # never kill the worker loop.
-                        if now - last_sweep >= 3600.0:
-                            last_sweep = now
-                            try:
-                                await self.sweep_old_audio()
-                            except Exception:
-                                logger.exception("whisper.audio_sweep_failed")
-                            try:
-                                pruned = await asyncio.to_thread(
-                                    sweep_voice_responses, "voice_responses.db", 30
-                                )
-                                if pruned:
-                                    logger.info(
-                                        "whisper.voice_responses_sweep pruned=%s", pruned
-                                    )
-                            except Exception:
-                                logger.exception("whisper.voice_responses_sweep_failed")
-                            try:
-                                # Lazy import: chromadb is heavy and the STT
-                                # worker otherwise never needs it.
-                                from bot.chroma import sweep_old_documents
-
-                                await sweep_old_documents(max_age_days=90)
-                            except Exception:
-                                logger.exception("whisper.chroma_sweep_failed")
                         continue
 
                     # Value contains JSON metadata.
@@ -565,7 +583,7 @@ class WhisperWorker:
                         len(raw_value) if raw_value else 0,
                     )
 
-                    last_job_time = time.time()
+                    last_job_time = monotonic()
                     # Refresh the lease before starting the transcription request.
                     if not await self._refresh_singleton_lock():
                         logger.error(
@@ -648,6 +666,7 @@ class WhisperWorker:
             raw_value,
             json.dumps(updated),
             self._lock_token,
+            _DEAD_LETTER_LIMIT if destination == WHISPER_DEAD_QUEUE else 0,
         )
         if moved == -1:
             raise WorkerLeaseLost
@@ -683,6 +702,7 @@ class WhisperWorker:
         pending_key = f"voice_dispatch_pending:{trace_id}"
         done_key = f"voice_dispatched:{trace_id}"
         session_key = f"voice_session:{room.guild_id}:{room.channel_id}:{user_id}"
+        session_time_key = f"{session_key}:captured_at_us"
         pending, done = await asyncio.to_thread(redis_client.mget, [pending_key, done_key])
         if done is not None:
             # A replay of an already committed job can arrive without its WAV.
@@ -726,19 +746,22 @@ class WhisperWorker:
                 await self._discard_audio(raw_value, audio_path)
                 return
 
+            # Old payloads use WAV mtime, preserving their cutoff across retries.
+            captured_at_us = path_info.get("captured_at_us") or audio_stat.st_mtime_ns // 1_000
             persona = _addressed_persona(text)
             if persona is None and playing_persona in ("derf", "nic"):
                 persona = playing_persona
             if persona is None:
-                persona = await asyncio.to_thread(redis_client.get, session_key)
+                persona, last_capture = await asyncio.to_thread(
+                    redis_client.mget, [session_key, session_time_key]
+                )
+                if last_capture is not None and captured_at_us < int(last_capture):
+                    persona = None
             if persona not in ("derf", "nic"):
                 logger.info("whisper.unrouted trace_id=%s reason=no_bot_name", trace_id)
                 await self._discard_audio(raw_value, audio_path)
                 return
 
-            # Older queue payloads did not carry capture time. WAV mtime gives
-            # them a stable cutoff across retries instead of using replay time.
-            captured_at_us = path_info.get("captured_at_us") or audio_stat.st_mtime_ns // 1_000
             dispatch = _prepare_dispatch(
                 room, trace_id, user_id, persona, text, captured_at_us, is_stop=is_stop
             )
@@ -762,12 +785,13 @@ class WhisperWorker:
         result = await asyncio.to_thread(
             redis_client.eval,
             _DISPATCH_LUA,
-            6,
+            7,
             WHISPER_INFLIGHT_QUEUE,
             queue,
             done_key,
             pending_key,
             session_key,
+            session_time_key,
             _WORKER_LOCK_KEY,
             raw_value,
             json.dumps(payload),
@@ -775,6 +799,8 @@ class WhisperWorker:
             self._session_ttl_s,
             _DISPATCH_TTL_S,
             self._lock_token,
+            payload["stopped_at_us"] if queue in (VOICE_CONTROL_DERF_QUEUE, VOICE_CONTROL_NIC_QUEUE)
+            else payload["started_at_us"],
         )
         if result == -1:
             raise WorkerLeaseLost
@@ -792,7 +818,7 @@ async def _amain(worker: "WhisperWorker"):
     loop = asyncio.get_running_loop()
     task = asyncio.create_task(worker.process_audio())
     # systemd sends SIGTERM; ./kill sends TERM/INT. Cancel the loop instead of
-    # dying mid-job (the inflight entry is then requeued by the idle reaper).
+    # dying mid-job (the inflight entry is then requeued by the next worker).
     def request_stop():
         if not task.cancelling():
             task.cancel()

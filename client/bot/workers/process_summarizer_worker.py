@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import logging
 from bot.constants import (
     DERF_SUMMARIZER_QUEUE,
@@ -9,6 +10,23 @@ from bot.constants import (
 from bot.redis_client import async_redis_client, redis_client
 
 logger = logging.getLogger(__name__)
+
+
+async def _summarize(task, bot):
+    now = time.time()
+    remaining = min(15, float(task.get("deadline", now + 15)) - now)
+    age = max(0, now - float(task.get("queued_at", now)))
+    if remaining <= 0:
+        logger.info("summarizer.expired wait_s=%.3f", age)
+        return None
+    try:
+        async with asyncio.timeout(remaining):
+            response = await bot.llm.get_summarizer_response(task["message"])
+    except TimeoutError:
+        logger.info("summarizer.timeout wait_s=%.3f", age)
+        return None
+    logger.info("summarizer.finished wait_s=%.3f useful=%s", age, bool((response or "").strip()))
+    return (response or "").strip()
 
 
 async def process_queue(queue_name, response_key_prefix, bot):
@@ -27,10 +45,9 @@ async def process_queue(queue_name, response_key_prefix, bot):
             unique_id = task["unique_id"]
             message = task["message"]
 
-            # Call the bot's get_summarizer_response
-            response = await bot.llm.get_summarizer_response(message)
-
-            response = (response or "").strip()
+            response = await _summarize(task, bot)
+            if response is None:
+                continue
             if not response:
                 logger.error(
                     "summarizer.empty queue=%s unique_id=%s message_len=%s",
@@ -48,7 +65,7 @@ async def process_queue(queue_name, response_key_prefix, bot):
                 ex=3600,
             )
         except Exception as e:
-            logger.exception(f"Error processing {queue_name}: {e}")
+            logger.error("summarizer.failed queue=%s error=%s", queue_name, type(e).__name__)
             await asyncio.sleep(1)
 
 

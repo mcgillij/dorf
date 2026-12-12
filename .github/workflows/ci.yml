@@ -43,10 +43,12 @@ jobs:
         run: poetry install --no-interaction
 
       - name: Lint
-        run: poetry run ruff check bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py
+        run: poetry run ruff check bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py scripts/install_services.py scripts/capture_log.py
 
       - name: Tests
-        run: poetry run python -m pytest tests/ -q
+        run: |
+          poetry run python -m pytest tests/ -q
+          poetry run bash ../scripts/run-redis-tests.sh
         env:
           # bot.config hard-fails at import without tokens; CI only needs the
           # imports to succeed, not real credentials.
@@ -78,7 +80,27 @@ jobs:
       - name: Install dependencies
         run: poetry install --no-interaction
       - name: Contract tests
-        run: poetry run python -m pytest tests/ -q
+        run: |
+          poetry run python -m pytest tests/ -q
+          poetry run bash ../scripts/run-redis-tests.sh
+
+  android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Android SDK components
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - name: Preflight tests
+        run: python3 -m unittest discover -s tests
+      - name: Unit tests, lint and debug APK
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 
   godot-smoke:
     runs-on: ubuntu-latest
@@ -106,3 +128,4 @@ jobs:
           if grep -Eq '^(SCRIPT ERROR|ERROR):' "$RUNNER_TEMP/godot-import.log" "$RUNNER_TEMP/godot-run.log"; then
             exit 1
           fi
+          python3 tests/test_desktop_pet.py --godot "$godot"

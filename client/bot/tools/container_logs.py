@@ -29,8 +29,8 @@ def _logs_args(container: str, lines: int) -> list[str]:
 def _read_logs(host: str, container: str, lines: int) -> str:
     args = _logs_args(container, lines)
     if host == "local":
-        return remote.run_local(args)
-    return remote.run_remote(host, args)
+        return remote.run_local(args, merge_stderr=True)
+    return remote.run_remote(host, args, merge_stderr=True)
 
 
 def get_container_logs(container: str, lines: int = 50, host: str = "") -> str:
@@ -54,6 +54,9 @@ def get_container_logs(container: str, lines: int = 50, host: str = "") -> str:
         body = _strip_ansi(output).strip()[-_MAX_CHARS:]
         return f"{target} — {container} (last {lines} lines):\n{body}"
     detail = "; ".join(errors) if errors else "no hosts to try"
-    if any("No such container" in e for e in errors):
+    missing = sum("No such container" in e for e in errors)
+    if missing and missing == len(errors):
         return f"container '{container}' not found on any host ({detail})"
+    if missing:
+        return f"partial search for '{container}': some hosts could not be checked ({detail})"
     return f"could not read logs for '{container}' ({detail})"

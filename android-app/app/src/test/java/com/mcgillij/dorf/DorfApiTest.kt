@@ -52,12 +52,13 @@ class DorfApiTest {
 
     @Test
     fun `restart before acknowledgement resends the original key and prompt`() {
-        val request = PendingRequest("Hello", "retry-key", System.currentTimeMillis(), reference = ReplyReference("Service health", "Ready"))
-        val saved = files.newFile().apply { writeText(request.encode()) }
+        val unbound = PendingRequest("Hello", "retry-key", System.currentTimeMillis(), reference = ReplyReference("Service health", "Ready"))
         val attempts = AtomicInteger()
         withServer({
             if (attempts.incrementAndGet() == 1) Reply(200, "") else Reply(200, """{"unique_id":"dorf-123"}""")
         }) { api, requests ->
+            val request = unbound.copy(serverUrl = api.server.url)
+            val saved = files.newFile().apply { writeText(request.encode()) }
             val lost = assertThrows(ApiFailure::class.java) { api.advanceRequest(ApiCall(), request) }
             assertTrue(lost.retryable)
             val restored = PendingRequest.decode(saved.readText())
@@ -76,7 +77,6 @@ class DorfApiTest {
 
     @Test
     fun `restart after acknowledgement fetches the saved ID only`() {
-        val request = PendingRequest("Hello", "retry-key", System.currentTimeMillis())
         withServer({ incoming ->
             when (incoming.path) {
                 "/api/process_query" -> Reply(200, """{"unique_id":"dorf-123"}""")
@@ -84,6 +84,7 @@ class DorfApiTest {
                 else -> Reply(404)
             }
         }) { api, requests ->
+            val request = PendingRequest("Hello", "retry-key", System.currentTimeMillis(), serverUrl = api.server.url)
             val accepted = api.advanceRequest(ApiCall(), request) as RequestProgress.Acknowledged
             val saved = files.newFile().apply { writeText(accepted.request.encode()) }
             val progress = api.advanceRequest(ApiCall(), PendingRequest.decode(saved.readText()))
@@ -98,7 +99,7 @@ class DorfApiTest {
     @Test
     fun `expired restored requests make no network calls`() {
         withServer({ Reply(200) }) { api, requests ->
-            val expired = PendingRequest("Hello", "retry-key", System.currentTimeMillis() - 3_600_000)
+            val expired = PendingRequest("Hello", "retry-key", System.currentTimeMillis() - 3_600_000, serverUrl = api.server.url)
             for (request in listOf(expired, expired.copy(id = "dorf-123"))) {
                 val restored = PendingRequest.decode(request.encode())
                 val failure = assertThrows(ApiFailure::class.java) { api.advanceRequest(ApiCall(), restored) }
@@ -194,12 +195,51 @@ class DorfApiTest {
     @Test
     fun `non WAV and truncated audio never become replayable`() {
         val wav = pcmWav()
-        val invalid = listOf("<html>Proxy error</html>".repeat(5).toByteArray(), wav.copyOf(wav.size - 1))
+        val emptyWav = ByteArray(48)
+        "RIFF".toByteArray().copyInto(emptyWav)
+        emptyWav[4] = 40
+        "WAVE".toByteArray().copyInto(emptyWav, 8)
+        val invalid = listOf(emptyWav, "<html>Proxy error</html>".repeat(5).toByteArray(), wav.copyOf(wav.size - 1))
         for (body in invalid) {
             withServer({ Reply(200, body) }) { api, requests ->
                 assertFalse(api.fetchSpeech(ApiCall(), "dorf-123", files.newFile()))
                 assertEquals(1, requests.size)
             }
+        }
+    }
+
+    @Test
+    fun `server mismatch and unsigned legacy requests never send or fetch`() {
+        withServer({ Reply(500) }) { api, requests ->
+            val legacy = PendingRequest("private", "key", System.currentTimeMillis())
+            for (request in listOf(legacy, legacy.copy(serverUrl = api.server.url + "/different"))) {
+                for (state in listOf(request, request.copy(id = "ack"))) {
+                    assertThrows(ApiFailure::class.java) { api.advanceRequest(ApiCall(), state) }
+                }
+            }
+            assertTrue(requests.isEmpty())
+        }
+    }
+
+    @Test
+    fun `speech cooldown ends the current poll and permits another replay`() {
+        withServer({ Reply(429) }) { api, requests ->
+            val error = assertThrows(ApiFailure::class.java) {
+                api.fetchSpeech(ApiCall(), "cooldown", files.newFile(), onDemand = true)
+            }
+            assertTrue(error.retryable)
+            assertTrue(error.message!!.contains("15 seconds"))
+            assertEquals(listOf("/api/pet/requests/cooldown/speech"), requests.map { it.path })
+        }
+    }
+
+    @Test
+    fun `speech retry sleep is limited by remaining budget`() {
+        withServer({ Reply(404, headers = mapOf("X-Dorf-TTS-State" to "pending")) }) { api, requests ->
+            val started = System.nanoTime()
+            assertFalse(api.fetchSpeech(ApiCall(), "short", files.newFile(), budgetMs = 100))
+            assertTrue(System.nanoTime() - started < 900_000_000L)
+            assertEquals(1, requests.size)
         }
     }
 
@@ -252,7 +292,7 @@ class DorfApiTest {
         private val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
         private val clientCertificates = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
 
-        private fun pcmWav(): ByteArray = ByteBuffer.allocate(52).order(LITTLE_ENDIAN)
+        fun pcmWav(): ByteArray = ByteBuffer.allocate(52).order(LITTLE_ENDIAN)
             .put("RIFF".toByteArray()).putInt(44).put("WAVE".toByteArray())
             .put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(1)
             .putInt(8_000).putInt(16_000).putShort(2).putShort(16)

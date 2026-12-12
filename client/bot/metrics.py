@@ -1,23 +1,61 @@
 import io
 import asyncio
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import logging
+from threading import Lock
 
 import discord
 from discord.ext import commands, tasks
 
-import matplotlib.pyplot as plt
-from matplotlib import rcParams
+from matplotlib import rc_context
+from matplotlib.figure import Figure
 
 import pandas as pd
 
 from bot.constants import METRICS_DB, EMOJI_DB
-from bot.db import open_db
+from bot.db import EventWriter, open_db
+from bot.guild_scope import GuildCog, in_configured_guild
 
 logger = logging.getLogger(__name__)
+_writer = EventWriter("metrics")
+_PLOT_LOCK = Lock()
 
 
-class Metrics(commands.Cog):
+def _archive_usage(cutoff: str) -> None:
+    """Merge expired events and remove exactly that slice in one transaction."""
+    with closing(open_db(METRICS_DB)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        increments = conn.execute(
+            """
+            SELECT strftime('%Y-%W', timestamp) AS week, type, name, guild_id, COUNT(*)
+            FROM bot_usage WHERE timestamp <= ?
+            GROUP BY week, type, name, guild_id
+            """,
+            (cutoff,),
+        ).fetchall()
+        for week, typ, name, guild_id, count in increments:
+            # Message rows have a NULL name. Add to just one row even if a
+            # legacy database has multiple rows contributing to this total.
+            updated = conn.execute(
+                """
+                UPDATE weekly_metrics SET count = count + ?
+                WHERE id = (
+                    SELECT id FROM weekly_metrics
+                    WHERE week IS ? AND type IS ? AND name IS ? AND guild_id IS ? LIMIT 1
+                )
+                """,
+                (count, week, typ, name, guild_id),
+            )
+            if not updated.rowcount:
+                conn.execute(
+                    "INSERT INTO weekly_metrics (week, type, name, guild_id, count) VALUES (?, ?, ?, ?, ?)",
+                    (week, typ, name, guild_id, count),
+                )
+        conn.execute("DELETE FROM bot_usage WHERE timestamp <= ?", (cutoff,))
+
+
+class Metrics(GuildCog):
     def __init__(self, bot):
         self.bot = bot
         self.ensure_tables()
@@ -26,7 +64,7 @@ class Metrics(commands.Cog):
         self.channel_cache = {}
 
     def ensure_tables(self):
-        with open_db(METRICS_DB) as conn:
+        with closing(open_db(METRICS_DB)) as conn, conn:
             c = conn.cursor()
             c.execute("""
                 CREATE TABLE IF NOT EXISTS bot_usage (
@@ -43,75 +81,43 @@ class Metrics(commands.Cog):
                 CREATE TABLE IF NOT EXISTS weekly_metrics (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     week TEXT,
+                    guild_id INTEGER,
                     type TEXT,
                     name TEXT,
                     count INTEGER,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
-            conn.commit()
+            if "guild_id" not in {row[1] for row in c.execute("PRAGMA table_info(weekly_metrics)")}:
+                c.execute("ALTER TABLE weekly_metrics ADD COLUMN guild_id INTEGER")
+            c.execute("""
+                CREATE INDEX IF NOT EXISTS weekly_metrics_lookup
+                ON weekly_metrics (week, type, name)
+            """)
+
+    @staticmethod
+    def _record(kind, name, user, channel, guild):
+        with closing(open_db(METRICS_DB)) as conn, conn:
+            conn.execute(
+                "INSERT INTO bot_usage (type, name, user_id, channel_id, guild_id) VALUES (?, ?, ?, ?, ?)",
+                (kind, name, user, channel, guild),
+            )
 
     @commands.Cog.listener()
     async def on_message(self, message):
-        if message.author.bot:
-            return
-
-        with open_db(METRICS_DB) as conn:
-            c = conn.cursor()
-            c.execute(
-                """
-                INSERT INTO bot_usage (type, user_id, channel_id, guild_id)
-                VALUES (?, ?, ?, ?)
-            """,
-                (
-                    "message",
-                    message.author.id,
-                    message.channel.id,
-                    getattr(message.guild, "id", None),
-                ),
-            )
-            conn.commit()
+        if not message.author.bot and in_configured_guild(message.guild):
+            await _writer.run(self._record, "message", None, message.author.id, message.channel.id, message.guild.id)
 
     @commands.Cog.listener()
     async def on_command(self, ctx):
-        with open_db(METRICS_DB) as conn:
-            c = conn.cursor()
-            c.execute(
-                """
-                INSERT INTO bot_usage (type, name, user_id, channel_id, guild_id)
-                VALUES (?, ?, ?, ?, ?)
-            """,
-                (
-                    "command",
-                    ctx.command.name,
-                    ctx.author.id,
-                    ctx.channel.id,
-                    getattr(ctx.guild, "id", None),
-                ),
-            )
-            conn.commit()
+        if in_configured_guild(ctx.guild):
+            await _writer.run(self._record, "command", ctx.command.name, ctx.author.id, ctx.channel.id, ctx.guild.id)
 
     @commands.Cog.listener()
     async def on_reaction_add(self, reaction, user):
-        if user.bot:
-            return
-
-        with open_db(METRICS_DB) as conn:
-            c = conn.cursor()
-            c.execute(
-                """
-                INSERT INTO bot_usage (type, name, user_id, channel_id, guild_id)
-                VALUES (?, ?, ?, ?, ?)
-            """,
-                (
-                    "reaction",
-                    str(reaction.emoji),
-                    user.id,
-                    reaction.message.channel.id,
-                    getattr(reaction.message.guild, "id", None),
-                ),
-            )
-            conn.commit()
+        message = reaction.message
+        if not user.bot and in_configured_guild(message.guild):
+            await _writer.run(self._record, "reaction", str(reaction.emoji), user.id, message.channel.id, message.guild.id)
 
     @tasks.loop(hours=24)
     async def aggregate_metrics(self):
@@ -120,40 +126,7 @@ class Metrics(commands.Cog):
         # ("YYYY-MM-DD HH:MM:SS"); isoformat() only worked by accident of
         # ' ' < 'T' in lexical comparison.
         cutoff = one_week_ago.strftime("%Y-%m-%d %H:%M:%S")
-        with open_db(METRICS_DB) as conn:
-            c = conn.cursor()
-            c.execute(
-                """
-                SELECT strftime('%Y-%W', timestamp) as week, type, name, COUNT(*) as count
-                FROM bot_usage
-                WHERE timestamp <= ?
-                GROUP BY week, type, name
-            """,
-                (cutoff,),
-            )
-            results = c.fetchall()
-
-            # Replace each re-aggregated week's rows instead of appending:
-            # daily runs previously re-inserted the same (week, type, name)
-            # rows forever, double-counting them in weekly_summary.
-            weeks = {week for week, _, _, _ in results}
-            for week in weeks:
-                c.execute("DELETE FROM weekly_metrics WHERE week = ?", (week,))
-
-            for week, typ, name, count in results:
-                c.execute(
-                    """
-                    INSERT INTO weekly_metrics (week, type, name, count)
-                    VALUES (?, ?, ?, ?)
-                """,
-                    (week, typ, name, count),
-                )
-
-            c.execute(
-                "DELETE FROM bot_usage WHERE timestamp <= ?",
-                (cutoff,),
-            )
-            conn.commit()
+        await _writer.run(_archive_usage, cutoff)
 
     @aggregate_metrics.before_loop
     async def before_aggregate_metrics(self):
@@ -167,27 +140,23 @@ class Metrics(commands.Cog):
         )
 
     def _render_plot(self, df, title, xlabel, ylabel, kind=None):
-        rcParams["font.family"] = "Symbola"
-
-        plt.figure(figsize=(10, 6))
-        if kind:
-            df.plot(kind=kind)
-        else:
-            df.plot()
-        plt.title(title)
-        plt.xlabel(xlabel)
-        plt.ylabel(ylabel)
-        plt.tight_layout()
+        # Matplotlib has process-wide settings. Keep each render isolated
+        # and use an unregistered figure so pyplot never retains it.
         buf = io.BytesIO()
-        plt.savefig(buf, format="png")
+        with _PLOT_LOCK, rc_context({"font.family": ["Symbola", "DejaVu Sans"]}):
+            fig = Figure(figsize=(10, 6))
+            ax = fig.subplots()
+            df.plot(ax=ax, kind=kind or "line")
+            ax.set(title=title, xlabel=xlabel, ylabel=ylabel)
+            fig.tight_layout()
+            fig.savefig(buf, format="png")
         buf.seek(0)
-        plt.close()
         return discord.File(buf, filename="plot.png")
 
     @commands.command(name="emoji_usage")
     async def emoji_usage(self, ctx):
         """Show overall emoji usage metrics."""
-        with open_db(EMOJI_DB) as conn:
+        with closing(open_db(EMOJI_DB)) as conn:
             df = pd.read_sql_query(
                 """
                 SELECT emoji, SUM(usage_count) as total_usage
@@ -198,6 +167,9 @@ class Metrics(commands.Cog):
                 """,
                 conn,
             )
+        if df.empty:
+            await ctx.send("No activity recorded for this report yet.")
+            return
         df.set_index("emoji", inplace=True)
         file = await self.create_plot_and_send(ctx, df, "Top Emojis", "Emoji", "Usage Count")
         await ctx.send(file=file)
@@ -205,18 +177,20 @@ class Metrics(commands.Cog):
     @commands.command(name="emoji_trends")
     async def emoji_trends(self, ctx, emoji_char: str):
         """Show usage trends for a specific emoji. format: <emoji>:str"""
-        with open_db(EMOJI_DB) as conn:
+        with closing(open_db(EMOJI_DB)) as conn:
             df = pd.read_sql_query(
                 """
-                SELECT date(last_used) as day, SUM(usage_count) as count
-                FROM emoji_usage
+                SELECT day, usage_count as count
+                FROM emoji_daily
                 WHERE emoji = ?
-                GROUP BY day
                 ORDER BY day ASC
                 """,
                 conn,
                 params=(emoji_char,),
             )
+        if df.empty:
+            await ctx.send("No daily usage recorded for that emoji yet.")
+            return
         df.set_index("day", inplace=True)
         file = await self.create_plot_and_send(
             ctx, df, f"Usage Trend: {emoji_char}", "Date", "Usage Count"
@@ -226,16 +200,20 @@ class Metrics(commands.Cog):
     @commands.command(name="activity_over_time")
     async def activity_over_time(self, ctx):
         """Shows the activity over time"""
-        with open_db(METRICS_DB) as conn:
+        with closing(open_db(METRICS_DB)) as conn:
             df = pd.read_sql_query(
                 """
                 SELECT date(timestamp) as day, type, COUNT(*) as count
-                FROM bot_usage
+                FROM bot_usage WHERE guild_id = ?
                 GROUP BY day, type
                 ORDER BY day ASC
             """,
                 conn,
+                params=(ctx.guild.id,),
             )
+        if df.empty:
+            await ctx.send("No activity recorded for this report yet.")
+            return
         pivot = df.pivot(index="day", columns="type", values="count").fillna(0)
         file = await self.create_plot_and_send(
             ctx, pivot, "Bot Activity Over Time", "Date", "Count"
@@ -245,15 +223,19 @@ class Metrics(commands.Cog):
     @commands.command(name="top_users")
     async def top_users(self, ctx):
         """Show the top users"""
-        with open_db(METRICS_DB) as conn:
+        with closing(open_db(METRICS_DB)) as conn:
             df = pd.read_sql_query(
                 """
                 SELECT user_id, type, COUNT(*) as count
-                FROM bot_usage
+                FROM bot_usage WHERE guild_id = ?
                 GROUP BY user_id, type
             """,
                 conn,
+                params=(ctx.guild.id,),
             )
+        if df.empty:
+            await ctx.send("No activity recorded for this report yet.")
+            return
 
         top = df.groupby("user_id")["count"].sum().sort_values(ascending=False).head(10)
 
@@ -289,15 +271,19 @@ class Metrics(commands.Cog):
     @commands.command(name="channel_breakdown")
     async def channel_breakdown(self, ctx):
         """Show the channel breakdown graph"""
-        with open_db(METRICS_DB) as conn:
+        with closing(open_db(METRICS_DB)) as conn:
             df = pd.read_sql_query(
                 """
                 SELECT channel_id, type, COUNT(*) as count
-                FROM bot_usage
+                FROM bot_usage WHERE guild_id = ?
                 GROUP BY channel_id, type
             """,
                 conn,
+                params=(ctx.guild.id,),
             )
+        if df.empty:
+            await ctx.send("No activity recorded for this report yet.")
+            return
 
         # Get top 10 by total activity
         totals = (
@@ -340,15 +326,19 @@ class Metrics(commands.Cog):
     @commands.command(name="command_usage")
     async def command_usage(self, ctx):
         """Shows the aggregate command usage"""
-        with open_db(METRICS_DB) as conn:
+        with closing(open_db(METRICS_DB)) as conn:
             df = pd.read_sql_query(
                 """
                 SELECT name, COUNT(*) as count FROM bot_usage
-                WHERE type = 'command'
+                WHERE guild_id = ? AND type = 'command'
                 GROUP BY name ORDER BY count DESC LIMIT 10
             """,
                 conn,
+                params=(ctx.guild.id,),
             )
+        if df.empty:
+            await ctx.send("No activity recorded for this report yet.")
+            return
         df.set_index("name", inplace=True)
         file = await self.create_plot_and_send(ctx, df, "Top Commands", "Command", "Count")
         await ctx.send(file=file)
@@ -356,14 +346,18 @@ class Metrics(commands.Cog):
     @commands.command(name="weekly_summary")
     async def weekly_summary(self, ctx):
         """Show the weekly summary"""
-        with open_db(METRICS_DB) as conn:
+        with closing(open_db(METRICS_DB)) as conn:
             df = pd.read_sql_query(
                 """
-                SELECT week, type, SUM(count) as total FROM weekly_metrics
+                SELECT week, type, SUM(count) as total FROM weekly_metrics WHERE guild_id = ?
                 GROUP BY week, type ORDER BY week ASC
             """,
                 conn,
+                params=(ctx.guild.id,),
             )
+        if df.empty:
+            await ctx.send("No activity recorded for this report yet.")
+            return
         pivot = df.pivot(index="week", columns="type", values="total").fillna(0)
         file = await self.create_plot_and_send(
             ctx, pivot, "Weekly Bot Summary", "Week", "Total"
@@ -373,16 +367,19 @@ class Metrics(commands.Cog):
     @commands.command(name="command_trends")
     async def command_trends(self, ctx, command_name):
         """Show the command trends of a particular command, format: <command_name>:str"""
-        with open_db(METRICS_DB) as conn:
+        with closing(open_db(METRICS_DB)) as conn:
             df = pd.read_sql_query(
                 """
                 SELECT date(timestamp) as day, COUNT(*) as count FROM bot_usage
-                WHERE type = 'command' AND name = ?
+                WHERE guild_id = ? AND type = 'command' AND name = ?
                 GROUP BY day ORDER BY day ASC
             """,
                 conn,
-                params=(command_name,),
+                params=(ctx.guild.id, command_name),
             )
+        if df.empty:
+            await ctx.send("No activity recorded for this report yet.")
+            return
         df.set_index("day", inplace=True)
         file = await self.create_plot_and_send(
             ctx, df, f"Usage Trend: {command_name}", "Date", "Count"

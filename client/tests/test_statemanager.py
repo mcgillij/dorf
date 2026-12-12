@@ -44,3 +44,55 @@ def test_prune_keeps_most_recent_state(state_db):
         statemanager.update_state("thinking")
     statemanager.update_state("talking")
     assert statemanager.get_current_state() == "talking"
+
+
+def test_overlapping_avatar_activity_survives_cancellation_and_errors(state_db):
+    import asyncio
+    from types import SimpleNamespace
+    from bot.config import AvatarState
+
+    bot = SimpleNamespace()
+    manager = bot.statemanager = statemanager.StateManager(bot)
+
+    async def scenario():
+        ready = asyncio.Event()
+
+        async def think():
+            async with statemanager.avatar_activity(bot, AvatarState.THINKING):
+                ready.set()
+                await asyncio.Event().wait()
+
+        thinking = asyncio.create_task(think())
+        await asyncio.wait_for(ready.wait(), timeout=2)
+        assert statemanager.get_current_state() == "thinking"
+        manager.update_state_drawing()
+        with pytest.raises(ValueError, match="failed"):
+            async with statemanager.avatar_activity(bot, AvatarState.TALKING):
+                thinking.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await thinking
+                assert statemanager.get_current_state() == "talking"
+                raise ValueError("failed")
+        assert statemanager.get_current_state() == "drawing"
+        manager.update_state_idle()
+        assert statemanager.get_current_state() == "idle"
+
+    asyncio.run(scenario())
+
+
+def test_derf_filter_and_failed_queue_leave_avatar_idle(state_db, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from bot import bots
+
+    bot = SimpleNamespace()
+    bot.statemanager = statemanager.StateManager(bot)
+    ctx = SimpleNamespace(bot=bot, send=AsyncMock())
+    count = _row_count(state_db)
+    asyncio.run(bots.derf.callback(ctx, message="pytest"))
+    assert _row_count(state_db) == count
+    monkeypatch.setattr(bots, "queue_derf_message_processing", AsyncMock(side_effect=ConnectionError))
+    with pytest.raises(ConnectionError):
+        asyncio.run(bots.derf.callback(ctx, message="hello"))
+    assert statemanager.get_current_state() == "idle"

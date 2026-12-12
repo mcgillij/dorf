@@ -5,24 +5,46 @@ import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal class PetStore(context: Context) {
-    private val defaultUrl = context.getString(R.string.default_server_url)
+internal class PetStore(
+    context: Context,
+    defaultUrl: String = context.getString(R.string.default_server_url),
+) {
     private val preferences = context.getSharedPreferences("dorf", Context.MODE_PRIVATE)
+    // Pin this screen to one base URL, including the path. A different Activity
+    // or an upgrade can change the default while a write is still in flight.
+    var serverUrl = (preferences.getString("server_url", null) ?: defaultUrl).let { url ->
+        runCatching { Server.fromInput(url).url }.getOrDefault(url)
+    }
+        private set
+    private val draftKey get() = "draft:$serverUrl"
+    private val pendingKey get() = "pending:$serverUrl"
+
     init {
+        // Only an explicitly saved connection identifies a legacy draft's owner.
+        if (preferences.contains("draft")) {
+            val editor = preferences.edit()
+            val destination = if (preferences.contains("server_url")) draftKey else "unassigned_draft"
+            if (!preferences.contains(destination)) editor.putString(destination, preferences.getString("draft", null))
+            editor.remove("draft").apply()
+        }
         // Older versions stored an encrypted API token for this same server.
         if (preferences.contains("token") || preferences.contains("token_iv")) {
             preferences.edit().remove("token").remove("token_iv").apply()
         }
     }
 
+    val unassignedDraft: String? get() = preferences.getString("unassigned_draft", null)
+    fun claimDraft() {
+        val text = unassignedDraft ?: return
+        preferences.edit().putString(draftKey, text).remove("unassigned_draft").apply()
+    }
+
     var draft: String
-        get() = preferences.getString("draft", "").orEmpty()
-        set(value) { preferences.edit().putString("draft", value).apply() }
+        get() = preferences.getString(draftKey, "").orEmpty()
+        set(value) { preferences.edit().putString(draftKey, value).apply() }
     var muted: Boolean
         get() = preferences.getBoolean("muted", false)
         set(value) { preferences.edit().putBoolean("muted", value).apply() }
-
-    val serverUrl: String get() = preferences.getString("server_url", null) ?: defaultUrl
 
     fun server(): Server? = serverUrl.takeIf { it.isNotBlank() }?.let(Server::fromInput)
 
@@ -31,9 +53,11 @@ internal class PetStore(context: Context) {
         if (serverUrl != server.url) {
             // Archive the last reply from versions that predate per-server history.
             legacyAnswer()?.let { editor.putString(historyKey, encodeHistory(listOf(it))) }
-            editor.removeLegacyAnswer().remove("pending")
+            editor.removeLegacyAnswer()
         }
-        return editor.commit()
+        if (!editor.commit()) return false
+        serverUrl = server.url
+        return true
     }
 
     var reference: ReplyReference?
@@ -52,12 +76,20 @@ internal class PetStore(context: Context) {
     }
 
     fun pending(): PendingRequest? = runCatching {
-        preferences.getString("pending", null)?.let(PendingRequest::decode)
+        val encoded = preferences.getString(pendingKey, null) ?: preferences.getString("pending", null)
+        encoded?.let(PendingRequest::decode)?.let { request ->
+            when (request.serverUrl) {
+                serverUrl -> request
+                null -> request.copy(resume = false)
+                else -> null
+            }
+        }
     }.getOrNull()
 
-    fun savePending(request: PendingRequest): Boolean = preferences.edit()
-        .putString("pending", request.encode())
-        .commit()
+    fun savePending(request: PendingRequest): Boolean {
+        if (request.serverUrl != serverUrl) return false
+        return preferences.edit().putString(pendingKey, request.encode()).remove("pending").commit()
+    }
 
     private val historyKey: String get() = "reply_history:$serverUrl"
 
@@ -102,8 +134,8 @@ internal class PetStore(context: Context) {
     fun saveAnswer(answer: Answer, submittedReference: ReplyReference? = null): Boolean {
         val recent = listOf(answer) + recentReplies().filter { it.id != answer.id }.take(HISTORY_LIMIT - 1)
         val editor = preferences.edit().putString(historyKey, encodeHistory(recent))
-            .removeLegacyAnswer().remove("pending")
-        if (answer.prompt == draft && submittedReference == reference) editor.remove("draft").remove("reply_context:$serverUrl")
+            .removeLegacyAnswer().remove(pendingKey)
+        if (answer.prompt == draft && submittedReference == reference) editor.remove(draftKey).remove("reply_context:$serverUrl")
         return editor.commit()
     }
 

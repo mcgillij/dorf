@@ -2,6 +2,8 @@ import json
 import logging
 import asyncio
 import os
+import time
+from hashlib import sha256
 
 from bot.utilities import (
     generate_unique_id,
@@ -10,6 +12,7 @@ from bot.utilities import (
     postprocess_mentions,
 )
 from bot.redis_client import redis_client
+from bot.config import discord_diagnostics_allowed
 from bot.pipelines.unified import RequestContext, deliver_existing_response
 from bot.voice_jobs import SpeechRequest
 from bot.constants import (
@@ -35,16 +38,29 @@ async def queue_message_processing(ctx, message: str, queue_name: str):
     logger.info(f"{queue_name.capitalize()}: Unique ID: {unique_id}")
     # Preprocess mentions
     message, mention_map = await preprocess_mentions(ctx, message)
+    # Include the author so a channel follow-up cannot recall a different
+    # member's history. DMs are separate even when no guild is available.
+    guild = getattr(getattr(ctx, "guild", None), "id", None)
+    channel = getattr(getattr(ctx, "channel", None), "id", None)
+    scope = f"{queue_name}:{guild}:{channel}:{ctx.author.id}"
+    session = sha256(scope.encode()).hexdigest() if channel else None
     # Store mention map in Redis
     mention_map_key = f"mention_map:{unique_id}"
     await asyncio.to_thread(
         redis_client.set, mention_map_key, json.dumps(mention_map), ex=3600
     )  # 1 hour TTL
-    logger.info(f"Here's the username: {ctx.author.name}")
+    queued = time.time()
     await asyncio.to_thread(
         redis_client.lpush,
         queue_name,
-        json.dumps({"unique_id": unique_id, "message": f"{message}"}),
+        json.dumps({
+            "unique_id": unique_id,
+            "message": message,
+            "queued_at": queued,
+            "deadline": queued + RESPONSE_WAIT_MAX_S,
+            "discord_session": session,
+            "allow_diagnostics": discord_diagnostics_allowed(ctx.author.id),
+        }),
     )
     return unique_id
 
@@ -81,7 +97,6 @@ async def process_response(
         )
         await ctx.send("Something went wrong getting a response — try again in a bit.")
         return
-    logger.debug(f"{response_key_prefix.capitalize()}: Response: {response}")
     if not response.strip():
         logger.warning(
             "%s: LLM returned an empty response; key=%s", response_key_prefix, key
@@ -94,9 +109,6 @@ async def process_response(
     if mention_map_raw:
         mention_map = json.loads(mention_map_raw)
         response = await postprocess_mentions(ctx, response, mention_map)
-    logger.debug(
-        f"{response_key_prefix.capitalize()}: Response after replacing userids: {response}"
-    )
     session = ctx.bot.voice_session
     speech = None
     # The text channel stays in RequestContext. Speech uses the configured room.

@@ -22,8 +22,15 @@ class MacroCog(commands.Cog):
                     name TEXT,
                     response TEXT,
                     created_by TEXT,
+                    creator_id INTEGER,
                     UNIQUE(guild_id, name)
                 )""")
+            if "creator_id" not in {row[1] for row in self.db.execute("PRAGMA table_info(macros)")}:
+                # Names are mutable. Only moderators may manage legacy rows.
+                self.db.execute("ALTER TABLE macros ADD COLUMN creator_id INTEGER")
+
+    def cog_unload(self):
+        self.db.close()
 
     @commands.command()
     async def addmacro(self, ctx, name: str, *, response: str):
@@ -34,8 +41,8 @@ class MacroCog(commands.Cog):
         try:
             with self.db:
                 self.db.execute(
-                    "INSERT INTO macros (guild_id, name, response, created_by) VALUES (?, ?, ?, ?)",
-                    (ctx.guild.id, name.lower(), response, str(ctx.author)),
+                    "INSERT INTO macros (guild_id, name, response, created_by, creator_id) VALUES (?, ?, ?, ?, ?)",
+                    (ctx.guild.id, name.lower(), response, str(ctx.author), ctx.author.id),
                 )
             await ctx.send(f"Macro `{name}` added! ✅")
         except sqlite3.IntegrityError:
@@ -48,14 +55,14 @@ class MacroCog(commands.Cog):
             await ctx.send("This command can only be used in a server.")
             return
         cur = self.db.execute(
-            "SELECT created_by FROM macros WHERE guild_id = ? AND name = ?",
+            "SELECT creator_id FROM macros WHERE guild_id = ? AND name = ?",
             (ctx.guild.id, name.lower()),
         )
         row = cur.fetchone()
         if not row:
             await ctx.send("No such macro found.")
             return
-        is_creator = row[0] == str(ctx.author)
+        is_creator = row[0] == ctx.author.id
         is_mod = ctx.author.guild_permissions.manage_messages
         if not (is_creator or is_mod):
             await ctx.send(

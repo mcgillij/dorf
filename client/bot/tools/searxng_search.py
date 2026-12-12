@@ -1,4 +1,5 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 import time
 import aiohttp
 from typing import List, Dict
@@ -28,97 +29,68 @@ def _parse_results(data_text: str):
     return data.get("results", []) or []
 
 
+_PAGE_LIMIT = 6
+# Shared across the bot loop and SDK callbacks running their own event loops.
+_pages = ThreadPoolExecutor(max_workers=3, thread_name_prefix="search-page")
+
+
+def _read_page(item):
+    url, title = item["url"], item["title"]
+    try:
+        downloaded = trafilatura.fetch_url(url)
+        article = trafilatura.extract(downloaded) if downloaded else None
+        if article:
+            item["content"] = summarize_text(article, max_sentences=5)
+            try:
+                collection.upsert(
+                    documents=[article],
+                    metadatas=[{"source_url": url, "title": title, "stored_at": time.time()}],
+                    ids=[url],
+                )
+            except Exception as exc:
+                logger.warning("searxng.chroma_store_failed error=%s", type(exc).__name__)
+    except Exception as exc:
+        # Keep the search engine snippet if just this page failed.
+        logger.warning("searxng.page_failed error=%s", type(exc).__name__)
+    item["content"] = item["content"][:2000]
+    return item
+
+
 async def search_internet(q: str, callback=None) -> List[Dict]:
-    """search the internet for the top results of a query, to be used when llm is unfamiliar with a topic"""
-    logger.info(f"Searching the internet for: {q}")
-    url = SEARCH_URL
-    params = {"q": q, "format": "json"}
-
+    """Fetch the highest ranked distinct pages in bounded parallel batches."""
     async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
-        async with session.get(url, params=params, ssl=True) as response:
-            if response.status == 200:
-                data = await response.text()
-                search_results = _parse_results(data)
-                results = []
-                source_num = 0
-
-                for result in search_results:
-                    title = result.get("title")
-                    url = result.get("url")
-                    score = result.get("score")
-                    content = result.get("content")
-
-                    if (
-                        isinstance(score, (int, float))
-                        and score > RELEVANT_THRESHOLD
-                    ):
-                        downloaded = await asyncio.to_thread(trafilatura.fetch_url, url)
-                        extracted_content = await asyncio.to_thread(
-                            trafilatura.extract, downloaded
-                        )
-
-                        if extracted_content:
-                            summarized_content = summarize_text(
-                                extracted_content, max_sentences=5
-                            )
-                        else:
-                            summarized_content = content  # fallback
-
-                        source_num += 1
-                        discord_formatted_message = (
-                            f"Researching [**{source_num}**]: [{title}](<{url}>)"
-                        )
-                        if callback:
-                            callback(param=discord_formatted_message)
-
-                        results.append(
-                            {
-                                "url": url,
-                                "title": title,
-                                "score": score,
-                                "content": summarized_content,
-                            }
-                        )
-
-                        # Store full content in ChromaDB (upsert: re-searching
-                        # a stored URL must not raise DuplicateIDError and
-                        # abort the whole search flow). ChromaDB runs
-                        # embedding + sqlite internally — blocking; offload
-                        # like the sibling chroma.py calls.
-                        if extracted_content:
-                            try:
-                                await asyncio.to_thread(
-                                    collection.upsert,
-                                    documents=[extracted_content],
-                                    metadatas=[
-                                        {
-                                            "source_url": url,
-                                            "title": title,
-                                            # Unix ts — the retention sweeper
-                                            # (chroma.sweep_old_documents)
-                                            # prunes on this.
-                                            "stored_at": time.time(),
-                                        }
-                                    ],
-                                    ids=[url],  # Using URL as a unique ID
-                                )
-                            except Exception:
-                                logger.warning(
-                                    "searxng.chroma_store_failed url=%s", url,
-                                    exc_info=True,
-                                )
-                    else:
-                        logger.info("Skipping search result score TOO LOW")
-
-                return results
-            else:
-                logger.info(f"Failed to retrieve data. Status code: {response.status}")
+        async with session.get(SEARCH_URL, params={"q": q, "format": "json"}, ssl=True) as response:
+            if response.status != 200:
+                logger.info("searxng.search_failed status=%s", response.status)
                 return []
+            results = _parse_results(await response.text())
+
+    selected = {}
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        score = result.get("score")
+        url = result.get("url")
+        if not isinstance(score, (int, float)) or score <= RELEVANT_THRESHOLD or not isinstance(url, str):
+            continue
+        url = url.partition("#")[0]
+        if not url or url in selected:
+            continue
+        title = str(result.get("title") or "Untitled")
+        selected[url] = {"url": url, "score": score, "title": title,
+                         "content": str(result.get("content") or "")}
+        if callback:
+            callback(param=f"Researching [**{len(selected)}**]: [{title}](<{url}>)")
+        if len(selected) == _PAGE_LIMIT:
+            break
+
+    loop = asyncio.get_running_loop()
+    pages = await asyncio.gather(*(loop.run_in_executor(_pages, _read_page, item) for item in selected.values()))
+    return [page for page in pages if page["content"]]
 
 
 async def search_source(source_url: str, topic: str, callback=None) -> List[Dict]:
     """Search a specific source for the current week's entries related to a topic."""
-    logger.info(f"Searching {source_url} for topic: {topic}")
     url = SEARCH_URL
     params = {
         "q": f"site: {source_url} {topic}",
@@ -155,7 +127,5 @@ async def search_source(source_url: str, topic: str, callback=None) -> List[Dict
                             callback(param=f"Found relevant result: [{title}](<{url}>)")
                 return results
             else:
-                logger.info(
-                    f"Failed to retrieve data from {source_url}. Status code: {response.status}"
-                )
+                logger.info("searxng.source_failed status=%s", response.status)
                 return []

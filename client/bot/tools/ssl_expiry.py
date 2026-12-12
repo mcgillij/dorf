@@ -93,7 +93,7 @@ def collect_ssl_expiry(targets: List[str]) -> str:
             try:
                 lines.append(future.result())
             except Exception as exc:
-                logger.warning("ssl_expiry: %s failed: %s", target, exc)
+                logger.warning("ssl_expiry.failed error=%s", type(exc).__name__)
                 lines.append(f"{target}: unreachable ({exc})")
     return "\n".join(sorted(lines, key=_sort_key))
 

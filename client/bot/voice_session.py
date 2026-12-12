@@ -76,16 +76,10 @@ class VoiceSession:
         return channel if isinstance(channel, discord.VoiceChannel) else None
 
     def has_listeners(self, room: VoiceRoom) -> bool:
+        # A reconnect can outlast response generation and synthesis. Only
+        # playback requires a connected client in addition to human listeners.
         channel = self.channel_for(room)
-        if channel is None:
-            return False
-        client = channel.guild.voice_client
-        return bool(
-            client is not None
-            and client.is_connected()
-            and getattr(client.channel, "id", None) == room.channel_id
-            and any(not member.bot for member in channel.members)
-        )
+        return channel is not None and any(not member.bot for member in channel.members)
 
     def speech_cancelled(self, speech: SpeechRequest) -> bool:
         return speech.room == self.room and speech.started_at_us <= self._stopped_before_us

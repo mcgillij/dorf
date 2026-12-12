@@ -40,6 +40,45 @@ class PetStoreTest {
     }
 
     @Test
+    fun `server switches keep a separate draft and pending request for each path`() {
+        val store = PetStore(context)
+        store.saveServer(connection)
+        store.draft = "Private"
+        store.savePending(PendingRequest(store.draft, "private-key", System.currentTimeMillis(), serverUrl = connection.url))
+        store.saveServer(Server.fromInput(connection.url + "/other"))
+        assertEquals("", store.draft)
+        assertNull(store.pending())
+        store.draft = "Other"
+        store.saveServer(connection)
+        assertEquals("Private", store.draft)
+        assertEquals("private-key", store.pending()?.key)
+    }
+
+    @Test
+    fun `changing the packaged URL hides old work and switching back restores it`() {
+        val first = PetStore(context, connection.url + "/")
+        val next = Server.fromInput("https://other.example")
+        first.draft = "Draft"
+        val request = PendingRequest("Private", "key", System.currentTimeMillis(), serverUrl = connection.url)
+        assertTrue(first.savePending(request))
+        val upgraded = PetStore(context, next.url)
+        assertNull(upgraded.pending())
+        assertEquals("", upgraded.draft)
+        assertFalse(upgraded.savePending(request))
+        assertTrue(upgraded.saveServer(connection))
+        assertEquals(request, upgraded.pending())
+        assertEquals("Draft", upgraded.draft)
+    }
+
+    @Test
+    fun `legacy unbound requests never resume automatically`() {
+        val original = PendingRequest("Private", "old", System.currentTimeMillis())
+        prefs.edit().putString("pending", original.encode()).commit()
+        val store = PetStore(context)
+        assertEquals(false, store.pending()?.resume)
+    }
+
+    @Test
     fun `history migrates legacy replies and stays separate for each server`() {
         val store = PetStore(context)
         store.saveServer(connection)
@@ -82,7 +121,7 @@ class PetStoreTest {
         assertTrue(store.saveServer(connection))
         val answer = Answer("request-1", "Hi", "Hello")
         assertTrue(store.saveAnswer(answer))
-        val request = PendingRequest("Another question", "request-key", 100)
+        val request = PendingRequest("Another question", "request-key", 100, serverUrl = connection.url)
         assertTrue(store.savePending(request))
         assertTrue(store.saveServer(connection))
         assertEquals(answer, store.answer())

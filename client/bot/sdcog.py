@@ -1,4 +1,5 @@
 import random
+from contextlib import closing
 import uuid
 import json
 import os
@@ -24,6 +25,8 @@ from PIL import Image
 from bot.constants import (
     SPACK_DIR,
 )
+from bot.config import AvatarState
+from bot.statemanager import avatar_activity
 from bot.utilities import get_random_image_path
 
 # Attachments must be written to the input directory used by ComfyUI.
@@ -45,16 +48,18 @@ CHARACTER_PROMPTS = {
 logger = logging.getLogger(__name__)
 
 
-def _spawn_logged(coro):
-    """Fire-and-forget that logs exceptions instead of silencing them."""
-    task = asyncio.create_task(coro)
+def _verify_image(data):
+    with Image.open(BytesIO(data)) as image:
+        image.verify()
 
-    def _log(t):
-        if not t.cancelled() and t.exception() is not None:
-            logger.error("background task failed", exc_info=t.exception())
 
-    task.add_done_callback(_log)
-    return task
+async def _upload_images(send, images):
+    if not any(images.values()):
+        raise RuntimeError("ComfyUI returned no output images")
+    for batch in images.values():
+        for data in batch:
+            with closing(discord.File(BytesIO(data), filename="output.png")) as file:
+                await send(file=file)
 
 
 def _read_json(path):
@@ -111,111 +116,70 @@ class ImageGen(commands.Cog):
 
     async def process_unified_queue(self):
         logger.info("Processing unified queue...")
-        statemanager = self.bot.get_cog("StateManager")
         while True:
-            task_type, data = await self.unified_queue.get()
-            logger.info(f"Processing task of type: {task_type}, {data}")
-            drawing = False
+            job = await self.unified_queue.get()
             try:
-                missing = _missing_image_assets(task_type, data)
-                if missing:
-                    names = ", ".join(missing)
-                    logger.info("image workflow unavailable task=%s missing=%s", task_type, names)
-                    if task_type == "spack" and Path(SPACK_DIR).is_dir():
-                        await self.spack_old(data["ctx"])
-                    else:
-                        ctx = data.get("ctx")
-                        send = ctx.send if ctx is not None else data["message"].channel.send
-                        await send(f"Image generation needs {names}. Ask the bot operator to set up ComfyUI.")
-                    continue
-                if statemanager:
-                    drawing = True
-                    # sync sqlite on the shared loop stalls the voice pipeline
-                    await asyncio.to_thread(statemanager.update_state_thinking)
-                # Actually generating now (ComfyUI can take minutes) — the
-                # pet mirrors the "drawing" state (thinking frames).
-                if statemanager:
-                    await asyncio.to_thread(statemanager.update_state_drawing)
+                await self._process_job(*job)
+            except Exception as e:
+                logger.error("image.processing_failed error=%s", type(e).__name__)
+            finally:
+                # Release the last Discord context and attachment while idle.
+                del job
+                self.unified_queue.task_done()
+
+    async def _process_job(self, task_type, data):
+        started = time.monotonic()
+        ctx = data.get("ctx")
+        message = data.get("message") or getattr(ctx, "message", None)
+        request_id = getattr(message, "id", None)
+        logger.info("image.dequeued task=%s request_id=%s", task_type, request_id)
+        try:
+            missing = _missing_image_assets(task_type, data)
+            if missing:
+                names = ", ".join(missing)
+                logger.info("image.assets_missing request_id=%s missing=%s", request_id, names)
+                if task_type == "spack" and Path(SPACK_DIR).is_dir():
+                    await self.spack_old(ctx)
+                else:
+                    send = ctx.send if ctx is not None else message.channel.send
+                    await send(f"Image generation needs {names}. Ask the bot operator to set up ComfyUI.")
+                return
+
+            async with avatar_activity(self.bot, AvatarState.DRAWING):
                 if task_type == "spack":
-                    ctx = data["ctx"]
                     await self.process_image_request(ctx)
                 elif task_type == "spork":
-                    ctx = data["ctx"]
-                    user_prompt = data["prompt"]
-                    await self.process_image_request(ctx, user_prompt)
+                    await self.process_image_request(ctx, data["prompt"])
                 elif task_type == "dnd":
-                    ctx = data["ctx"]
-                    character = data["character"]
-                    await self.process_dnd_image_request(ctx, character)
-                elif task_type == "draw":
-                    logger.info("Processing draw image request")
-                    ctx = data["ctx"]
-                    image_data = data["image_data"]
-                    user_prompt = data["prompt"]
-                    logger.info(f"here is the prompt: {user_prompt}")
-
-                    # Process the image (PIL decode/resize blocks — offload)
+                    await self.process_dnd_image_request(ctx, data["character"])
+                elif task_type in ("draw", "photo"):
+                    # Read only jobs that passed queue admission and asset checks.
+                    try:
+                        image_data = await data["attachment"].read()
+                    except Exception as e:
+                        logger.error(
+                            "image.download_failed request_id=%s error=%s", request_id, type(e).__name__
+                        )
+                        await ctx.send("Failed to download your image.")
+                        return
+                    logger.info("image.downloaded request_id=%s bytes=%d", request_id, len(image_data))
                     image = await asyncio.to_thread(process_image_data, image_data)
-                    file_path, file_name = await asyncio.to_thread(
-                        save_image_to_input_dir, image
-                    )
-                    logger.info(f"Here is ctx.message{ctx.message}")
+                    file_path, file_name = await asyncio.to_thread(save_image_to_input_dir, image)
                     try:
                         await self.generate_and_send_images(
-                            file_name, ctx.message, user_prompt=user_prompt, photo=False
+                            file_name, message, user_prompt=data["prompt"], photo=task_type == "photo"
                         )
                     finally:
-                        # ComfyUI reads the temp input during execution, so only
-                        # remove it once get_images has finished.
                         cleanup_temp_input(file_path)
-                elif task_type == "photo":
-                    logger.info("Processing photo image request")
-                    ctx = data["ctx"]
-                    image_data = data["image_data"]
-                    user_prompt = data["prompt"]
-                    logger.info(f"here is the prompt: {user_prompt}")
-
-                    # Process the image (PIL decode/resize blocks — offload)
-                    image = await asyncio.to_thread(process_image_data, image_data)
-                    file_path, file_name = await asyncio.to_thread(
-                        save_image_to_input_dir, image
-                    )
-                    logger.info(f"Here is ctx.message{ctx.message}")
-                    try:
-                        await self.generate_and_send_images(
-                            file_name, ctx.message, user_prompt=user_prompt, photo=True
-                        )
-                    finally:
-                        # ComfyUI reads the temp input during execution, so only
-                        # remove it once get_images has finished.
-                        cleanup_temp_input(file_path)
-                elif task_type == "reaction":
-                    logger.info(f"here is my {data}")
-                    attachment_url = data["attachment_url"]
-                    message = data["message"]
-                    photo = data["photo"]
-                    await self.process_reaction(attachment_url, message, photo)
-                    # "goblin",
-                    # {
-                    # "attachment_url": attachment_url,
-                    # "message": message,
-                    # "photo": True,
-                    # },
-                elif task_type == "goblin":
-                    logger.info(f"here is my {data}")
-                    attachment_url = data["attachment_url"]
-                    message = data["message"]
-                    photo = data["photo"]
+                elif task_type in ("reaction", "goblin"):
                     await self.process_reaction(
-                        attachment_url, message, photo, goblin=True
+                        data["attachment_url"], message, data["photo"], goblin=task_type == "goblin"
                     )
-
-            except Exception as e:
-                logger.error(f"Error processing unified queue task: {e}")
-            finally:
-                if drawing:
-                    await asyncio.to_thread(statemanager.update_state_idle)
-                self.unified_queue.task_done()
+        finally:
+            logger.info(
+                "image.finished request_id=%s duration_ms=%.0f",
+                request_id, (time.monotonic() - started) * 1000,
+            )
 
     @commands.Cog.listener()
     async def on_reaction_add(self, reaction: discord.Reaction, user: discord.User):
@@ -239,7 +203,7 @@ class ImageGen(commands.Cog):
                 or message.content.startswith("!draw")
                 or message.content.startswith("!spork")
             ):
-                logger.info(f"Retrying command for message: {message.content}")
+                logger.info("image.retry request_id=%s", message.id)
                 # Extract the command and parameters
                 command, *parameters = message.content.split(maxsplit=1)
                 parameter = parameters[0] if parameters else ""
@@ -312,7 +276,7 @@ class ImageGen(commands.Cog):
                 async with session.get(attachment_url) as response:
                     if response.status == 200:
                         image_data = await response.read()  # Read as binary data
-                        logger.info("Image successfully downloaded.")
+                        logger.info("image.downloaded request_id=%s bytes=%d", message.id, len(image_data))
 
                         # Process the image (PIL decode/resize blocks — offload)
                         image = await asyncio.to_thread(process_image_data, image_data)
@@ -340,26 +304,22 @@ class ImageGen(commands.Cog):
                             f"Failed to download image: HTTP {response.status}"
                         )
         except Exception as e:
-            logger.error(f"Failed to process the image: {e}")
+            logger.error("image.reaction_failed error=%s", type(e).__name__)
 
     async def generate_and_send_images(
         self, file_name, message, user_prompt=None, photo=False
     ):
-        logger.info(
-            f"Generating images for {file_name} with user prompt: {user_prompt}"
-        )
         try:
             prompt = await asyncio.to_thread(_read_json, ATTACHMENT_WORKFLOW)
             self.update_prompt(prompt, file_name, user_prompt, photo)
 
             images = await self.get_images(prompt)
-            for image_datas in images.values():
-                for image_data in image_datas:
-                    file = discord.File(BytesIO(image_data), filename="output.png")
-                    _spawn_logged(message.channel.send(file=file))
+            await _upload_images(message.channel.send, images)
             await message.channel.send("Done processing ...")
         except Exception as e:
-            logger.info(f"Error while processing the image: {e}")
+            logger.error("image.generation_failed error=%s", type(e).__name__)
+
+            await message.channel.send("Image generation or upload failed. Please try again.")
 
     def update_prompt(self, prompt, file_name, user_prompt, photo):
         prompt["2"]["inputs"]["image"] = file_name
@@ -383,8 +343,6 @@ class ImageGen(commands.Cog):
         if photo:
             prompt["5"]["inputs"]["denoise"] = 0.4000000000000001
 
-        logger.info(f"Updated prompt: {prompt}")
-
     async def queue_prompt(self, prompt):
         p = {"prompt": prompt, "client_id": self.client_id}
         data = json.dumps(p).encode("utf-8")
@@ -396,7 +354,7 @@ class ImageGen(commands.Cog):
                 body = await response.text()
                 if response.status != 200:
                     raise RuntimeError(
-                        f"ComfyUI /prompt failed: status={response.status} body={body[:200]}"
+                        f"ComfyUI /prompt failed: status={response.status}"
                     )
                 return json.loads(body)
 
@@ -407,7 +365,11 @@ class ImageGen(commands.Cog):
 
         async with aiohttp.ClientSession() as session:
             async with session.get(url) as response:
-                return await response.read()
+                if response.status != 200:
+                    raise RuntimeError(f"ComfyUI /view failed: status={response.status}")
+                data = await response.read()
+                await asyncio.to_thread(_verify_image, data)
+                return data
 
     async def get_history(self, prompt_id):
         timeout = aiohttp.ClientTimeout(total=30)
@@ -423,72 +385,56 @@ class ImageGen(commands.Cog):
                 return json.loads(body)
 
     async def get_images(self, prompt):
-        logging.info("Connecting to WebSocket server...")
+        # Include connection, prompt submission, receive and downloads in
+        # one budget so a silent socket cannot monopolize the queue.
+        async with asyncio.timeout(float(os.getenv("COMFY_OVERALL_TIMEOUT_S", "900"))):
+            return await self._receive_images(prompt)
+
+    async def _receive_images(self, prompt):
+        logger.info("Connecting to WebSocket server...")
         async with websockets.connect(
             f"ws://{self.server_address}/ws?clientId={self.client_id}",
             max_size=None,  # Disable client-side message size limit
         ) as ws:
-            logging.info("Connected to WebSocket server.")
+            logger.info("Connected to WebSocket server.")
 
             prompt_id = (await self.queue_prompt(prompt)).get("prompt_id")
             if not prompt_id:
-                logging.error("No prompt_id returned.")
+                logger.error("No prompt_id returned.")
                 raise RuntimeError("No prompt_id returned")
 
-            logging.info(f"Prompt ID received: {prompt_id}")
             # Bounded waits: a wedged ComfyUI used to hang the sole queue
             # processor forever (no recv timeout at all).
             recv_timeout_s = float(os.getenv("COMFY_RECV_TIMEOUT_S", "300"))
-            overall_timeout_s = float(os.getenv("COMFY_OVERALL_TIMEOUT_S", "900"))
-            overall_deadline = time.monotonic() + overall_timeout_s
-
             while True:
-                if time.monotonic() > overall_deadline:
-                    raise TimeoutError(
-                        f"ComfyUI job did not finish within {int(overall_timeout_s)}s"
-                    )
-                logging.info("Waiting for WebSocket message...")
-                try:
-                    out = await asyncio.wait_for(ws.recv(), timeout=recv_timeout_s)
-                    # logging.info(f"Message received: {out}")
-                except websockets.exceptions.ConnectionClosedError as e:
-                    logging.error(f"WebSocket connection closed: {e}")
-                    raise
+                out = await asyncio.wait_for(ws.recv(), timeout=recv_timeout_s)
+                if not isinstance(out, str):
+                    continue
+                message = json.loads(out)
+                if message.get("data", {}).get("prompt_id") != prompt_id:
+                    continue
+                event = message.get("type")
+                if event == "execution_success":
+                    break
+                if event in ("execution_error", "execution_interrupted"):
+                    raise RuntimeError(f"ComfyUI {event}")
 
-                if isinstance(out, str):
-                    message = json.loads(out)
-                    logging.info(f"WebSocket message type: {message['type']}")
-                    if message["type"] == "executing":
-                        logging.info(f"Executing node: {message['data']['node']}")
-                    elif message["type"] == "executed":
-                        logging.info(f"Executed node: {message['data']['node']}")
-                        if "output" in message["data"]:
-                            logging.debug(
-                                f"Output received: {message['data']['output']}"
-                            )
-                    elif message["type"] == "execution_success":
-                        logging.info("Execution success.")
-                        break  # Done
-                    elif message["type"] == "status":
-                        logging.info(f"Status update: {message['data']['status']}")
-                    else:
-                        logging.warning(f"Unexpected message type: {message['type']}")
-
-            logging.info("Fetching history...")
+            logger.info("Fetching history...")
             history = (await self.get_history(prompt_id)).get(prompt_id, {})
             output_images = {}
             for node_id, node_output in history.get("outputs", {}).items():
                 if "images" in node_output:
                     images_output = []
                     for image in node_output["images"]:
-                        logging.info(f"Fetching image: {image}")
                         img_data = await self.get_image(
                             image["filename"], image["subfolder"], image["type"]
                         )
                         images_output.append(img_data)
                     output_images[node_id] = images_output
 
-            logging.info("Returning output images.")
+            if not any(output_images.values()):
+                raise RuntimeError("ComfyUI returned no output images")
+            logger.info("image.generated count=%d", sum(map(len, output_images.values())))
             return output_images
 
     @commands.command(name="generate", aliases=["spack", "dnd", "spork"])
@@ -535,24 +481,16 @@ class ImageGen(commands.Cog):
             await ctx.send("Your request has been added to the queue. Please wait...")
 
     async def process_dnd_image_request(self, ctx, character):
-        logger.info(
-            f"Starting process_dnd_image_request for {ctx.author} and character {character}"
-        )
         async with ctx.typing():
-            logger.info(f"Processing DnD image request for character: {character}")
             character_prompt = CHARACTER_PROMPTS[character.lower()]
-            logger.info(f"Character prompt file: {character_prompt}")
-
             try:
                 dnd_char_prompt = await asyncio.to_thread(
                     get_character_prompt, character_prompt
                 )
-                logger.info(f"Character prompt content: {dnd_char_prompt}")
 
                 prompt = await asyncio.to_thread(_read_json, TEXT_WORKFLOW)
                 checkpoint = await asyncio.to_thread(get_random_checkpoints)
                 ckpt_name, ckpt_data = next(iter(checkpoint.items()))
-                logger.info(f"Selected checkpoint: {ckpt_name}")
 
                 prompt["4"]["inputs"]["ckpt_name"] = ckpt_name
                 prompt["3"]["inputs"]["seed"] = generate_random_seed()
@@ -568,24 +506,13 @@ class ImageGen(commands.Cog):
                 prompt["6"]["inputs"]["text"] = dnd_char_prompt + ",".join(
                     QUALITY_PROMPT_SUFFIX
                 )
-                logger.info(f"Final prompt: {prompt}")
 
                 images = await self.get_images(prompt)
-                logger.info(f"Images received: {len(images)} nodes")
-
-                for node_id, image_datas in images.items():
-                    logger.info(
-                        f"Processing node {node_id} with {len(image_datas)} images"
-                    )
-                    for image_data in image_datas:
-                        file = discord.File(BytesIO(image_data), filename="output.png")
-                        _spawn_logged(ctx.send(file=file))
-                        logger.info(f"Image sent to Discord for node {node_id}")
+                await _upload_images(ctx.send, images)
             except Exception as e:
-                logger.error(f"Error generating image: {e}")
-        logger.info(
-            f"Finished process_dnd_image_request for {ctx.author} and character {character}"
-        )
+                logger.error("image.generation_failed error=%s", type(e).__name__)
+
+                await ctx.send("Image generation or upload failed. Please try again.")
 
     @commands.command(name="photo", aliases=["ph"])
     @commands.cooldown(2, 60.0, commands.BucketType.user)
@@ -594,7 +521,6 @@ class ImageGen(commands.Cog):
         if ctx.guild is not None:
             await ctx.send("This command can only be used in DMs.")
             return
-        logger.info(f"Received photo image request from {ctx.author}: {prompt}")
         if not ctx.message.attachments or not ctx.message:
             await ctx.send("Please attach an image to your message, and prompt")
             return
@@ -605,28 +531,21 @@ class ImageGen(commands.Cog):
             return
 
         try:
-            # Fetch the image
-            image_data = await attachment.read()
-            logger.info(f"Fetched image data from {attachment.filename}")
-            logger.info("Adding to the queue for processing")
-            # Add the task to the unified queue
-
             self.unified_queue.put_nowait(
-                ("photo", {"ctx": ctx, "image_data": image_data, "prompt": prompt})
+                ("photo", {"ctx": ctx, "attachment": attachment, "prompt": prompt})
             )
             await ctx.send("Your request has been added to the queue. Please wait...")
         except asyncio.QueueFull:
             logger.warning("Image queue is full; rejecting request")
             await ctx.send("The image queue is full, try again in a bit.")
         except Exception as e:
-            logger.error(f"Error adding draw image task to queue: {e}")
+            logger.error("image.enqueue_failed error=%s", type(e).__name__)
             await ctx.send("Failed to add your request to the queue.")
 
     @commands.command(name="draw", aliases=["dr"])
     @commands.cooldown(2, 60.0, commands.BucketType.user)
     async def generate_draw_image(self, ctx, *, prompt: str):
         """Uses an attached image to generate a drawing based on a user-provided prompt. format: !draw <prompt>:str (attached image)"""
-        logger.info(f"Received draw image request from {ctx.author}: {prompt}")
         if ctx.guild is not None:
             await ctx.send("This command can only be used in DMs.")
             return
@@ -640,26 +559,18 @@ class ImageGen(commands.Cog):
             return
 
         try:
-            # Fetch the image
-            image_data = await attachment.read()
-            logger.info(f"Fetched image data from {attachment.filename}")
-            logger.info("Adding to the queue for processing")
-            # Add the task to the unified queue
-
             self.unified_queue.put_nowait(
-                ("draw", {"ctx": ctx, "image_data": image_data, "prompt": prompt})
+                ("draw", {"ctx": ctx, "attachment": attachment, "prompt": prompt})
             )
             await ctx.send("Your request has been added to the queue. Please wait...")
         except asyncio.QueueFull:
             logger.warning("Image queue is full; rejecting request")
             await ctx.send("The image queue is full, try again in a bit.")
         except Exception as e:
-            logger.error(f"Error adding draw image task to queue: {e}")
+            logger.error("image.enqueue_failed error=%s", type(e).__name__)
             await ctx.send("Failed to add your request to the queue.")
 
     async def process_image_request(self, ctx, user_prompt=None):
-        logger.info(f"Starting process_image_request for {ctx.author}")
-        logger.info(f"passed in custom prompt: {user_prompt}")
         async with ctx.typing():  # have derf look like he's typing
             try:
                 prompt = await asyncio.to_thread(_read_json, TEXT_WORKFLOW)
@@ -687,19 +598,14 @@ class ImageGen(commands.Cog):
                     )
 
                 images = await self.get_images(prompt)
-                for image_datas in images.values():
-                    for image_data in image_datas:
-                        file = discord.File(BytesIO(image_data), filename="output.png")
-                        _spawn_logged(ctx.send(file=file))
+                await _upload_images(ctx.send, images)
             except Exception as e:
-                logger.error(f"Error generating image: {e}")
+                logger.error("image.generation_failed error=%s", type(e).__name__)
                 await self.spack_old(ctx)
-        logger.info(f"Finished process_image_request for {ctx.author}")
 
     async def spack_old(self, ctx):
         """Sends a random image from the images directory."""
         image_path = get_random_image_path(SPACK_DIR)
-        logger.info(f"Image path: {image_path}")
         if image_path:
             try:
                 with open(image_path, "rb") as f:
@@ -713,11 +619,10 @@ class ImageGen(commands.Cog):
 
 def process_image_data(image_data):
     """Rescale and convert image data to PNG format."""
-    image = Image.open(BytesIO(image_data))
-    image = resize_image(image, MAX_IMAGE_HEIGHT)
-    output = BytesIO()
-    image.save(output, format="PNG")
-    return output.getvalue()
+    with Image.open(BytesIO(image_data)) as source, resize_image(source, MAX_IMAGE_HEIGHT) as image:
+        with BytesIO() as output:
+            image.save(output, format="PNG")
+            return output.getvalue()
 
 
 def save_image_to_input_dir(image_data):
@@ -735,30 +640,14 @@ def cleanup_temp_input(file_path):
         if file_path is not None and os.path.exists(file_path):
             os.remove(file_path)
     except OSError:
-        logger.warning(f"Failed to remove temp input image: {file_path}")
+        logger.warning("image.input_cleanup_failed")
 
 
 def resize_image(image, max_size):
     """Resize the image proportionally to fit within max_size."""
     width, height = image.size
-
-    # Ensure the image is scaled up if either dimension is smaller than max_size
-    if width < max_size and height < max_size:
-        if width > height:
-            new_width = max_size
-            new_height = int((height / width) * max_size)
-        else:
-            new_height = max_size
-            new_width = int((width / height) * max_size)
-    else:
-        if width > height:
-            new_width = max_size
-            new_height = int((height / width) * max_size)
-        else:
-            new_height = max_size
-            new_width = int((width / height) * max_size)
-
-    return image.resize((new_width, new_height))
+    longest = max(width, height)
+    return image.resize((max(1, width * max_size // longest), max(1, height * max_size // longest)))
 
 
 def generate_random_seed() -> int:

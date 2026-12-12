@@ -1,3 +1,4 @@
+from contextlib import closing
 import datetime
 import random
 import asyncio
@@ -13,10 +14,11 @@ from bot.constants import (
     LEVEL_ROLE_MAPPING,
     PRESTIGE_ROLE_ID,
 )
-from bot.config import CHAT_CHANNEL_ID
-from bot.db import open_db
+from bot.guild_scope import GuildCog, configured_channel, in_configured_guild
+from bot.db import EventWriter, open_db
 
 logger = logging.getLogger(__name__)
+_writer = EventWriter("leveling")
 
 
 async def send_fancy_levelup(destination, user, level, new_title=None, next_title=None):
@@ -69,7 +71,7 @@ async def setup(bot):
     logger.info("Leveling Cog loaded successfully.")
 
 
-class Leveling(commands.Cog):
+class Leveling(GuildCog):
     def __init__(self, bot):
         logger.info("Initializing Leveling Cog")
         self.bot = bot
@@ -91,27 +93,29 @@ class Leveling(commands.Cog):
             conn.commit()
 
     async def check_and_assign_roles(self, member, new_level):
-        roles_to_assign = []
-
-        for level_req, role_id in LEVEL_ROLE_MAPPING.items():
+        target = None
+        for level_req, role_id in sorted(LEVEL_ROLE_MAPPING.items(), reverse=True):
             if new_level >= level_req:
-                role = member.guild.get_role(role_id)
-                if role:
-                    roles_to_assign.append(role)
-
-        if roles_to_assign:
-            # Optionally: remove lower level roles first
-            current_roles = set(member.roles)
-            valid_role_ids = set(LEVEL_ROLE_MAPPING.values())
-            roles_to_remove = [
-                role for role in current_roles if role.id in valid_role_ids
-            ]
-
-            try:
-                await member.remove_roles(*roles_to_remove)
-                await member.add_roles(roles_to_assign[-1])  # Assign highest one
-            except (discord.Forbidden, discord.HTTPException) as e:
-                logger.error(f"Failed to assign roles for {member.display_name}: {e}")
+                target = member.guild.get_role(role_id)
+                if target:
+                    break
+        if not target:
+            return "skipped"
+        levels = set(LEVEL_ROLE_MAPPING.values())
+        obsolete = [role for role in member.roles if role.id in levels and role.id != target.id]
+        needs_target = all(role.id != target.id for role in member.roles)
+        if not obsolete and not needs_target:
+            return "skipped"
+        try:
+            # Add first so a permissions failure cannot strip the existing title.
+            if needs_target:
+                await member.add_roles(target)
+            if obsolete:
+                await member.remove_roles(*obsolete)
+        except discord.HTTPException as exc:
+            logger.error("Role update failed for %s: %s", member.id, type(exc).__name__)
+            return "failed"
+        return "updated"
 
     @commands.command(name="reassign_all_roles")
     @commands.has_permissions(administrator=True)
@@ -122,34 +126,26 @@ class Leveling(commands.Cog):
             "Reassigning roles based on user levels. This may take a moment..."
         )
 
-        success_count = 0
-        fail_count = 0
-
+        with closing(open_db(XP_DB)) as conn:
+            levels = dict(conn.execute("SELECT user_id, level FROM user_xp"))
+        counts = {"updated": 0, "skipped": 0, "failed": 0}
         for member in ctx.guild.members:
             if member.bot:
                 continue
-
-            level = self.get_user_level(member.id)  # Replace this with your own method
-            if level is None:
+            if member.id not in levels:
+                counts["skipped"] += 1
                 continue
-
             try:
-                await self.check_and_assign_roles(member, level)
-                success_count += 1
-            except Exception as e:
-                logger.error(f"Failed to assign role for {member.display_name}: {e}")
-                fail_count += 1
+                result = await self.check_and_assign_roles(member, levels[member.id])
+                counts[result] += 1
+            except Exception:
+                logger.exception("Failed to sync roles for %s", member.id)
+                counts["failed"] += 1
 
         await ctx.send(
-            f"Finished! ✅ {success_count} users updated, ❌ {fail_count} failed."
+            f"Finished! ✅ {counts['updated']} users updated, "
+            f"{counts['skipped']} skipped, ❌ {counts['failed']} failed."
         )
-
-    def get_user_level(self, user_id: int) -> int | None:
-        with open_db(XP_DB) as conn:
-            c = conn.cursor()
-            c.execute("SELECT level FROM user_xp WHERE user_id = ?", (user_id,))
-            level = c.fetchone()
-            return level[0] if level else None
 
     async def get_user_stats(self, ctx, guild=None, channel=None):
         user_id = ctx.author.id
@@ -174,9 +170,9 @@ class Leveling(commands.Cog):
                 )
                 return f"**{user}** the level {level} ({bold_prestige_title} {title} {flair})"
 
-    async def add_xp(self, user_id, amount, guild=None, channel=None):
-        """Grant XP. Returns the amount actually granted (0 if cooled down)."""
-        with open_db(XP_DB) as conn:
+    @staticmethod
+    def _grant_xp(user_id, amount, now_ts):
+        with closing(open_db(XP_DB)) as conn, conn:
             c = conn.cursor()
 
             # BEGIN IMMEDIATE takes the write lock up front, so concurrent
@@ -192,11 +188,10 @@ class Leveling(commands.Cog):
             )
             row = c.fetchone()
 
-            now_ts = get_current_timestamp()
             if row:
                 xp, level, last_ts, prestige = row
                 if last_ts and (now_ts - last_ts) < XP_COOLDOWN_SECONDS:
-                    return 0
+                    return 0, level, level
                 # prestige bonus (round-half-up so small grants keep their bonus)
                 bonus_mult = 1 + (prestige * 0.10)
                 amount = int(amount * bonus_mult + 0.5)
@@ -215,35 +210,7 @@ class Leveling(commands.Cog):
                     (xp, new_level, now_ts, user_id),
                 )
 
-                conn.commit()
-                if new_level > old_level and guild:
-                    member = guild.get_member(user_id)
-                    if member is None:
-                        try:
-                            member = await guild.fetch_member(user_id)
-                        except discord.NotFound:
-                            logger.warning(
-                                f"Member {user_id} not found in guild {guild.name}"
-                            )
-                            return
-
-                    await self.check_and_assign_roles(member, new_level)
-
-                    channel = self.bot.get_channel(CHAT_CHANNEL_ID)
-                    if not channel:
-                        channel = member.guild.system_channel
-                    old_title = get_title_for_level(old_level)
-                    new_title = get_title_for_level(new_level)
-                    # only show title if it changed
-                    title_changed = old_title != new_title
-                    await send_fancy_levelup(
-                        channel,
-                        member,
-                        new_level,
-                        new_title if title_changed else None,
-                        next_title=get_title_for_level(new_level + 1),
-                    )
-
+                return amount, old_level, new_level
             else:
                 xp = amount
                 level = 1
@@ -258,13 +225,41 @@ class Leveling(commands.Cog):
                     (user_id, xp, level, now_ts),
                 )
 
-                conn.commit()
+                return amount, level, level
 
-            return amount
+    async def add_xp(self, user_id, amount, guild=None, channel=None):
+        """Grant XP. Returns the amount actually granted (0 if cooled down)."""
+        amount, old_level, new_level = await _writer.run(self._grant_xp, user_id, amount, get_current_timestamp())
+        if new_level > old_level and guild:
+            member = guild.get_member(user_id)
+            if member is None:
+                try:
+                    member = await guild.fetch_member(user_id)
+                except discord.NotFound:
+                    logger.warning(
+                        f"Member {user_id} not found in guild {guild.name}"
+                    )
+                    return amount
+            await self.check_and_assign_roles(member, new_level)
+            channel = configured_channel(self.bot)
+            if not channel:
+                channel = member.guild.system_channel
+            old_title = get_title_for_level(old_level)
+            new_title = get_title_for_level(new_level)
+            # only show title if it changed
+            title_changed = old_title != new_title
+            await send_fancy_levelup(
+                channel,
+                member,
+                new_level,
+                new_title if title_changed else None,
+                next_title=get_title_for_level(new_level + 1),
+            )
+        return amount
 
     @commands.Cog.listener()
     async def on_message(self, message):
-        if message.author.bot:
+        if message.author.bot or not in_configured_guild(message.guild):
             return
         await self.add_xp(
             message.author.id, 10, guild=message.guild, channel=message.channel
@@ -272,7 +267,7 @@ class Leveling(commands.Cog):
 
     @commands.Cog.listener()
     async def on_reaction_add(self, reaction, user):
-        if user.bot:
+        if user.bot or not in_configured_guild(reaction.message.guild):
             return
         await self.add_xp(
             user.id, 5, guild=reaction.message.guild, channel=reaction.message.channel
@@ -478,18 +473,20 @@ class Leveling(commands.Cog):
             await ctx.send("❌ Prestige cancelled (timeout).")
             return
 
-        # Actually prestige the user
+        # A single "yes" can satisfy more than one pending confirmation.
+        # Only the prompt that still matches the player's progress can reset it.
         with open_db(XP_DB) as conn:
             c = conn.cursor()
             c.execute(
                 """
                 UPDATE user_xp
                 SET xp = 0, level = 1, prestige = prestige + 1
-                WHERE user_id = ?
+                WHERE user_id = ? AND level >= 50 AND prestige = ?
                 """,
-                (user_id,),
+                (user_id, prestige),
             )
-            conn.commit()
+            if c.rowcount == 0:
+                return
 
         new_prestige = prestige + 1
         await self.check_and_assign_roles(member, 0)

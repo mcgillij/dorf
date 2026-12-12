@@ -73,10 +73,10 @@ bot:
 
 # Lint (ruff; same paths as CI)
 @lint:
-    poetry run ruff check bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py
+    poetry run ruff check bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py scripts/install_services.py scripts/capture_log.py
 
 @lint-fix:
-    poetry run ruff check --fix bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py
+    poetry run ruff check --fix bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py scripts/install_services.py scripts/capture_log.py
 
 # Run the bot with auto-restart on *.py changes (dev only; never with `up`)
 bot-watch:
@@ -117,11 +117,11 @@ logs:
 
 # Tail the background whisper worker log
 worker-logs:
-    tail -f whisper_worker.nohup.log
+    tail -F whisper_worker.nohup.log
 
 # Tail the background bot nohup log
 bot-logs:
-    tail -f bot.nohup.log
+    tail -F bot.nohup.log
 
 # Opt-in: do NOT enable while ./startup (nohup) is running — systemd
 # auto-restart would fight ./kill. Enabling these replaces the nohup
@@ -129,8 +129,7 @@ bot-logs:
 #   systemctl --user enable --now derfbot.service derf-whisper-worker.service
 # Install systemd user units (copy + daemon-reload, no enable/start).
 @install-services:
-    mkdir -p ~/.config/systemd/user
-    cp deploy/systemd/derfbot.service deploy/systemd/derf-whisper-worker.service deploy/systemd/dorf-api.service ~/.config/systemd/user/
+    python -m scripts.install_services
     systemctl --user daemon-reload
     @echo "installed (not enabled). enable with: systemctl --user enable --now derfbot.service derf-whisper-worker.service dorf-api.service"
 

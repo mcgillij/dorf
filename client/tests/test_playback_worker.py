@@ -240,7 +240,8 @@ def test_cleans_up_source_when_player_rejects_it(playback):
 def test_plays_after_reconnecting_to_the_configured_room(playback):
     playback.client.is_connected.return_value = False
 
-    async def reconnect():
+    async def reconnect(*, occupied_only):
+        assert occupied_only
         playback.client.is_connected.return_value = True
 
     playback.reconnect.side_effect = reconnect
@@ -249,3 +250,131 @@ def test_plays_after_reconnecting_to_the_configured_room(playback):
     playback.reconnect.assert_awaited_once()
     assert playback.client.play.call_args.args == (playback.source,)
     playback.source.cleanup.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["ready", "stop", "move", "expired", "empty"])
+def test_cached_speech_waits_for_delayed_join(playback, monkeypatch, tmp_path, change):
+    from bot import voice_jobs
+    from bot.workers import audio_worker, playback_worker
+
+    now = Mock(return_value=100)
+    monkeypatch.setattr(voice_jobs, "voice_time_us", now)
+    monkeypatch.setattr(playback_worker, "voice_time_us", now)
+    monkeypatch.setattr(audio_worker, "stop_requested", AsyncMock(return_value=False))
+    path = tmp_path / "speech.opus"
+    path.write_bytes(b"cached")
+    room = playback.session.room
+    speech = voice_jobs.SpeechRequest(room, "derf", "trace", 100, 10_000_000)
+    job = voice_jobs.PlaybackJob("id", str(path), speech)
+    playback.room.guild.voice_client = None
+
+    async def scenario():
+        joined = asyncio.Event()
+        waiting = asyncio.Event()
+
+        async def reconnect(*, occupied_only):
+            assert occupied_only
+            waiting.set()
+            await joined.wait()
+            playback.room.guild.voice_client = playback.client
+
+        playback.reconnect.side_effect = reconnect
+        tts = voice_jobs.TTSJob("id", 1, "hello", speech)
+        assert await audio_worker._synthesize_job(tts, playback.bot, "voice", str(path))
+        task = asyncio.create_task(playback_worker._play_item(playback.bot, job))
+        await asyncio.wait_for(waiting.wait(), timeout=1)
+        playback.client.play.assert_not_called()
+        if change == "stop":
+            playback.session.stop_speech(room, 100)
+        elif change == "move":
+            playback.client.channel = VoiceChannel(20, playback.room.guild, [])
+        elif change == "expired":
+            now.return_value = speech.expires_at_us
+        elif change == "empty":
+            playback.room.members.clear()
+        joined.set()
+        assert await task is (change == "ready")
+        assert playback.client.play.call_count == int(change == "ready")
+
+    asyncio.run(scenario())
+
+
+def test_playback_does_not_wait_forever_for_reconnection(playback, monkeypatch):
+    from bot.workers import playback_worker
+
+    playback.room.guild.voice_client = None
+    monkeypatch.setattr(playback_worker, "_RECONNECT_TIMEOUT_S", 0)
+
+    async def stuck_join(**kwargs):
+        await asyncio.Event().wait()
+
+    playback.reconnect.side_effect = stuck_join
+    with pytest.raises(playback_worker.PlaybackError, match="voice_connect_timeout"):
+        playback.play_item()
+    playback.client.play.assert_not_called()
+
+
+def test_optional_avatar_writes_cannot_abort_playback(playback):
+    playback.bot.statemanager = Mock()
+    playback.bot.statemanager.update_state.side_effect = OSError("sqlite busy")
+    assert playback.play_item() is True
+    playback.client.play.assert_called_once()
+    writes = playback.bot.statemanager.update_state.call_args_list
+    assert [call.args[0].value for call in writes] == ["talking", "idle"]
+    assert writes[0].kwargs["owner"] is writes[1].kwargs["owner"]
+
+
+@pytest.mark.parametrize("finish_first", ["image", "speech"])
+def test_image_and_playback_keep_remaining_activity_visible(playback, monkeypatch, finish_first):
+    from bot import sdcog, statemanager
+    from bot.config import AvatarState
+    from bot.voice_jobs import PlaybackJob, SpeechRequest
+    from bot.workers.playback_worker import _play_item
+
+    bot = playback.bot
+    monkeypatch.setattr(statemanager.StateManager, "_initialize_database", lambda self: None)
+    manager = statemanager.StateManager(bot)
+    bot.get_cog = lambda _: manager
+    updates = []
+    monkeypatch.setattr(statemanager, "update_state", updates.append)
+    monkeypatch.setattr(sdcog, "_missing_image_assets", lambda *_: [])
+
+    async def scenario():
+        nonlocal manager
+        drawing, speaking = asyncio.Event(), asyncio.Event()
+
+        async def draw(ctx):
+            drawing.set()
+            await asyncio.Event().wait()
+
+        cog = sdcog.ImageGen(bot)
+        cog.process_image_request = draw
+        playback.client.play.side_effect = lambda source, *, after: speaking.set()
+        speech = SpeechRequest(playback.session.room, "derf", "trace", 100)
+        try:
+            cog.unified_queue.put_nowait(("spack", {"ctx": SimpleNamespace()}))
+            await asyncio.wait_for(drawing.wait(), timeout=1)
+            assert updates[-1] == AvatarState.DRAWING
+            # Simulate a cog reload between two overlapping operations.
+            manager = statemanager.StateManager(bot)
+            job = PlaybackJob("id", "test.opus", speech)
+            task = asyncio.create_task(_play_item(bot, job))
+            await asyncio.wait_for(speaking.wait(), timeout=1)
+            after = playback.client.play.call_args.kwargs["after"]
+            assert updates[-1] == AvatarState.TALKING
+            if finish_first == "image":
+                await cog.cog_unload()
+                assert updates[-1] == AvatarState.TALKING
+                after(None)
+                assert await task
+            else:
+                playback.client.stop_playing.side_effect = lambda: after(None)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert updates[-1] == AvatarState.DRAWING
+        finally:
+            await cog.cog_unload()
+        assert updates[-1] == AvatarState.IDLE
+
+    asyncio.run(scenario())

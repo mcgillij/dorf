@@ -54,6 +54,8 @@ def test_serve_identity_and_desktop_token(api, monkeypatch):
         for headers, status in [({}, 401), ({"Tailscale-User-Login": "other@example.com"}, 403)]:
             assert local.post("/api/process_query", json={"query": "hi"}, headers=headers).status_code == status
         assert fake.llen(main.RESPONSE_QUEUE) == 0
+        assert local.post("/api/process_query", json={"query": "hi"}, headers=identity).status_code == 200
+        assert json.loads(fake.rpop(main.RESPONSE_QUEUE))["allow_diagnostics"] is True
         monkeypatch.setattr(main, "DORF_API_TOKEN", "desktop-token")
         assert local.get("/api/pet/status", headers=identity).status_code == 200
         assert local.get("/api/pet/status", headers={"X-Dorf-Token": "desktop-token"}).status_code == 200
@@ -78,6 +80,7 @@ def test_process_query_pushes_plain_text(api):
     raw = fake.rpop("response_queue")
     assert raw is not None
     payload = json.loads(raw)
+    assert payload.pop("deadline") - payload.pop("queued_at") == 120
     assert payload == {
         "unique_id": unique_id,
         "message": "what is a dorf",
@@ -114,7 +117,7 @@ def test_process_query_uses_the_recorded_submission_id(api, monkeypatch):
     assert first_args[1:5] == again_args[1:5]  # Redis keys and prompt digest are stable.
     assert first_args[2:4] == ("pet_submission:picked-for-this-query", "response_queue")
     assert json.loads(first_args[5])["message"] == "same"
-    assert first_args[-1] == 3600
+    assert first_args[7] == 3600
 
 
 @pytest.mark.parametrize("key", ["", "spaces inside", "x" * 129])
@@ -210,13 +213,21 @@ def test_token_auth_rejects_missing_header(api, monkeypatch):
 
 def test_token_auth_accepts_valid_header(api, monkeypatch):
     monkeypatch.setattr(main, "DORF_API_TOKEN", "sekrit")
-    c, _ = api
+    c, fake = api
     resp = c.post(
         "/api/process_query",
         json={"query": "hi"},
         headers={"X-Dorf-Token": "sekrit"},
     )
     assert resp.status_code == 200
+    assert json.loads(fake.rpop(main.RESPONSE_QUEUE))["allow_diagnostics"] is True
+
+
+def test_unconfigured_pet_cannot_request_diagnostic_permissions_in_payload(api):
+    c, fake = api
+    result = c.post("/api/process_query", json={"query": "hi", "allow_diagnostics": True})
+    assert result.status_code == 200
+    assert not json.loads(fake.rpop(main.RESPONSE_QUEUE)).get("allow_diagnostics")
 
 
 def test_tts_missing_key_404(api):
@@ -293,8 +304,11 @@ def test_mobile_request_context_and_stages(api, monkeypatch):
         invalid = dict(question, context={**question["context"], key: "a" * (limit + 1)})
         assert c.post("/api/process_query", json=invalid).status_code == 422
     uid = c.post("/api/process_query", json=question).json()["unique_id"]
-    assert json.loads(fake.rpop(main.RESPONSE_QUEUE)) == {
-        "source": "android", "message": question["query"], "unique_id": uid, "context": question["context"]
+    payload = json.loads(fake.rpop(main.RESPONSE_QUEUE))
+    assert payload.pop("deadline") - payload.pop("queued_at") == 120
+    assert payload == {
+        "source": "android", "message": question["query"], "unique_id": uid,
+        "context": question["context"], "allow_diagnostics": True,
     }
     path = f"/api/pet/requests/{uid}"
     assert c.get(path).json() == {"stage": "queued"}
@@ -306,3 +320,91 @@ def test_mobile_request_context_and_stages(api, monkeypatch):
     assert c.post("/api/fetch_response", json={"unique_id": uid}).json() == value
     fake.set(f"pet_result:{uid}", '{"response":""}')
     assert c.get(path).json() == {"stage": "failed"}
+
+
+def test_speech_redis_failure_reports_unavailable(api, monkeypatch):
+    client, fake = api
+    monkeypatch.setattr(main, "DORF_API_TOKEN", "test")
+    client.headers.update({"X-Dorf-Token": "test"})
+    monkeypatch.setattr(fake, "get", Mock(side_effect=ConnectionError("down")))
+    monkeypatch.setattr(fake, "mget", Mock(side_effect=ConnectionError("down")))
+    assert client.get("/api/pet/requests/example").status_code == 503
+    assert client.get("/api/tts/example").status_code == 503
+    assert client.post("/api/pet/requests/example/speech").status_code == 503
+
+
+def test_poll_stops_on_disconnect_or_cancellation(api, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    _, fake = api
+    read = Mock(return_value=[None, None, None])
+    monkeypatch.setattr(fake, "mget", read)
+    request = Mock(is_disconnected=AsyncMock(return_value=True))
+
+    async def check():
+        with pytest.raises(main.HTTPException) as failure:
+            await main.poll_redis_for_key("x", request=request)
+        assert failure.value.status_code == 499
+        read.assert_not_called()
+        task = asyncio.create_task(main.poll_redis_for_key("y"))
+        while not read.called:
+            await asyncio.sleep(0.001)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        read.assert_called_once()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("slow", [False, True])
+def test_poll_bounds_hung_read_and_sleeps(api, monkeypatch, slow):
+    import asyncio
+    import time
+
+    _, fake = api
+
+    def miss(keys):
+        if slow:
+            time.sleep(0.3)
+        return [None] * len(keys)
+
+    read = Mock(side_effect=miss)
+    consume = Mock()
+    monkeypatch.setattr(fake, "mget", read)
+    monkeypatch.setattr(fake, "getdel", consume)
+
+    async def check():
+        started = time.monotonic()
+        with pytest.raises(main.HTTPException) as failure:
+            await main.poll_redis_for_key("missing", max_wait_s=0.05)
+        assert failure.value.status_code == 504
+        assert time.monotonic() - started < 0.2
+        read.assert_called_once()
+        consume.assert_not_called()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("text", [" GPU LOAD ", "Service health"])
+def test_builtin_phone_checks_have_an_independent_queue(api, monkeypatch, text):
+    client, fake = api
+    monkeypatch.setattr(main, "DORF_API_TOKEN", "test")
+    client.headers.update({"X-Dorf-Token": "test"})
+    payload = {"client": "android", "query": text}
+    uid = client.post("/api/process_query", json=payload).json()["unique_id"]
+    assert json.loads(fake.rpop("pet_check_queue"))["unique_id"] == uid
+    payload["context"] = {"question": "q", "answer": "a"}
+    client.post("/api/process_query", json=payload)
+    assert fake.llen("pet_check_queue") == 0
+    assert fake.llen(main.RESPONSE_QUEUE) == 1
+
+
+def test_timed_out_pet_request_can_be_fetched_later(api, monkeypatch):
+    client, db = api
+    monkeypatch.setattr(main, "RESPONSE_MAX_WAIT_S", 0.05)
+    assert client.post("/api/fetch_response", json={"unique_id": "late"}).status_code == 504
+    db.set("pet_response:late", "saved")
+    for _ in range(2):
+        assert client.post("/api/fetch_response", json={"unique_id": "late"}).json() == {"response": "saved"}

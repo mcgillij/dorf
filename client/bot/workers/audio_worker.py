@@ -8,7 +8,9 @@ from hashlib import sha256
 from time import perf_counter
 from pydub import AudioSegment
 
+from bot.config import AvatarState
 from bot.redis_client import async_redis_client
+from bot.statemanager import avatar_activity
 from bot.voice_jobs import PlaybackJob, TTSJob
 from bot.workers.speech_queue import SpeechQueue
 from bot.workers.stop_flags import stop_requested
@@ -66,7 +68,8 @@ async def _synthesize_job(job: TTSJob, bot, tts_voice, opus_path) -> bool:
     if not os.path.isfile(opus_path):
         started = perf_counter()
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(_TTS_EXECUTOR, _synthesize_opus, job.text, tts_voice, opus_path)
+        async with avatar_activity(bot, AvatarState.THINKING):
+            await loop.run_in_executor(_TTS_EXECUTOR, _synthesize_opus, job.text, tts_voice, opus_path)
         logger.info(
             "audio_worker.synthesis_ready trace_id=%s unique_id=%s elapsed_ms=%d",
             speech.trace_id,

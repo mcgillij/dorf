@@ -81,6 +81,61 @@ def test_ignores_packets_outside_capture_room(capture):
     asyncio.run(scenario())
 
 
+def test_drained_buffers_survive_short_pauses_then_expire(capture):
+    async def scenario():
+        sink = capture.make_sink()
+        try:
+            for persona in (None, "nic", "derf"):
+                capture.playing.return_value = persona
+                sink.write(capture.member, capture.audio)
+            assert len(sink._users) == 3
+            for key in list(sink._users):
+                last = sink._users[key].last_packet_at
+                assert sink._drain_ready(key, last)[0] == capture.audio.pcm
+                assert sink._drain_ready(key, last + 2) is None
+                assert key in sink._users
+                assert sink._drain_ready(key, last + capture.module._IDLE_BUFFER_SECONDS) is None
+            assert not sink._users
+
+            # A new packet for an evicted speaker must recreate the right buffer.
+            sink.write(capture.member, capture.audio)
+            key = (capture.member.id, "derf")
+            last = sink._users[key].last_packet_at
+            assert sink._drain_ready(key, last)[0] == capture.audio.pcm
+        finally:
+            await stop_capture(sink)
+
+    asyncio.run(scenario())
+
+
+def test_packets_received_during_conversion_survive_idle_cleanup(capture, monkeypatch):
+    async def scenario():
+        sink = capture.make_sink()
+        loop = asyncio.get_running_loop()
+        converted = []
+        done = asyncio.Event()
+
+        def convert(user_id, pcm, output_dir):
+            converted.append(pcm)
+            if len(converted) == 1:
+                sink.write(capture.member, SimpleNamespace(pcm=b"next"))
+            else:
+                loop.call_soon_threadsafe(done.set)
+            return None
+
+        # Even when the idle window has elapsed, an active chunk must be drained.
+        monkeypatch.setattr(capture.module, "_IDLE_BUFFER_SECONDS", 0)
+        monkeypatch.setattr(capture.module, "save_audio", convert)
+        try:
+            sink.write(capture.member, capture.audio)
+            await asyncio.wait_for(done.wait(), timeout=2)
+            assert converted == [capture.audio.pcm, b"next"]
+        finally:
+            await stop_capture(sink)
+
+    asyncio.run(scenario())
+
+
 def test_chunk_keeps_capture_room_when_member_moves_during_conversion(
     capture,
     monkeypatch,

@@ -1,4 +1,6 @@
-from collections import defaultdict
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import datetime, timezone
 import re
 import logging
 
@@ -9,75 +11,66 @@ from discord.ext import commands
 from bot.constants import (
     EMOJI_DB,
 )
-from bot.db import open_db
+from bot.db import EventWriter, open_db
+from bot.guild_scope import GuildCog, in_configured_guild
 
 logger = logging.getLogger(__name__)
+_writer = EventWriter("emoji")
 
 CUSTOM_EMOJI_REGEX = re.compile(r"<a?:\w+:\d+>")
 
-conn = open_db(EMOJI_DB)
-c = conn.cursor()
 
-# Ensure quotes table exists
-c.execute("""
-    CREATE TABLE IF NOT EXISTS emoji_usage (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    emoji TEXT NOT NULL,
-    usage_count INTEGER DEFAULT 1,
-    last_used TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(user_id, emoji)
-);
-""")
-conn.commit()
+def record_usage(user_id, emojis):
+    day = datetime.now(timezone.utc).date().isoformat()
+    counts = Counter(emojis)
+    with closing(open_db(EMOJI_DB)) as db, db:
+        db.executemany("""
+            INSERT INTO emoji_usage (user_id, emoji, usage_count) VALUES (?, ?, ?)
+            ON CONFLICT(user_id, emoji) DO UPDATE SET
+                usage_count = usage_count + excluded.usage_count, last_used = CURRENT_TIMESTAMP
+        """, [(user_id, key, count) for key, count in counts.items()])
+        db.executemany("""
+            INSERT INTO emoji_daily (emoji, day, usage_count) VALUES (?, ?, ?)
+            ON CONFLICT(emoji, day) DO UPDATE SET usage_count = usage_count + excluded.usage_count
+        """, [(key, day, count) for key, count in counts.items()])
 
 
-class EmojiUsageCog(commands.Cog):
+class EmojiUsageCog(GuildCog):
     def __init__(self, bot):
         self.bot = bot
+        with closing(open_db(EMOJI_DB)) as conn, conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS emoji_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    emoji TEXT NOT NULL,
+                    usage_count INTEGER DEFAULT 1,
+                    last_used TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(user_id, emoji)
+                )
+            """)
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS emoji_daily (
+                    emoji TEXT NOT NULL, day TEXT NOT NULL, usage_count INTEGER NOT NULL,
+                    PRIMARY KEY(emoji, day)
+                )
+            """)
 
     @commands.Cog.listener()
     async def on_message(self, message):
-        if message.author.bot:
+        if message.author.bot or not in_configured_guild(message.guild):
             return
 
         emojis = extract_emojis(message.content)
         if emojis:
-            with open_db(EMOJI_DB) as conn:
-                c = conn.cursor()
-                for em in emojis:
-                    c.execute(
-                        """
-                        INSERT INTO emoji_usage (user_id, emoji, usage_count)
-                        VALUES (?, ?, 1)
-                        ON CONFLICT(user_id, emoji)
-                        DO UPDATE SET usage_count = usage_count + 1, last_used = CURRENT_TIMESTAMP
-                    """,
-                        (message.author.id, em),
-                    )
-                conn.commit()
-        # await bot.process_commands(message)  # important to not block commands
+            await _writer.run(record_usage, message.author.id, emojis)
 
     @commands.Cog.listener()
     async def on_reaction_add(self, reaction, user):
-        if user.bot:
+        if user.bot or not in_configured_guild(reaction.message.guild):
             return
-
-        # Get the emoji as a string
-        emoji_used = str(reaction.emoji)
-
-        with open_db(EMOJI_DB) as conn:
-            c = conn.cursor()
-            c.execute(
-                """
-                INSERT INTO emoji_usage (user_id, emoji, usage_count)
-                VALUES (?, ?, 1)
-                ON CONFLICT(user_id, emoji)
-                DO UPDATE SET usage_count = usage_count + 1, last_used = CURRENT_TIMESTAMP
-            """,
-                (user.id, emoji_used),
-            )
-            conn.commit()
+        await _writer.run(record_usage, user.id, [str(reaction.emoji)])
 
     @commands.command(name="emojistats", aliases=["es"])
     async def emojistats(self, ctx, user: discord.User = None):
@@ -107,20 +100,26 @@ class EmojiUsageCog(commands.Cog):
     async def emoji_leaderboard(self, ctx, top_n: int = 10):
         # Bound the work: top_n is user-provided and drives the SQL LIMIT
         # plus per-row user lookups.
-        top_n = min(top_n, 25)
-        with open_db(EMOJI_DB) as conn:
-            c = conn.cursor()
-            c.execute(
+        top_n = max(1, min(top_n, 25))
+        with closing(open_db(EMOJI_DB)) as conn:
+            rows = conn.execute(
                 """
-                SELECT user_id, emoji, SUM(usage_count) as total_usage
-                FROM emoji_usage
-                GROUP BY user_id, emoji
-                ORDER BY total_usage DESC
-                LIMIT ?
-            """,
+                WITH leaders AS (
+                    SELECT user_id, SUM(usage_count) AS total
+                    FROM emoji_usage GROUP BY user_id
+                    ORDER BY total DESC, user_id LIMIT ?
+                ), ranked AS (
+                    SELECT u.user_id, l.total, u.emoji, u.usage_count,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY u.user_id ORDER BY u.usage_count DESC, u.emoji
+                           ) AS position
+                    FROM leaders l JOIN emoji_usage u ON u.user_id = l.user_id
+                )
+                SELECT user_id, total, emoji, usage_count FROM ranked
+                WHERE position <= 3 ORDER BY total DESC, user_id, position
+                """,
                 (top_n,),
-            )
-            rows = c.fetchall()
+            ).fetchall()
 
         if not rows:
             await ctx.send("No emoji data yet! 😢")
@@ -128,13 +127,13 @@ class EmojiUsageCog(commands.Cog):
 
         # Build user stats
         user_emoji_stats = defaultdict(list)
-        for user_id, emoji_used, count in rows:
-            user_emoji_stats[user_id].append((emoji_used, count))
+        for user_id, total, emoji_used, count in rows:
+            user_emoji_stats[user_id, total].append((emoji_used, count))
 
         # Fetch usernames: prefer the guild member cache and only hit the
         # API on a miss; deleted users raise NotFound and must not crash.
         leaderboard_entries = []
-        for user_id, emoji_stats in user_emoji_stats.items():
+        for (user_id, total_user_usage), top_emojis in user_emoji_stats.items():
             member = ctx.guild.get_member(user_id) if ctx.guild else None
             if member is not None:
                 username = member.display_name
@@ -145,15 +144,9 @@ class EmojiUsageCog(commands.Cog):
                 except (discord.NotFound, discord.HTTPException):
                     username = "Unknown user"
 
-            total_user_usage = sum(count for _, count in emoji_stats)
-            top_emojis = sorted(emoji_stats, key=lambda x: -x[1])[:3]
-
             emojis_display = " ".join(f"{emj}({cnt})" for emj, cnt in top_emojis)
 
             leaderboard_entries.append((username, total_user_usage, emojis_display))
-
-        # Sort leaderboard
-        leaderboard_entries.sort(key=lambda x: -x[1])
 
         # Build fancy text
         medal_emojis = ["🥇", "🥈", "🥉"]
@@ -172,14 +165,14 @@ class EmojiUsageCog(commands.Cog):
             line = f"{medal} **{username}** - {total_usage} uses | {bars} {percentage:.1f}%\nTop: {emojis_display}"
             response_lines.append(line)
 
-        embed = discord.Embed(
-            title="🏆 Emoji Leaderboard",
-            description="\n\n".join(response_lines),
-            color=discord.Color.gold(),
-        )
-        embed.set_footer(text="Tracking all emoji usage across chat and reactions!")
-
-        await ctx.send(embed=embed)
+        for start in range(0, len(response_lines), 10):
+            embed = discord.Embed(
+                title="🏆 Emoji Leaderboard",
+                description="\n\n".join(response_lines[start:start + 10]),
+                color=discord.Color.gold(),
+            )
+            embed.set_footer(text="Tracking all emoji usage across chat and reactions!")
+            await ctx.send(embed=embed)
 
 
 async def setup(bot):
@@ -188,16 +181,6 @@ async def setup(bot):
 
 
 def extract_emojis(text):
-    found = []
-
-    # 1. Find unicode emojis
-    for character in text:
-        if emoji.is_emoji(character):
-            found.append(character)
-
-    # 2. Find custom emojis
-    custom_matches = CUSTOM_EMOJI_REGEX.findall(text)
-    for match in custom_matches:
-        found.append(match)
-
+    found = [item["emoji"] for item in emoji.emoji_list(text)]
+    found.extend(CUSTOM_EMOJI_REGEX.findall(text))
     return found

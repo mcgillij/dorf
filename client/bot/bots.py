@@ -18,6 +18,7 @@ from bot.voice_session import RoomPlayback, VoiceSession, voice_watchdog
 
 from bot.workers.process_response_worker import (
     pet_tts_task,
+    process_pet_check_queue,
     process_derf_response_queue,
     process_nic_response_queue,
 )
@@ -36,11 +37,10 @@ from bot.workers.voice_control_worker import monitor_voice_control_queue
 from bot.constants import (
     WORKSPACE,
     NIC_WORKSPACE,
-    SESSION_ID,
-    NIC_SESSION_ID,
     FILTERED_RESPONSES,
 )
-from bot.config import AUTH_TOKEN
+from bot.config import AUTH_TOKEN, AvatarState
+from bot.statemanager import avatar_activity
 
 logger = logging.getLogger(__name__)
 
@@ -189,9 +189,7 @@ class BaseBot(commands.Bot):
         logger.info(f"{self.name} is ready.")
 
     async def on_command_error(self, ctx, error):
-        """Global handler: 55 commands used to leak tracebacks to the log
-        with zero user-visible feedback. Per-command handlers still get the
-        error first (re-raised ones land here)."""
+        """Report command failures once for both bots."""
         if isinstance(error, commands.CommandNotFound):
             return  # prefix typos are noise, not errors
         if isinstance(error, commands.CommandOnCooldown):
@@ -227,27 +225,12 @@ class BaseBot(commands.Bot):
 async def derf(ctx, *, message: str):
     started_at_us = voice_time_us()
     logger.info("in derf")
-    if ctx.bot.statemanager:
-        await asyncio.to_thread(ctx.bot.statemanager.update_state_thinking)
     if filter_message(message):
         await ctx.send(choice(FILTERED_RESPONSES))
         return
-    uid = await queue_derf_message_processing(ctx, message)
-    if ctx.bot.statemanager:
-        await asyncio.to_thread(ctx.bot.statemanager.update_state_talking)
-    await process_derf_response(ctx, uid, started_at_us)
-    if ctx.bot.statemanager:
-        await asyncio.to_thread(ctx.bot.statemanager.update_state_idle)
-
-
-@derf.error
-async def derf_error(ctx, error):
-    # Cooldown hits are user noise, not bugs; everything else re-raises
-    # so the normal error handling is untouched.
-    if isinstance(error, commands.CommandOnCooldown):
-        await ctx.send(f"Slow down — try again in {error.retry_after:.0f}s")
-        return
-    raise error
+    async with avatar_activity(ctx.bot, AvatarState.THINKING):
+        uid = await queue_derf_message_processing(ctx, message)
+        await process_derf_response(ctx, uid, started_at_us)
 
 
 @commands.command()
@@ -258,19 +241,11 @@ async def nic(ctx, *, message: str):
     await process_nic_response(ctx, uid, started_at_us)
 
 
-@nic.error
-async def nic_error(ctx, error):
-    if isinstance(error, commands.CommandOnCooldown):
-        await ctx.send(f"Slow down — try again in {error.retry_after:.0f}s")
-        return
-    raise error
-
-
 class NicBot(BaseBot):
     def __init__(self, *args, **kwargs):
         super().__init__(name="nic_bot", prefix="#", persona="nic", *args, **kwargs)
         self.add_command(nic)
-        self.llm = LLMClient(AUTH_TOKEN, NIC_WORKSPACE, NIC_SESSION_ID)
+        self.llm = LLMClient(AUTH_TOKEN, NIC_WORKSPACE)
 
     async def on_ready(self):
         await super().on_ready()
@@ -309,7 +284,7 @@ class DerfBot(BaseBot):
         super().__init__(name="derfbot", prefix="!", persona="derf", *args, **kwargs)
         logger.info("attaching derf command")
         self.add_command(derf)
-        self.llm = LLMClient(AUTH_TOKEN, WORKSPACE, SESSION_ID)
+        self.llm = LLMClient(AUTH_TOKEN, WORKSPACE)
 
     async def on_ready(self):
         await super().on_ready()
@@ -342,6 +317,7 @@ class DerfBot(BaseBot):
                     ("derf_playback", playback_derf_task),
                     ("derf_response_worker", process_derf_response_queue),
                     ("pet_tts_worker", pet_tts_task),
+                    ("pet_checks", process_pet_check_queue),
                     ("derf_summarizer", process_derf_summarizer_queue),
                     ("derf_response_monitor", monitor_derf_response_queue),
                     ("derf_voice_control", monitor_voice_control_queue),

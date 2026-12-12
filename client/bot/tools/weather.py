@@ -62,7 +62,7 @@ def get_current_weather(location: str = "") -> str:
         try:
             data = asyncio.run(_fetch_json(url))
         except Exception as exc:
-            logger.warning("weather lookup failed for %s: %s", label, exc)
+            logger.warning("weather.lookup_failed error=%s", type(exc).__name__)
             return f"Weather lookup failed for {label}: {exc}"
         if not data.get("current_condition"):
             return f"Weather lookup failed: no data for {label}"

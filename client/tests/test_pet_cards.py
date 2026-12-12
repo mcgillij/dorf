@@ -22,3 +22,30 @@ def test_gpu_card_preserves_readings_and_marks_unreachable_hosts(monkeypatch):
     _, card = asyncio.run(pet_cards.gpu_load())
     assert card["rows"][0]["attention"] and card["rows"][0]["label"] == "remote"
     assert card["rows"][1]["detail"] == "Test GPU: 4% util"
+
+
+def test_bad_gpu_numbers_do_not_discard_other_hosts(monkeypatch):
+    from bot.tools import gpu_status
+
+    hosts = ["one", "bad", "two"]
+
+    def query(host, args):
+        if host != "bad":
+            return f"GPU {host}, 10, 100, 200, 50"
+        return (
+            "GPU[0] : Temperature (C) gpu: 45.0\n"
+            "GPU[0] : VRAM Total Used Memory (B): not-a-number\n"
+            "GPU[0] : VRAM Total Memory (B): 21474836480\n"
+        )
+
+    monkeypatch.setattr(pet_cards.remote, "resolve_hosts", lambda: hosts)
+    monkeypatch.setattr(pet_cards.remote, "run_remote", query)
+    report = gpu_status.collect_gpu_status(hosts).splitlines()
+    assert [line.split(":")[0] for line in report] == hosts
+    assert "10% load" in report[0] and "10% load" in report[2]
+    assert report[1] == "bad: GPU reading unavailable"
+
+    summary, card = asyncio.run(pet_cards.gpu_load())
+    assert summary == "Readings from 2 GPUs."
+    assert [row["label"] for row in card["rows"]] == ["bad", "one", "two"]
+    assert [row["attention"] for row in card["rows"]] == [True, False, False]

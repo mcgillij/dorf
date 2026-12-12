@@ -6,6 +6,8 @@ import java.io.InterruptedIOException
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URI
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 
@@ -30,6 +32,7 @@ internal class ApiCall {
     @Volatile var cancelled = false
         private set
     private var connection: HttpURLConnection? = null
+    private val stopped = CountDownLatch(1)
 
     @Synchronized
     fun start(connection: HttpURLConnection) {
@@ -46,16 +49,28 @@ internal class ApiCall {
     @Synchronized
     fun cancel() {
         cancelled = true
+        interrupt()
+    }
+
+    // A timeout should finish the UI's wait normally, unlike a user cancellation.
+    @Synchronized
+    fun interrupt() {
+        stopped.countDown()
         connection?.disconnect()
     }
 
+    fun waitForRetry(nanos: Long) {
+        stopped.await(nanos, TimeUnit.NANOSECONDS)
+        checkActive()
+    }
+
     fun checkActive() {
-        if (cancelled || Thread.currentThread().isInterrupted) throw InterruptedIOException()
+        if (stopped.count == 0L || Thread.currentThread().isInterrupted) throw InterruptedIOException()
     }
 }
 
 internal class DorfApi(
-    private val server: Server,
+    internal val server: Server,
     private val openConnection: (URI) -> HttpURLConnection = {
         it.toURL().openConnection() as HttpURLConnection
     },
@@ -69,6 +84,7 @@ internal class DorfApi(
     fun requestStage(call: ApiCall, id: String): String = json(call, "/api/pet/requests/$id").optString("stage")
 
     fun advanceRequest(call: ApiCall, request: PendingRequest): RequestProgress {
+        if (request.serverUrl != server.url) throw ApiFailure("Confirm the server before retrying.", false)
         if (request.expiresNow()) throw ApiFailure("The retry window expired. Choose Ask again.", false)
 
         val id = request.id
@@ -100,12 +116,31 @@ internal class DorfApi(
     }
 
     /** Poll until the WAV is ready, then stream it into the private cache. */
-    fun fetchSpeech(call: ApiCall, id: String, destination: File, onDemand: Boolean = false): Boolean {
+    fun fetchSpeech(
+        call: ApiCall, id: String, destination: File,
+        onDemand: Boolean = false, budgetMs: Long = 30_000,
+    ): Boolean {
         require(id.matches(REQUEST_ID))
-        if (onDemand) json(call, "/api/pet/requests/$id/speech", JSONObject())
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        if (budgetMs <= 0) return false
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMs)
+        val timeout = deadlines.schedule({ call.interrupt() }, budgetMs, TimeUnit.MILLISECONDS)
+        try {
+            if (onDemand) json(call, "/api/pet/requests/$id/speech", JSONObject(), remainingMs(deadline, 10_000))
+            return pollSpeech(call, id, destination, deadline)
+        } catch (e: IOException) {
+            if (call.cancelled || deadline - System.nanoTime() > 0) throw e
+            return false
+        } finally {
+            timeout.cancel(false)
+        }
+    }
+
+    private fun remainingMs(deadline: Long, max: Int): Int =
+        TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceIn(1, max.toLong()).toInt()
+
+    private fun pollSpeech(call: ApiCall, id: String, destination: File, deadline: Long): Boolean {
         while (deadline - System.nanoTime() > 0) {
-            val outcome = request(call, "/api/tts/$id") { connection ->
+            val outcome = request(call, "/api/tts/$id", remainingMs(deadline, 5_000)) { connection ->
                 when (val status = connection.responseCode) {
                     200 -> {
                         connection.inputStream.use { input ->
@@ -129,8 +164,7 @@ internal class DorfApi(
                 }
             }
             if (outcome != PENDING) return outcome == DONE
-            call.checkActive()
-            Thread.sleep(1_250)
+            call.waitForRetry(minOf(TimeUnit.MILLISECONDS.toNanos(1_250), deadline - System.nanoTime()))
         }
         return false
     }
@@ -139,7 +173,20 @@ internal class DorfApi(
         // RIFF stores the number of remaining bytes after its eight-byte prefix in little endian.
         if (wav.length() <= 44 || wav.readInt() != 0x52494646) return@use false // RIFF
         val riffSize = Integer.reverseBytes(wav.readInt()).toLong() and 0xffffffffL
-        wav.readInt() == 0x57415645 && riffSize + 8 in 45..wav.length() // WAVE
+        val end = riffSize + 8
+        if (wav.readInt() != 0x57415645 || end !in 45..wav.length()) return@use false // WAVE
+        // Metadata chunks are allowed between fmt and data. Odd chunks have one pad byte.
+        var hasFormat = false
+        while (wav.filePointer + 8 <= end) {
+            val kind = wav.readInt()
+            val size = Integer.reverseBytes(wav.readInt()).toLong() and 0xffffffffL
+            val next = wav.filePointer + size
+            if (next > end) return@use false
+            if (kind == 0x666d7420 && size >= 16) hasFormat = true // fmt
+            if (kind == 0x64617461 && size > 0 && hasFormat) return@use true // data
+            wav.seek(next + size % 2)
+        }
+        false
     }
 
     private fun json(
@@ -178,7 +225,7 @@ internal class DorfApi(
         val connection = openConnection(URI(server.url + path))
         try {
             call.start(connection)
-            connection.connectTimeout = 5_000
+            connection.connectTimeout = minOf(5_000, timeout)
             connection.readTimeout = timeout
             connection.instanceFollowRedirects = false
             connection.useCaches = false
@@ -192,6 +239,7 @@ internal class DorfApi(
         401 -> ApiFailure("Sign in to Tailscale and check the full Dorf server URL in Connection (HTTP 401).", false)
         403 -> ApiFailure("Access denied (HTTP 403). Check that the server allows your Tailscale account.", false)
         409 -> ApiFailure("The server rejected the request key. Choose Ask again.", false)
+        429 -> ApiFailure("Audio is cooling down. Try Replay in 15 seconds.")
         503 -> ApiFailure("The pet API or its queue is unavailable. Check the server.")
         504 -> ApiFailure("The server timed out. Retry to recover this request.")
         in 300..499 -> ApiFailure("The server rejected the request (HTTP $status).", false)
@@ -199,6 +247,7 @@ internal class DorfApi(
     }
 
     companion object {
+        private val deadlines = Executors.newSingleThreadScheduledExecutor()
         val REQUEST_ID = Regex("[A-Za-z0-9_-]{1,128}")
         private const val PENDING = 0
         private const val DONE = 1

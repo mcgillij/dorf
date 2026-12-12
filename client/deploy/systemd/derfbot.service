@@ -11,9 +11,9 @@ Description=derf Discord bot (poetry venv, client stack)
 After=network-online.target
 
 [Service]
-WorkingDirectory=/home/j/dorf/client
+WorkingDirectory={root}/client
 # poetry shim, not the hashed venv path (breaks on any re-lock).
-ExecStart=/home/j/.pyenv/shims/poetry run python derfbot.py
+ExecStart={poetry} run python derfbot.py
 NoNewPrivileges=true
 Restart=on-failure
 RestartSec=5

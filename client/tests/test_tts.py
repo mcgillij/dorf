@@ -57,7 +57,7 @@ class _FakeRedis:
         _, result, ttl, audio = arguments[count:]
         assert ttl > 0
         self._data[result_key] = result
-        if marker != result_key:
+        if marker != result_key and not marker.startswith("pet_tts_requested:"):
             self._data[marker] = "1"
         if destination:
             self.audio_jobs.append(audio)
@@ -304,7 +304,7 @@ def test_mobile_checks_and_context_skip_automatic_audio(monkeypatch):
     redis = _FakeRedis()
     redis.set = AsyncMock()
     queue = worker.SpeechQueue(redis, "response_queue", "text_response")
-    job = {"unique_id": "gpu", "message": "GPU load", "source": "android"}
+    job = {"unique_id": "gpu", "message": "GPU load", "source": "android", "allow_diagnostics": True}
     asyncio.run(worker._answer_request(queue, json.dumps(job), "response", bot))
     assert redis.set.await_args.args == ("pet_stage:gpu", "checking_gpu")
     assert json.loads(redis.get("pet_result:gpu")) == {"response": "One GPU", "card": card, "speech_on_demand": True}
@@ -314,3 +314,36 @@ def test_mobile_checks_and_context_skip_automatic_audio(monkeypatch):
     assert "56°C" in bot.llm.get_response.await_args.args[0]
     assert follow["message"] in bot.llm.get_response.await_args.args[0]
     assert redis.audio_jobs == []
+
+
+@pytest.mark.parametrize("context", [
+    {}, ["not a mapping"], {"question": "missing answer"},
+    {"question": 1, "answer": "invalid"},
+    {"question": "q", "answer": "x" * 4001},
+    {"question": "x" * 1001, "answer": "a"},
+])
+def test_invalid_mobile_context_does_not_block_next_job(context):
+    worker = _worker_mod()
+    redis = _FakeRedis()
+    redis.set = AsyncMock()
+    queue = worker.SpeechQueue(redis, "response_queue", "text_response")
+    queue.settle = AsyncMock()
+    bot = _bot_stub("next reply")
+    invalid = json.dumps({"unique_id": "bad", "source": "android", "message": "hi", "context": context})
+    valid = json.dumps({"unique_id": "good", "message": "hi"})
+
+    async def scenario():
+        await worker._answer_request(queue, invalid, "response", bot)
+        await worker._answer_request(queue, valid, "response", bot)
+
+    asyncio.run(scenario())
+    redis.set.assert_awaited_once()
+    key, result = redis.set.await_args.args
+    assert key == "pet_result:bad" and json.loads(result)["response"] == ""
+    assert redis.set.await_args.kwargs == {"nx": True, "ex": 3600}
+    queue.settle.assert_awaited_once()
+    raw, destination, record = queue.settle.await_args.args
+    assert raw == invalid and destination == worker.VOICE_RESPONSE_DEAD_QUEUE
+    assert json.loads(record)["dead_reason"] == "invalid_job"
+    assert queue.settle.await_args.kwargs["limit"] == 200
+    assert redis.get("response:good") == "next reply"

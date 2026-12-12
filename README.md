@@ -83,7 +83,14 @@ credentials, set dummy values before running the suite.
 (cd api && poetry check --lock && poetry run python -m pytest tests/ -q)
 godot --headless --path . --import
 godot --headless --path . --quit-after 5
+python3 tests/test_desktop_pet.py
 ```
 
-The Python tests and headless Godot smoke test require no Discord, GPU, or
-Redis service.
+The desktop regression runs a local HTTP stub and takes about 35 seconds.
+For the real Redis script checks, run `poetry run bash ../scripts/run-redis-tests.sh`
+once from `client/` with the same dummy variables and once from `api/`.
+Each run starts a disposable Docker container on a random loopback port
+and stops it on exit. The ordinary pytest runs skip these checks.
+
+See the [Android checks](android-app/README.md#checks-without-a-device) and
+the [review plan](docs/review-plan.md) for test results and rollout details.
