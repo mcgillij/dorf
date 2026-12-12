@@ -51,6 +51,19 @@ def test_manual_start_archives_expired_scores_before_timer(war):
     assert "9" in channel.send.await_args.args[0]
 
 
+def test_scoring_uses_event_time_and_excludes_the_deadline(war):
+    cog, _, db = war
+    started = datetime.fromisoformat(db.execute("SELECT started_at FROM war_state").fetchone()[0])
+    deadline = started + timedelta(weeks=1)
+    cog._score(77, ["🐺"], deadline - timedelta(seconds=1))
+    cog._score(77, ["🐺"], deadline)
+    cog._score(77, ["🐺"], started - timedelta(seconds=1))
+    assert db.execute("SELECT usage_count FROM faction_scores").fetchone() == (10,)
+    cog._advance_war(start=True)
+    cog._score(77, ["🐺"], deadline - timedelta(seconds=1))
+    assert db.execute("SELECT COUNT(*) FROM faction_scores").fetchone() == (0,)
+
+
 def test_slow_discord_send_cannot_erase_new_war(war):
     cog, channel, db = war
 

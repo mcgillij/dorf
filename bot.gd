@@ -6,7 +6,6 @@ extends Control
 @export var state_http: AwaitableHTTPRequest
 
 @onready var dorf: AnimatedSprite2D = %dorf
-@onready var timer: Timer = $Timer
 @onready var prompt_window = $TextInputWindow
 
 var window_out := false
@@ -64,8 +63,6 @@ func _ready() -> void:
 	add_child(_tts_http)
 	connect_signals()
 	_update_audio_controls()
-	$Timer.timeout.connect(back_to_idle)
-	$Timer.start()
 
 func _wait_http_ready(node: AwaitableHTTPRequest, timeout_s := 2.0) -> bool:
 	# The addon rejects overlapping requests on the same node (ERR_BUSY);
@@ -119,9 +116,6 @@ func _process(delta: float) -> void:
 		time_accumulator = 0.0
 		_poll_state()
 
-func back_to_idle():
-	state_machine("idle")
-
 func connect_signals() -> void:
 	EventBus.input_window_send.connect(_on_input_window_send)
 	EventBus.input_window_retry.connect(_on_input_window_retry)
@@ -142,7 +136,6 @@ func _show_send_error(message: String, retryable: bool) -> void:
 		_request_key = ""
 	prompt_window.show_error(message, retryable)
 	_update_audio_controls()
-	timer.start()
 
 func _on_input_window_send(query: String) -> void:
 	if _request_in_progress or query.strip_edges().is_empty():
@@ -200,7 +193,6 @@ func _run_prompt_request() -> void:
 	_answer_audio_id = _response_id
 	prompt_window.show_response(reply["response"])
 	_fetch_and_play_tts(_answer_audio_id, _tts_fetch_seq)
-	timer.start()
 
 func _show_http_failure(result: HTTPResult) -> void:
 	if not result.success():

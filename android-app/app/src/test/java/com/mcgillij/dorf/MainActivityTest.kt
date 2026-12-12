@@ -205,6 +205,34 @@ class MainActivityTest {
     }
 
     @Test
+    fun `access denial keeps an acknowledged request available for manual retry`() {
+        MockWebServer().use { api ->
+            val endpoint = Server(api.url("/").toString().trimEnd('/'))
+            val store = PetStore(RuntimeEnvironment.getApplication())
+            store.saveServer(endpoint)
+            store.muted = true
+            api.enqueue(MockResponse().setBody("""{"unique_id":"keep"}"""))
+            api.enqueue(MockResponse().setResponseCode(403))
+            api.enqueue(MockResponse().setBody("""{"response":"Recovered"}"""))
+            Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+                val activity = controller.setup().get()
+                shadowOf(Looper.getMainLooper()).idle()
+                ReflectionHelpers.setField(activity, "server", endpoint)
+                activity.findViewById<EditText>(R.id.prompt).setText("Question")
+                val send = activity.findViewById<Button>(R.id.send)
+                send.performClick()
+                awaitUi { store.pending()?.canRetry == true && send.text == activity.getString(R.string.check_reply) }
+                assertEquals("keep", store.pending()?.id)
+                send.performClick()
+                awaitUi { store.answer()?.text == "Recovered" }
+                val requests = List(3) { api.takeRequest(1, TimeUnit.SECONDS)!! }
+                assertEquals(listOf("/api/process_query", "/api/fetch_response", "/api/fetch_response"), requests.map { it.path })
+                assertEquals(requests[1].body.readUtf8(), requests[2].body.readUtf8())
+            }
+        }
+    }
+
+    @Test
     fun `a measured row follows up from local history after restart`() {
         val context: Context = RuntimeEnvironment.getApplication()
         val store = PetStore(context)

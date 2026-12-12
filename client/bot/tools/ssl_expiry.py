@@ -99,9 +99,11 @@ def collect_ssl_expiry(targets: List[str]) -> str:
 
 
 def get_ssl_expiry(hosts: str = "") -> str:
-    """Get how many days are left on the TLS/SSL certificates of dorf's public services. Optionally pass one hostname (or host:port) to check just that one."""
+    """Get certificate expiry for configured SSL_HOSTS. Pass a configured host or host:port to narrow the check."""
     targets = remote.parse_host_param(hosts) or list(SSL_HOSTS)
     if not targets:
         return "No certificate targets configured. Set SSL_HOSTS in the bot's .env."
+    if any(target not in SSL_HOSTS for target in targets):
+        return "Choose a certificate target configured in SSL_HOSTS."
     key = f"ssl_expiry:cache:{','.join(targets)}"
     return remote.cached(key, SSL_CACHE_TTL, lambda: collect_ssl_expiry(targets))

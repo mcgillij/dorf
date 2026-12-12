@@ -61,7 +61,6 @@ class Metrics(GuildCog):
         self.ensure_tables()
         self.aggregate_metrics.start()
         self.user_cache = {}
-        self.channel_cache = {}
 
     def ensure_tables(self):
         with closing(open_db(METRICS_DB)) as conn, conn:
@@ -270,7 +269,11 @@ class Metrics(GuildCog):
 
     @commands.command(name="channel_breakdown")
     async def channel_breakdown(self, ctx):
-        """Show the channel breakdown graph"""
+        """DM a breakdown of channels you can read."""
+        visible = {
+            channel.id: channel.name for channel in ctx.guild.channels
+            if channel.permissions_for(ctx.author).view_channel
+        }
         with closing(open_db(METRICS_DB)) as conn:
             df = pd.read_sql_query(
                 """
@@ -281,6 +284,7 @@ class Metrics(GuildCog):
                 conn,
                 params=(ctx.guild.id,),
             )
+        df = df[df["channel_id"].isin(visible)]
         if df.empty:
             await ctx.send("No activity recorded for this report yet.")
             return
@@ -298,30 +302,15 @@ class Metrics(GuildCog):
         # Pivot for plotting
         pivot = df.pivot(index="channel_id", columns="type", values="count").fillna(0)
 
-        # Replace IDs with names using cache
-        display_names = []
-        for cid in pivot.index:
-            if cid in self.channel_cache:
-                name = self.channel_cache[cid]
-            else:
-                channel = self.bot.get_channel(cid)
-                if channel is None:
-                    try:
-                        channel = await self.bot.fetch_channel(cid)
-                    except (discord.NotFound, discord.HTTPException):
-                        channel = None
-                name = channel.name if channel else f"Unknown ({cid})"
-                if len(self.channel_cache) > 500:
-                    self.channel_cache.clear()
-                self.channel_cache[cid] = name
-            display_names.append(name)
-
-        pivot.index = display_names
+        pivot.index = [visible[cid] for cid in pivot.index]
 
         file = await self.create_plot_and_send(
             ctx, pivot, "Top Channels by Type", "Channel", "Count"
         )
-        await ctx.send(file=file)
+        try:
+            await ctx.author.send(file=file)
+        except discord.Forbidden:
+            await ctx.send("Enable direct messages to receive your channel breakdown.")
 
     @commands.command(name="command_usage")
     async def command_usage(self, ctx):

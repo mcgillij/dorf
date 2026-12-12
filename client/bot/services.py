@@ -10,8 +10,7 @@ logger = logging.getLogger(__name__)
 
 
 def owner_only():
-    """Restrict a command to the configured owner (OWNER_DISCORD_ID).
-    Left open when no owner is configured."""
+    """Require the Discord user named in OWNER_DISCORD_ID."""
 
     async def predicate(ctx):
         return discord_diagnostics_allowed(ctx.author.id)

@@ -5,6 +5,8 @@ import os
 import time
 from hashlib import sha256
 
+import discord
+
 from bot.utilities import (
     generate_unique_id,
     poll_redis_for_key_with_timeout,
@@ -12,7 +14,7 @@ from bot.utilities import (
     postprocess_mentions,
 )
 from bot.redis_client import redis_client
-from bot.config import discord_diagnostics_allowed
+from bot.config import CHAT_CHANNEL_ID, discord_diagnostics_allowed
 from bot.pipelines.unified import RequestContext, deliver_existing_response
 from bot.voice_jobs import SpeechRequest
 from bot.constants import (
@@ -30,6 +32,13 @@ logger = logging.getLogger(__name__)
 
 # How long a text command waits for the response worker before giving up.
 RESPONSE_WAIT_MAX_S = float(os.getenv("RESPONSE_WAIT_MAX_S", "120"))
+_QUEUE_LIMIT = 8  # Keep response_queue in sync with api/main.py.
+_ENQUEUE_RESPONSE = """
+if redis.call('LLEN', KEYS[1]) >= tonumber(ARGV[1]) then return 0 end
+redis.call('SET', KEYS[2], ARGV[2], 'EX', 3600)
+redis.call('LPUSH', KEYS[1], ARGV[3])
+return 1
+"""
 
 
 # Generalized function to queue message processing
@@ -44,25 +53,22 @@ async def queue_message_processing(ctx, message: str, queue_name: str):
     channel = getattr(getattr(ctx, "channel", None), "id", None)
     scope = f"{queue_name}:{guild}:{channel}:{ctx.author.id}"
     session = sha256(scope.encode()).hexdigest() if channel else None
-    # Store mention map in Redis
     mention_map_key = f"mention_map:{unique_id}"
-    await asyncio.to_thread(
-        redis_client.set, mention_map_key, json.dumps(mention_map), ex=3600
-    )  # 1 hour TTL
     queued = time.time()
-    await asyncio.to_thread(
-        redis_client.lpush,
-        queue_name,
+    admitted = await asyncio.to_thread(
+        redis_client.eval, _ENQUEUE_RESPONSE, 2, queue_name, mention_map_key,
+        _QUEUE_LIMIT, json.dumps(mention_map),
         json.dumps({
             "unique_id": unique_id,
             "message": message,
             "queued_at": queued,
             "deadline": queued + RESPONSE_WAIT_MAX_S,
             "discord_session": session,
+            "discord_author_id": ctx.author.id,
             "allow_diagnostics": discord_diagnostics_allowed(ctx.author.id),
         }),
     )
-    return unique_id
+    return unique_id if admitted else None
 
 
 # Wrappers for specific queues
@@ -111,9 +117,13 @@ async def process_response(
         response = await postprocess_mentions(ctx, response, mention_map)
     session = ctx.bot.voice_session
     speech = None
-    # The text channel stays in RequestContext. Speech uses the configured room.
-    if getattr(ctx.guild, "id", None) == session.room.guild_id and session.has_listeners(session.room):
-        speech = SpeechRequest(session.room, ctx.bot.persona, str(unique_id), started_at_us)
+    if (
+        isinstance(ctx.channel, discord.TextChannel)
+        and ctx.channel.id == CHAT_CHANNEL_ID
+        and getattr(ctx.guild, "id", None) == session.room.guild_id
+        and session.can_relay_text(session.room, ctx.channel.id)
+    ):
+        speech = SpeechRequest(session.room, ctx.bot.persona, str(unique_id), started_at_us, text_channel_id=ctx.channel.id)
     await deliver_existing_response(
         send=ctx.send,
         response_text=response,

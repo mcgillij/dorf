@@ -23,7 +23,7 @@ def _strip_ansi(text: str) -> str:
 
 
 def _logs_args(container: str, lines: int) -> list[str]:
-    return ["docker", "logs", "--tail", str(lines), container]
+    return ["docker", "logs", "--tail", str(lines), "--", container]
 
 
 def _read_logs(host: str, container: str, lines: int) -> str:
@@ -38,12 +38,17 @@ def get_container_logs(container: str, lines: int = 50, host: str = "") -> str:
     container = (container or "").strip()
     if not container:
         return "container name is required"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", container):
+        return "Use a Docker container name or ID."
     try:
         lines = min(max(int(lines), MIN_LINES), MAX_LINES)
     except (TypeError, ValueError):
         lines = 50
 
-    order = [host.strip()] if host.strip() else remote.resolve_hosts()
+    try:
+        order = remote.resolve_hosts([host.strip()] if host.strip() else None)
+    except ValueError as exc:
+        return str(exc)
     errors = []
     for target in order:
         try:

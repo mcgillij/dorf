@@ -16,6 +16,32 @@ def test_services_show_failures_first_and_keep_the_port(monkeypatch):
     assert card["rows"][0] == {"label": "host:9191/ready", "detail": "FAIL 503 (3ms)", "attention": True}
 
 
+def test_bad_configured_url_does_not_discard_other_readings(monkeypatch):
+    urls = ["http://[broken", "https://healthy.example/ready"]
+    monkeypatch.setattr(pet_cards, "SERVICE_URLS", urls)
+    monkeypatch.setattr(pet_cards, "probe_services", AsyncMock(return_value=[
+        (urls[0], "FAIL (InvalidURL)"), (urls[1], "OK 200 (3ms)"),
+    ]))
+    _, card = asyncio.run(pet_cards.service_health())
+    assert [row["label"] for row in card["rows"]] == ["Configured service 1", "healthy.example/ready"]
+    assert [row["attention"] for row in card["rows"]] == [True, False]
+
+
+def test_local_http_protocol_error_does_not_discard_other_readings(monkeypatch):
+    from http.client import BadStatusLine
+    from scripts import check_stack
+
+    def broken():
+        raise BadStatusLine("malformed response")
+
+    monkeypatch.setattr(pet_cards, "SERVICE_URLS", [])
+    monkeypatch.setattr(check_stack, "api_ready", broken)
+    monkeypatch.setattr(check_stack, "whisper_ready", lambda: True)
+    _, card = asyncio.run(pet_cards.service_health())
+    assert [row["attention"] for row in card["rows"]] == [True, False]
+    assert card["rows"][1]["label"] == "Whisper HTTP"
+
+
 def test_gpu_card_preserves_readings_and_marks_unreachable_hosts(monkeypatch):
     monkeypatch.setattr(pet_cards.remote, "resolve_hosts", lambda: ["local", "remote"])
     monkeypatch.setattr(pet_cards, "gpu_measurements", {"local": ["Test GPU: 4% util"], "remote": []}.get)

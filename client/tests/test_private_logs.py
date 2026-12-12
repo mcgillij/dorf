@@ -96,7 +96,8 @@ def test_image_reaction_errors_do_not_log_signed_url(monkeypatch, caplog):
             await cog.cog_unload()
 
     asyncio.run(scenario())
-    assert "image.reaction_failed error=OSError" in caplog.text
+    assert "image.job_failed request_id=123 error=OSError" in caplog.text
+    ctx.message.channel.send.assert_awaited_once_with("Image processing failed. Please try again.")
 
 
 def test_tool_messages_and_final_answer_are_returned_privately(monkeypatch, caplog):

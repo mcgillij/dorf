@@ -18,6 +18,22 @@ def api(monkeypatch):
     # .get returns bytes and str-valued keys (pet_tts wav paths) behave
     # differently than in prod.
     fake = FakeStrictRedis(decode_responses=True)
+    for queue in (main.RESPONSE_QUEUE, main.PET_CHECK_QUEUE):
+        fake.set(f"worker_ready:{queue}", "1")
+
+    def enqueue(script, count, retry, queue, stage, ready, digest, payload, uid, ttl, previous, limit):
+        # Contract tests observe the Redis handoff. The actual Lua runs in the integration suite.
+        assert script == main._QUEUE_IDEMPOTENT_QUERY and count == 4
+        if not fake.exists(ready):
+            return "offline"
+        if fake.llen(queue) >= int(limit):
+            return "busy"
+        if stage:
+            fake.set(stage, "queued", ex=ttl)
+        fake.lpush(queue, payload)
+        return uid
+
+    monkeypatch.setattr(fake, "eval", enqueue)
     monkeypatch.setattr(main, "redis_client", fake)
     monkeypatch.setattr(main, "DORF_API_TOKEN", None)
     monkeypatch.setattr(main, "DORF_TAILSCALE_LOGIN", "")
@@ -40,7 +56,7 @@ def test_pet_status_checks_token_and_queue_without_submitting(api, monkeypatch):
     assert client.get("/api/pet/status").status_code == 401
     headers = {"X-Dorf-Token": "test-pet-token"}
     assert client.get("/api/pet/status", headers=headers).json() == {"status": "ok"}
-    monkeypatch.setattr(fake, "ping", lambda: False)
+    fake.delete(f"worker_ready:{main.PET_CHECK_QUEUE}")
     assert client.get("/api/pet/status", headers=headers).status_code == 503
     assert fake.llen(main.RESPONSE_QUEUE) == 0
 
@@ -114,10 +130,10 @@ def test_process_query_uses_the_recorded_submission_id(api, monkeypatch):
 
     assert first.json() == again.json() == {"unique_id": "previous-id"}
     first_args, again_args = [call.args for call in operation.call_args_list]
-    assert first_args[1:5] == again_args[1:5]  # Redis keys and prompt digest are stable.
+    assert first_args[1:7] == again_args[1:7]  # Redis keys and prompt digest are stable.
     assert first_args[2:4] == ("pet_submission:picked-for-this-query", "response_queue")
-    assert json.loads(first_args[5])["message"] == "same"
-    assert first_args[7] == 3600
+    assert json.loads(first_args[7])["message"] == "same"
+    assert first_args[9] == 3600
 
 
 @pytest.mark.parametrize("key", ["", "spaces inside", "x" * 129])
@@ -204,6 +220,19 @@ def test_avatar_state(api):
     assert c.get("/api/avatar_state").json() == {"state": "talking"}
 
 
+def test_redis_read_failure_is_distinct_from_idle(api, monkeypatch):
+    client, fake = api
+    monkeypatch.setattr(fake, "get", Mock(side_effect=ConnectionError("offline")))
+    assert client.get("/api/avatar_state").status_code == 503
+
+
+def test_process_query_limits_prompt_and_body(api):
+    client, fake = api
+    assert client.post("/api/process_query", json={"query": "x" * 4001}).status_code == 422
+    assert client.post("/api/process_query", json={"query": "x" * main._MAX_QUERY_BODY_BYTES}).status_code == 413
+    assert fake.llen(main.RESPONSE_QUEUE) == 0
+
+
 def test_token_auth_rejects_missing_header(api, monkeypatch):
     monkeypatch.setattr(main, "DORF_API_TOKEN", "sekrit")
     c, _ = api
@@ -279,6 +308,16 @@ def test_tts_file_gone_404(api, tmp_path):
     resp = c.get("/api/tts/abc123")
     assert resp.status_code == 404
     assert resp.headers["X-Dorf-TTS-State"] == "unavailable"
+
+
+def test_corrupt_wav_is_unavailable(api, tmp_path):
+    client, fake = api
+    wav = tmp_path / "bad.wav"
+    wav.write_bytes(b"RIFF")
+    fake.set("pet_tts:bad", str(wav))
+    response = client.get("/api/tts/bad")
+    assert response.status_code == 404
+    assert response.headers["X-Dorf-TTS-State"] == "unavailable"
 
 
 def test_tts_requires_token(api, monkeypatch):

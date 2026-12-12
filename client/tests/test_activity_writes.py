@@ -2,6 +2,7 @@ import asyncio
 import sqlite3
 import time
 from contextlib import closing
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -19,10 +20,11 @@ def test_message_burst_keeps_event_loop_responsive_while_sqlite_is_locked(tmp_pa
     activity = metrics.Metrics(None)
     reactions = emoji.EmojiUsageCog(None)
     war = faction.FactionCog(None)
+    war._advance_war(start=True)
     levels = leveling.Leveling(None)
     messages = [
         SimpleNamespace(author=SimpleNamespace(id=7, bot=False), guild=SimpleNamespace(id=1),
-                        channel=SimpleNamespace(id=index), content="🐺🐺")
+                        channel=SimpleNamespace(id=index), content="🐺🐺", created_at=datetime.now(timezone.utc))
         for index in range(48)
     ]
 

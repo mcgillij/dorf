@@ -62,6 +62,9 @@ class PetApi(BaseHTTPRequestHandler):
             if len(self.server.polls) == 1:
                 time.sleep(12)
                 return
+            if len(self.server.polls) == 3:
+                self.reply({}, 503)
+                return
             self.reply({"state": "drawing"})
         elif self.path.startswith("/api/tts/"):
             name = self.path.split("/")[-1]

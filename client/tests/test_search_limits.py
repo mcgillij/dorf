@@ -59,3 +59,15 @@ def test_fresh_results_supersede_matching_cached_documents_and_survive_offline()
     context = builder.build_context_text(docs)
     assert 2000 < len(context) <= 12000
     assert context.count("Source:") == context.count("headline")
+
+
+def test_source_filter_is_only_added_when_configured(monkeypatch):
+    http = MagicMock()
+    http.__aenter__.return_value = http
+    response = http.get.return_value.__aenter__.return_value
+    response.status = 200
+    response.text = AsyncMock(return_value='{"results": []}')
+    monkeypatch.setattr(search.aiohttp, "ClientSession", Mock(return_value=http))
+    for source, expected in ((None, "cycling"), ("", "cycling"), ("example.org", "site:example.org cycling")):
+        asyncio.run(search.search_source(source, "cycling"))
+        assert http.get.call_args.kwargs["params"]["q"] == expected

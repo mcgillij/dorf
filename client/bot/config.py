@@ -86,12 +86,12 @@ GPU_CACHE_TTL = int(os.getenv("GPU_CACHE_TTL", "15"))
 FAILED_SERVICES_CACHE_TTL = int(os.getenv("FAILED_SERVICES_CACHE_TTL", "60"))
 # Discord user id allowed to run privileged commands (e.g. !services).
 # Empty disables the restriction.
-OWNER_DISCORD_ID = os.getenv("OWNER_DISCORD_ID", "")
+OWNER_DISCORD_ID = os.getenv("OWNER_DISCORD_ID", "").strip()
 
 
 def discord_diagnostics_allowed(author_id: int) -> bool:
     """Apply the same owner setting to direct and queued Discord commands."""
-    return not OWNER_DISCORD_ID or str(author_id) == OWNER_DISCORD_ID
+    return bool(OWNER_DISCORD_ID) and str(author_id) == OWNER_DISCORD_ID
 
 
 class AvatarState(Enum):

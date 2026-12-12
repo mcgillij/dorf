@@ -37,6 +37,7 @@ class SpeechRequest:
     trace_id: str
     started_at_us: int
     expires_at_us: int | None = None
+    text_channel_id: int | None = None
 
     def is_expired(self) -> bool:
         return self.expires_at_us is not None and voice_time_us() >= self.expires_at_us
@@ -49,6 +50,7 @@ class SpeechRequest:
             "trace_id": self.trace_id,
             "started_at_us": self.started_at_us,
             "expires_at_us": self.expires_at_us,
+            "text_channel_id": self.text_channel_id,
         }
 
     @classmethod
@@ -61,7 +63,14 @@ class SpeechRequest:
         expires_at_us = payload.get("expires_at_us")
         if expires_at_us is not None and not isinstance(expires_at_us, int):
             raise ValueError("Invalid speech expiry")
-        return cls(room, persona, payload["trace_id"], started_at_us, expires_at_us)
+        # Timestamped voice turns already carried an expiry. Older text relays
+        # carried neither an expiry nor the channel needed to check the audience.
+        if "text_channel_id" not in payload and started_at_us > 0 and expires_at_us is None:
+            expires_at_us = 0
+        text_channel_id = payload.get("text_channel_id")
+        if text_channel_id is not None and (type(text_channel_id) is not int or text_channel_id <= 0):
+            raise ValueError("Invalid speech source channel")
+        return cls(room, persona, payload["trace_id"], started_at_us, expires_at_us, text_channel_id)
 
 
 @dataclass(frozen=True)

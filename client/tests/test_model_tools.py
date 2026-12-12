@@ -42,14 +42,15 @@ def test_no_final_answer_is_a_model_failure(messages):
     processing.queue_derf_message_processing,
     processing.queue_nic_message_processing,
 ])
-@pytest.mark.parametrize("owner, allowed", [("12", True), ("34", False), ("", True)])
+@pytest.mark.parametrize("owner, allowed", [("12", True), ("34", False), ("", False)])
 def test_discord_routes_share_owner_policy(monkeypatch, enqueue, owner, allowed):
     monkeypatch.setattr(config, "OWNER_DISCORD_ID", owner)
     redis = Mock()
     monkeypatch.setattr(processing, "redis_client", redis)
     ctx = SimpleNamespace(author=SimpleNamespace(id=12))
     asyncio.run(enqueue(ctx, "show logs"))
-    queued = json.loads(redis.lpush.call_args.args[1])
+    queued = json.loads(redis.eval.call_args.args[-1])
+    assert queued["discord_author_id"] == 12
     assert queued["allow_diagnostics"] is allowed
     assert asyncio.run(services.ServicesCog.services.checks[0](ctx)) is allowed
 
@@ -58,13 +59,16 @@ def test_discord_routes_share_owner_policy(monkeypatch, enqueue, owner, allowed)
     ({}, False),
     ({"allow_diagnostics": "true"}, False),
     ({"allow_diagnostics": False}, False),
-    ({"allow_diagnostics": True}, True),
+    ({"allow_diagnostics": True}, False),
+    ({"allow_diagnostics": True, "discord_author_id": 12}, True),
+    ({"allow_diagnostics": True, "discord_author_id": 34}, False),
     ({"source": "godot"}, False),
     ({"source": "godot", "allow_diagnostics": True}, True),
     ({"source": "android"}, False),
     ({"source": "android", "allow_diagnostics": True}, True),
 ])
 def test_worker_gates_actual_model_tools(monkeypatch, fields, allowed):
+    monkeypatch.setattr(config, "OWNER_DISCORD_ID", "12")
     act = AsyncMock(return_value="done")
     monkeypatch.setattr(lms, "get_model", AsyncMock())
     monkeypatch.setattr(lms, "wrap_model_act", act)

@@ -6,10 +6,13 @@ import os
 import re
 import tempfile
 import time
+import uuid
+import wave
 from hashlib import sha256
 from pathlib import Path
 from stat import S_ISREG
 
+from bot.config import discord_diagnostics_allowed
 from bot.constants import (
     DERF_RESPONSE_KEY,
     DERF_RESPONSE_KEY_PREFIX,
@@ -35,6 +38,10 @@ PET_TTS_TTL_S = 600
 _PET_AUDIO_SWEEP_INTERVAL_S = 60
 _PET_AUDIO_GRACE_S = 60
 _RESPONSE_TTL_S = 3600
+_WORKER_READY_TTL_S = 15
+_CLEAR_READINESS = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end
+"""
 _JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _PUBLISH_RESULT = """
 if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
@@ -110,6 +117,8 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
     # Only the trusted Discord/API producers set this flag. Older jobs and
     # requests from the unauthenticated desktop mode get public tools only.
     allow_diagnostics = task.get("allow_diagnostics") is True
+    if "source" not in task:
+        allow_diagnostics = allow_diagnostics and discord_diagnostics_allowed(task.get("discord_author_id"))
     check = CHECKS.get(message.strip().casefold()) if mobile and allow_diagnostics and not context else None
     if mobile:
         await queue.redis.set(f"pet_stage:{unique_id}", check[0] if check else "working", ex=_RESPONSE_TTL_S)
@@ -184,14 +193,52 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
 async def process_response_queue(queue_name, response_key_prefix, bot):
     """Retain the request until its result and any pet audio job are published."""
     queue = SpeechQueue(async_redis_client, queue_name, "text_response")
-    while True:
+    heartbeat = asyncio.create_task(_publish_worker_readiness(queue))
+    try:
+        while True:
+            try:
+                raw, _ = await queue.receive()
+                if raw is not None:
+                    await _answer_request(queue, raw, response_key_prefix, bot)
+            except Exception:
+                logger.exception("response_worker.loop_error queue=%s", queue_name)
+                await asyncio.sleep(1)
+    finally:
+        heartbeat.cancel()
+        await asyncio.gather(heartbeat, return_exceptions=True)
+
+
+async def _publish_worker_readiness(queue):
+    key = f"worker_ready:{queue.name}"
+    owner = uuid.uuid4().hex
+    try:
+        while True:
+            try:
+                await queue.redis.set(key, owner, ex=_WORKER_READY_TTL_S)
+            except Exception:
+                logger.warning("response_worker.heartbeat_failed queue=%s", queue.name)
+            await asyncio.sleep(_WORKER_READY_TTL_S / 3)
+    finally:
         try:
-            raw, _ = await queue.receive()
-            if raw is not None:
-                await _answer_request(queue, raw, response_key_prefix, bot)
+            async with asyncio.timeout(1):
+                await queue.redis.eval(_CLEAR_READINESS, 1, key, owner)
         except Exception:
-            logger.exception("response_worker.loop_error queue=%s", queue_name)
-            await asyncio.sleep(1)
+            # The TTL clears the last heartbeat if Redis is unavailable during shutdown.
+            logger.warning("response_worker.heartbeat_cleanup_failed queue=%s", queue.name)
+
+
+def _valid_wav(path: Path) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        with wave.open(str(path)) as wav:
+            frames = wav.getnframes()
+            if not frames:
+                return False
+            wav.setpos(frames - 1)
+            return len(wav.readframes(1)) == wav.getsampwidth() * wav.getnchannels()
+    except (EOFError, OSError, wave.Error):
+        return False
 
 
 def _write_pet_wav(response, path):
@@ -200,6 +247,8 @@ def _write_pet_wav(response, path):
     with tempfile.TemporaryDirectory(dir=directory) as scratch:
         pending_path = os.path.join(scratch, "speech.wav")
         synthesize(response, TTS_VOICE, pending_path)
+        if not _valid_wav(Path(pending_path)):
+            raise ValueError("Synthesis produced an invalid WAV")
         os.replace(pending_path, path)
 
 
@@ -281,7 +330,7 @@ async def _serve_pet_tts(queue, raw):
     if response.strip() and time.time() < expires_at:
         path = _pet_audio_directory() / f"pet_{unique_id}.wav"
         try:
-            if not path.is_file():
+            if not await asyncio.to_thread(_valid_wav, path):
                 await asyncio.to_thread(_write_pet_wav, response, path)
             # A recovered WAV gets a full grace period after its new serving window.
             await asyncio.to_thread(os.utime, path, None)

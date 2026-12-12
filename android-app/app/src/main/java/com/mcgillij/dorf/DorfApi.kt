@@ -25,7 +25,9 @@ internal data class Server(val url: String) {
     }
 }
 
-internal class ApiFailure(message: String, val retryable: Boolean = true) : IOException(message)
+internal class ApiFailure(
+    message: String, val retryable: Boolean = true, val needsAccess: Boolean = false,
+) : IOException(message)
 
 /** Disconnect the current request when its screen or request is no longer active. */
 internal class ApiCall {
@@ -236,8 +238,8 @@ internal class DorfApi(
     }
 
     private fun failure(status: Int): ApiFailure = when (status) {
-        401 -> ApiFailure("Sign in to Tailscale and check the full Dorf server URL in Connection (HTTP 401).", false)
-        403 -> ApiFailure("Access denied (HTTP 403). Check that the server allows your Tailscale account.", false)
+        401 -> ApiFailure("Sign in to Tailscale and check the full Dorf server URL in Connection (HTTP 401).", false, needsAccess = true)
+        403 -> ApiFailure("Access denied (HTTP 403). Check that the server allows your Tailscale account.", false, needsAccess = true)
         409 -> ApiFailure("The server rejected the request key. Choose Ask again.", false)
         429 -> ApiFailure("Audio is cooling down. Try Replay in 15 seconds.")
         503 -> ApiFailure("The pet API or its queue is unavailable. Check the server.")

@@ -54,6 +54,13 @@ def test_manual_and_scheduled_use_same_source_and_topic(schedules):
     ).fetchone() == ("delivered", 1)
 
 
+def test_add_topic_allows_omitting_the_source(schedules):
+    agent, _, ctx, _ = schedules
+    asyncio.run(agent.add_topic.callback(agent, ctx, "cycling"))
+    asyncio.run(agent.news.callback(agent, ctx))
+    news.search_source.assert_awaited_once_with("", "cycling")
+
+
 def test_location_only_schedule_skips_search_and_model(schedules):
     agent, _, ctx, channel = schedules
     asyncio.run(agent.update_location.callback(agent, ctx, "Halifax", "Canada"))

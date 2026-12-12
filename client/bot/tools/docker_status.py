@@ -100,7 +100,7 @@ def collect_docker_status(hosts: List[str] | None = None) -> str:
 
 def get_docker_status(hosts: str = "") -> str:
     """Get the status of all docker containers on dorf's server and the remote servers (ryzen, ymir). Optionally pass one host name to only report on that host. Pass hosts='local' for only dorf's own server."""
-    return collect_docker_status(remote.parse_host_param(hosts))
+    return collect_docker_status(remote.resolve_hosts(remote.parse_host_param(hosts)))
 
 
 if __name__ == "__main__":

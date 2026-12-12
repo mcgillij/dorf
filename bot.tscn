@@ -67,7 +67,3 @@ scale = Vector2(0.25, 0.25)
 sprite_frames = SubResource("SpriteFrames_sibk1")
 animation = &"idle"
 script = ExtResource("7_evtps")
-
-[node name="Timer" type="Timer" parent="."]
-wait_time = 6.0
-one_shot = true

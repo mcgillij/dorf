@@ -252,7 +252,7 @@ class MainActivity : Activity() {
         answer = store.answer()
         reference = store.reference
         render()
-        pending?.takeIf { it.resume }?.let(::runRequest)
+        pending?.takeIf { it.resume }?.let { runRequest(it) }
     }
 
     override fun onStop() {
@@ -314,11 +314,11 @@ class MainActivity : Activity() {
     private fun sendNewPrompt() {
         val text = prompt.text.toString()
         if (text.isNotBlank()) {
-            submitFromScreen(PendingRequest(text, UUID.randomUUID().toString(), System.currentTimeMillis(), reference = reference, serverUrl = server?.url))
+            submitFromScreen(PendingRequest(text, UUID.randomUUID().toString(), System.currentTimeMillis(), reference = reference, serverUrl = server?.url), replace = true)
         }
     }
 
-    private fun submitFromScreen(request: PendingRequest) {
+    private fun submitFromScreen(request: PendingRequest, replace: Boolean = false) {
         if (requestCall != null) return
         val connection = server
         if (connection == null) {
@@ -343,7 +343,7 @@ class MainActivity : Activity() {
         audio.stop()
         getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(prompt.windowToken, 0)
         playWhenReady = !muted
-        runRequest(request)
+        runRequest(request, replace)
     }
 
     private var saving = false
@@ -369,20 +369,27 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun runRequest(request: PendingRequest) {
+    private fun runRequest(request: PendingRequest, replace: Boolean = false) {
         val connection = server ?: return
         if (requestCall != null || !request.retryable || request.serverUrl != connection.url) return
         setStatus(getString(if (request.id == null) R.string.sending else R.string.waiting))
-        persist({ store.savePending(request) }) { saved ->
+        persist({ store.savePending(request, replace) }) { saved ->
             if (saved) {
-                startNetwork(connection, request)
+                val current = store.pending()
+                if (current?.key == request.key && current.resume) startNetwork(connection, current)
+                else showRequestSaveFailure(request)
             } else {
-                if (pending?.key == request.key) pending = request.copy(resume = false)
-                playWhenReady = false
-                setStatus("Couldn’t save the request on this phone. Try again.")
-                render()
+                showRequestSaveFailure(request)
             }
         }
+    }
+
+    private fun showRequestSaveFailure(request: PendingRequest) {
+        val current = restoredPending()
+        pending = if (current?.key == request.key) current.copy(resume = false) else current
+        playWhenReady = false
+        setStatus("Couldn’t save the request on this phone. Try again.")
+        render()
     }
 
     private fun startNetwork(connection: Server, request: PendingRequest) {
@@ -400,8 +407,8 @@ class MainActivity : Activity() {
                         is RequestProgress.Completed -> {
                             val reply = progress.answer.copy(prompt = request.prompt)
                             flushDraft()
-                            persist({ store.saveAnswer(reply, request.reference) }) { saved ->
-                                receiveAnswer(reply, request.reference, saved)
+                            persist({ store.saveAnswer(reply, request) }) { saved ->
+                                receiveAnswer(reply, saved)
                             }
                         }
                     }
@@ -419,10 +426,11 @@ class MainActivity : Activity() {
         call.cancel()
         cancelStage()
         playWhenReady = false
-        persist({ store.savePending(paused) }) { saved ->
+        persist({ store.savePending(paused, replace = false) }) { saved ->
             if (!saved) {
                 setStatus(getString(R.string.pause_failed))
-                server?.let { startNetwork(it, request) }
+                pending = restoredPending()
+                render()
             } else {
                 pending = paused
                 setStatus(getString(R.string.waiting_paused))
@@ -433,34 +441,37 @@ class MainActivity : Activity() {
 
     private fun failRequest(request: PendingRequest, error: Throwable) {
         playWhenReady = false
-        val failed = request.copy(resume = false, retryable = (error as? ApiFailure)?.retryable ?: true)
-        persist({ store.savePending(failed) }) { saved ->
-            pending = failed
+        val failure = error as? ApiFailure
+        val retryable = failure == null || failure.retryable || (request.id != null && failure.needsAccess)
+        val failed = request.copy(resume = false, retryable = retryable)
+        persist({ store.savePending(failed, replace = false) }) { saved ->
+            pending = if (saved) failed else restoredPending()
             setStatus(if (saved) errorText(error) else "Couldn’t save this request’s status.")
             render()
         }
     }
 
-    private fun receiveAnswer(reply: Answer, submittedReference: ReplyReference?, saved: Boolean) {
+    private fun receiveAnswer(reply: Answer, saved: Boolean) {
         audioCall?.cancel()
         audioCall = null
         audio.stop()
         answer?.takeIf { it.id != reply.id }?.let { wav(it).delete() }
         answer = reply
-        pending = null
+        pending = restoredPending()
         setStatus(if (saved) "" else "This reply couldn’t be saved on this device.")
-        if (saved && reply.prompt == prompt.text.toString() && submittedReference == reference) {
-            reference = null
-            prompt.text.clear()
-        } else if (saved && reference != store.reference) {
-            // A new edit can arrive between the writer's snapshot and this callback.
-            store.reference = reference
+        if (saved && pending == null && !draftDirty && reply.prompt == prompt.text.toString()) {
+            reference = store.reference
+            if (store.draft.isEmpty()) {
+                prompt.text.clear()
+                main.removeCallbacks(writeDraft)
+                draftDirty = false
+            }
         }
         flushDraft()
         (fragmentManager.findFragmentByTag(ReplyHistoryDialog.LIST) as? ReplyHistoryDialog)
             ?.updateRows(store.recentReplies())
         render()
-        if (playWhenReady && !muted) playReply(reply)
+        if (playWhenReady && !muted && pending == null) playReply(reply)
     }
 
     private fun playReply(reply: Answer) {

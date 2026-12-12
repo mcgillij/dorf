@@ -4,6 +4,7 @@ import os
 import re
 import uuid
 import time
+import wave
 from hashlib import sha256
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from redis.retry import Retry
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
+from starlette.requests import ClientDisconnect
 
 # Load the api/.env that lives next to this file so the service is not
 # CWD-sensitive (running `uvicorn main:app` from the repo root previously
@@ -37,9 +39,12 @@ PET_CHECKS = {"gpu load", "service health"}
 RESPONSE_KEY_PREFIX = "response"
 PET_RESPONSE_KEY_PREFIX = "pet_response"
 _SUBMISSION_TTL_S = 3600
+_QUEUE_LIMIT = 8  # Keep response_queue in sync with client/bot/processing.py.
+_MAX_PROMPT_CHARS = 4000
+_MAX_QUERY_BODY_BYTES = 128 * 1024
 _IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _QUEUE_IDEMPOTENT_QUERY = """
-local previous = redis.call('GET', KEYS[1])
+local previous = ARGV[1] ~= '' and redis.call('GET', KEYS[1])
 if previous then
     local digest = string.sub(previous, 1, 64)
     local id = string.sub(previous, 65)
@@ -48,13 +53,15 @@ if previous then
     -- mobile submissions atomically wrote a stage key with the same TTL.
     if digest == ARGV[5] then
         local mobile = redis.call('EXISTS', 'pet_stage:' .. id, 'pet_result:' .. id) > 0
-        if mobile == (KEYS[3] ~= nil) then return id end
+        if mobile == (KEYS[3] ~= '') then return id end
     end
     return ''
 end
-if KEYS[3] then redis.call('SET', KEYS[3], 'queued', 'EX', ARGV[4]) end
+if redis.call('EXISTS', KEYS[4]) == 0 then return 'offline' end
+if redis.call('LLEN', KEYS[2]) >= tonumber(ARGV[6]) then return 'busy' end
+if KEYS[3] ~= '' then redis.call('SET', KEYS[3], 'queued', 'EX', ARGV[4]) end
 redis.call('LPUSH', KEYS[2], ARGV[2])
-redis.call('SET', KEYS[1], ARGV[1] .. ARGV[3], 'EX', ARGV[4])
+if ARGV[1] ~= '' then redis.call('SET', KEYS[1], ARGV[1] .. ARGV[3], 'EX', ARGV[4]) end
 return ARGV[3]
 """
 AVATAR_STATE_KEY = "avatar_state"
@@ -99,13 +106,12 @@ async def require_pet_access(request: Request) -> bool:
 async def avatar_state() -> dict:
     """Current avatar state for the Godot pet (written by the bot to Redis).
 
-    Falls back to "idle" when the key is missing (bot down / TTL expired) or
-    Redis is unreachable — the pet must never error on a failed read.
+    A missing key is idle. A failed read lets the pet keep its current state.
     """
     try:
         state = await asyncio.to_thread(redis_client.get, AVATAR_STATE_KEY)
-    except Exception:
-        state = None
+    except redis.exceptions.RedisError as exc:
+        raise HTTPException(status_code=503, detail="Avatar state unavailable") from exc
     return {"state": state if state else "idle"}
 
 
@@ -130,7 +136,11 @@ async def require_mobile_access(_: bool = Depends(require_pet_access)) -> None:
 @app.get("/api/pet/status")
 async def pet_status(_: None = Depends(require_mobile_access)) -> dict:
     """Check mobile credentials and queue readiness without submitting work."""
-    if not (await health())["redis"]:
+    try:
+        active = await asyncio.to_thread(redis_client.exists, f"worker_ready:{RESPONSE_QUEUE}", f"worker_ready:{PET_CHECK_QUEUE}")
+    except redis.exceptions.RedisError as exc:
+        raise HTTPException(status_code=503, detail="The request queue is unavailable") from exc
+    if active != 2:
         raise HTTPException(status_code=503, detail="The request queue is unavailable")
     return {"status": "ok"}
 
@@ -140,11 +150,38 @@ def generate_unique_id() -> str:
     return uuid.uuid4().hex
 
 
-@app.post("/api/process_query")
-async def process_query(query: dict, request: Request, authenticated: bool = Depends(require_pet_access)):
+@app.post(
+    "/api/process_query",
+    openapi_extra={"requestBody": {
+        "required": True,
+        "content": {"application/json": {"schema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string", "maxLength": _MAX_PROMPT_CHARS},
+                "client": {"type": "string", "examples": ["android", "godot"]},
+                "context": {"type": "object"},
+            },
+        }}},
+    }},
+)
+async def process_query(request: Request, authenticated: bool = Depends(require_pet_access)):
+    body = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > _MAX_QUERY_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Request body is too large")
+            body.extend(chunk)
+        query = json.loads(body)
+    except (ValueError, RecursionError, ClientDisconnect) as exc:
+        raise HTTPException(status_code=422, detail="Expected a JSON request object") from exc
+    if not isinstance(query, dict):
+        raise HTTPException(status_code=422, detail="Expected a JSON request object")
     text = query.get("query")
     if not isinstance(text, str) or not text.strip():
         raise HTTPException(status_code=422, detail="Missing 'query' string field")
+    if len(text) > _MAX_PROMPT_CHARS:
+        raise HTTPException(status_code=422, detail="Query exceeds 4000 characters")
     retry_key = request.headers.get("idempotency-key")
     if retry_key is not None and not _IDEMPOTENCY_KEY.fullmatch(retry_key):
         raise HTTPException(status_code=422, detail="Invalid Idempotency-Key")
@@ -168,29 +205,23 @@ async def process_query(query: dict, request: Request, authenticated: bool = Dep
     task.update(queued_at=queued, deadline=queued + 120)
     queue = PET_CHECK_QUEUE if mobile and not context and text.strip().casefold() in PET_CHECKS else RESPONSE_QUEUE
     payload = json.dumps(task)
-    stage_key = f"pet_stage:{unique_id}"
+    identity = [text, task["context"]] if context is not None else text
+    digest = legacy_digest = ""
+    if retry_key is not None:
+        digest = sha256(json.dumps([task["source"], identity]).encode("ascii")).hexdigest()
+        legacy_digest = sha256(json.dumps(identity).encode("ascii")).hexdigest()
     try:
-        if retry_key is None:
-            if mobile:
-                pipe = redis_client.pipeline()
-                pipe.set(stage_key, "queued", ex=_SUBMISSION_TTL_S)
-                pipe.lpush(queue, payload)
-                await asyncio.to_thread(pipe.execute)
-            else:
-                await asyncio.to_thread(redis_client.lpush, queue, payload)
-        else:
-            keys = [f"pet_submission:{retry_key}", queue]
-            if mobile:
-                keys.append(stage_key)
-            identity = [text, task["context"]] if context is not None else text
-            unique_id = await asyncio.to_thread(
-                redis_client.eval, _QUEUE_IDEMPOTENT_QUERY, len(keys), *keys,
-                sha256(json.dumps([task["source"], identity]).encode("ascii")).hexdigest(),
-                payload, unique_id, _SUBMISSION_TTL_S,
-                sha256(json.dumps(identity).encode("ascii")).hexdigest(),
-            )
-    except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError) as error:
+        unique_id = await asyncio.to_thread(
+            redis_client.eval, _QUEUE_IDEMPOTENT_QUERY, 4,
+            f"pet_submission:{retry_key}" if retry_key is not None else "", queue,
+            f"pet_stage:{unique_id}" if mobile else "", f"worker_ready:{queue}",
+            digest, payload, unique_id, _SUBMISSION_TTL_S, legacy_digest, _QUEUE_LIMIT,
+        )
+    except redis.exceptions.RedisError as error:
         raise HTTPException(status_code=503, detail="Request queue is unavailable") from error
+    if unique_id in ("offline", "busy"):
+        detail = "Request worker unavailable" if unique_id == "offline" else "Request queue is full"
+        raise HTTPException(status_code=503, detail=detail, headers={"Retry-After": "5"})
     if not unique_id:
         raise HTTPException(
             status_code=409, detail="Idempotency-Key already used for a different query"
@@ -244,6 +275,20 @@ return 1
 """
 
 
+def _valid_wav(path: Path) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        with wave.open(str(path)) as wav:
+            frames = wav.getnframes()
+            if not frames:
+                return False
+            wav.setpos(frames - 1)
+            return len(wav.readframes(1)) == wav.getsampwidth() * wav.getnchannels()
+    except (EOFError, OSError, wave.Error):
+        return False
+
+
 @app.post("/api/pet/requests/{request_id}/speech", status_code=202)
 async def request_speech(request_id: str, _: None = Depends(require_mobile_access)):
     if not _IDEMPOTENCY_KEY.fullmatch(request_id):
@@ -253,7 +298,7 @@ async def request_speech(request_id: str, _: None = Depends(require_mobile_acces
         marker = f"pet_tts_requested:{request_id}"
         cached, generation = await asyncio.to_thread(redis_client.mget, [key, marker])
         stale = ""
-        if cached and (cached == "failed" or not await asyncio.to_thread(Path(cached).is_file)):
+        if cached and (cached == "failed" or not await asyncio.to_thread(_valid_wav, Path(cached))):
             stale = cached
         available = await asyncio.to_thread(
             redis_client.eval, _REQUEST_SPEECH, 4, f"pet_result:{request_id}", key,
@@ -283,7 +328,7 @@ async def get_tts(unique_id: str, _: bool = Depends(require_pet_access)):
             status_code=404, detail="No TTS for this query", headers={"X-Dorf-TTS-State": state}
         )
     path = Path(wav_path)
-    if not path.is_file():
+    if not await asyncio.to_thread(_valid_wav, path):
         raise HTTPException(
             status_code=404,
             detail="No TTS for this query",

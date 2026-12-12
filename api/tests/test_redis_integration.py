@@ -1,6 +1,7 @@
 """Exercise real submission and speech scripts in a disposable Redis 8 server."""
 import json
 import os
+import wave
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -18,6 +19,8 @@ def live(monkeypatch):
     with redis.Redis(host="127.0.0.1", port=int(PORT), decode_responses=True) as db:
         monkeypatch.setattr(main, "redis_client", db)
         monkeypatch.setattr(main, "DORF_API_TOKEN", "test")
+        for queue in (main.RESPONSE_QUEUE, main.PET_CHECK_QUEUE):
+            db.set(f"worker_ready:{queue}", "1", ex=60)
         with TestClient(main.app, headers={"X-Dorf-Token": "test"}) as client:
             yield client, db
 
@@ -51,6 +54,26 @@ def test_concurrent_replay(live):
     assert db.llen("pet_tts_queue") == 1
     assert json.loads(db.rpop("pet_tts_queue"))["response"] == "hello"
     assert 0 < db.ttl("pet_tts_requested:replay") <= 600
+
+
+def test_admission_requires_a_ready_worker_and_keeps_existing_retries(live, monkeypatch):
+    client, db = live
+    monkeypatch.setattr(main, "_QUEUE_LIMIT", 1)
+
+    def submit(query="hi", key="existing"):
+        return client.post("/api/process_query", json={"query": query, "client": "android"},
+                           headers={"Idempotency-Key": key})
+
+    original = submit().json()["unique_id"]
+    assert submit(key="new").status_code == 503
+    assert submit().json() == {"unique_id": original}
+    assert submit("GPU load", "check").status_code == 200
+    db.delete(f"worker_ready:{main.RESPONSE_QUEUE}")
+    assert submit(key="new").status_code == 503
+    assert submit().json() == {"unique_id": original}
+    assert submit(query="changed").status_code == 409
+    assert db.llen(main.RESPONSE_QUEUE) == db.llen(main.PET_CHECK_QUEUE) == 1
+    db.delete(main.RESPONSE_QUEUE, main.PET_CHECK_QUEUE)
 
 
 @pytest.mark.parametrize("mobile", [True, False])
@@ -95,7 +118,9 @@ def test_replay_missing_file_and_retry_after_synthesis_failure(live, tmp_path):
     client, db = live
     key = "pet_tts:lost"
     path = tmp_path / "speech.wav"
-    path.write_bytes(b"wav")
+    with wave.open(str(path), "wb") as output:
+        output.setparams((1, 2, 24000, 0, "NONE", ""))
+        output.writeframes(b"\0\0")
     db.set("pet_result:lost", json.dumps({"response": "hello"}), ex=3600)
     db.set("pet_tts_requested:lost", "1", ex=500)
     db.set(key, str(path), ex=600)
@@ -105,7 +130,7 @@ def test_replay_missing_file_and_retry_after_synthesis_failure(live, tmp_path):
 
     assert replay().status_code == 202
     assert db.llen("pet_tts_queue") == 0
-    path.unlink()
+    path.write_bytes(b"RIFF")
     with ThreadPoolExecutor(max_workers=4) as pool:
         assert all(r.status_code == 202 for r in pool.map(lambda _: replay(), range(8)))
     assert db.get(key) is None

@@ -61,6 +61,26 @@ def test_idle_worker_releases_attachment(monkeypatch, tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("stage", ["process_image_data", "save_image_to_input_dir"])
+def test_failed_attachment_processing_notifies_requester(monkeypatch, stage):
+    monkeypatch.setattr(sdcog, "_missing_image_assets", lambda *_: [])
+    monkeypatch.setattr(sdcog, "process_image_data", lambda data: data)
+    monkeypatch.setattr(sdcog, stage, Mock(side_effect=OSError("bad input")))
+
+    async def scenario():
+        cog = sdcog.ImageGen(SimpleNamespace(get_cog=lambda _: None))
+        ctx = SimpleNamespace(message=SimpleNamespace(id=123), send=AsyncMock())
+        try:
+            cog.unified_queue.put_nowait(("photo", {"ctx": ctx, "attachment": SimpleNamespace(read=AsyncMock(return_value=b"image"))}))
+            await asyncio.wait_for(cog.unified_queue.join(), timeout=3)
+            ctx.send.assert_awaited_once_with("Image processing failed. Please try again.")
+            assert not cog.image_processing_task.done()
+        finally:
+            await cog.cog_unload()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("size, expected", [((2048, 1), (1024, 1)), ((1, 2048), (1, 1024)), ((4, 3), (1024, 768))])
 def test_image_conversion_keeps_both_dimensions_positive(size, expected):
     encoded = BytesIO()

@@ -9,6 +9,9 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   Send an `Idempotency-Key` header with 1–128 ASCII letters, digits, hyphens, or underscores
   to retry the same submission. The server returns the same ID for one hour.
   Changing the client mode, question or context on retry returns HTTP 409.
+  Prompts are limited to 4,000 characters and request bodies to 128 KiB. An
+  unavailable worker or a queue with eight waiting jobs returns HTTP 503 for
+  new work. Retries of accepted submissions still return their original ID.
 - `POST /api/fetch_response` takes `{"unique_id": ...}` and returns `{"response": ...}`
   or HTTP 504 after 125 seconds. Pet answers can be fetched again for one hour.
 - Mobile results include `speech_on_demand: true`. **Service health** and **GPU load** also return a `card` with a Unix timestamp (`checked_at`) and labeled readings. Service health checks the worker’s `SERVICE_URLS`, or Dorf API/Redis and Whisper when the list is empty.
@@ -19,16 +22,17 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   A Redis outage returns HTTP 503 on status, result and speech reads.
 - `GET /api/tts/{unique_id}` serves the pet's WAV when synthesis has finished.
   On HTTP 404, `X-Dorf-TTS-State` reports `pending`, `failed`, or `unavailable`.
-- `GET /api/avatar_state` reads the avatar state from Redis and defaults to `"idle"`.
+- `GET /api/avatar_state` returns `"idle"` if the Redis key is missing, or HTTP 503 if the read fails.
 - `GET /api/health` reports whether the API is running and whether its Redis ping
   succeeds. `just check` requires `redis: true` in the response.
-- `GET /api/pet/status` checks access and Redis readiness for Android’s **Test** button. It returns HTTP 503 if neither authentication method is configured or Redis is unavailable.
+- `GET /api/pet/status` checks access, Redis, and both pet reply workers for Android’s **Test** button. It returns HTTP 503 when authentication is unconfigured or a reply worker is unavailable.
 
 ## Configuration
 
 Upgrade the bot worker before the API. The two built-in phone checks use
 `pet_check_queue` to bypass long model calls. Other submissions keep using
-`response_queue`. The 120-second generation budget includes time in the queue.
+`response_queue`. The worker publishes readiness after the Discord bot connects.
+The 120-second generation budget includes time in the queue.
 The HTTP wait can expire independently, and a retry can fetch the same ID.
 
 Copy [`.env.example`](.env.example) to `api/.env`. Match the client Redis settings.

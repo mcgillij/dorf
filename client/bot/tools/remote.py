@@ -5,6 +5,7 @@ Tools here stay read-only by convention: they run fixed command lists, never
 anything assembled from user input, and never a mutating command."""
 
 import logging
+import re
 import shlex
 import socket
 import subprocess
@@ -24,16 +25,21 @@ def resolve_hosts(requested: list[str] | None = None) -> list[str]:
     """Hosts a report covers: local first, then configured SSH hosts.
 
     A configured host whose name matches this machine's hostname is skipped,
-    so the same box never appears twice under two names. Explicitly requested
-    hosts are used verbatim."""
+    so the same box never appears twice under two names."""
     if requested:
-        return requested
+        return list(dict.fromkeys(host if host == "local" else _ssh_host(host) for host in requested))
     local_hostname = socket.gethostname().lower()
     hosts = ["local"]
     for host in SSH_HOSTS:
         if host.lower() != local_hostname:
             hosts.append(host)
     return hosts
+
+
+def _ssh_host(host: str) -> str:
+    if host not in SSH_HOSTS or not re.fullmatch(r"[A-Za-z0-9_\[:][A-Za-z0-9_.:@%\[\]-]*", host):
+        raise ValueError("Choose a host configured in SSH_HOSTS")
+    return host
 
 
 # Values an LLM may pass to mean "check everywhere" instead of a real hostname.
@@ -55,7 +61,7 @@ def remote_argv(host: str, args: list[str]) -> list[str]:
     """ssh argv that runs `args` on `host`. Each arg is quoted for the remote
     login shell, so things like docker's '{{json .}}' template survive it."""
     command = " ".join(shlex.quote(arg) for arg in args)
-    return SSH_BASE_ARGS + [host, command]
+    return SSH_BASE_ARGS + ["--", _ssh_host(host), command]
 
 
 def _run(argv: list[str], timeout: int, *, merge_stderr=False) -> str:

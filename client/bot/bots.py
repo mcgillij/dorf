@@ -230,6 +230,9 @@ async def derf(ctx, *, message: str):
         return
     async with avatar_activity(ctx.bot, AvatarState.THINKING):
         uid = await queue_derf_message_processing(ctx, message)
+        if uid is None:
+            await ctx.send("The reply queue is full. Try again in a moment.")
+            return
         await process_derf_response(ctx, uid, started_at_us)
 
 
@@ -238,6 +241,9 @@ async def derf(ctx, *, message: str):
 async def nic(ctx, *, message: str):
     started_at_us = voice_time_us()
     uid = await queue_nic_message_processing(ctx, message)
+    if uid is None:
+        await ctx.send("The reply queue is full. Try again in a moment.")
+        return
     await process_nic_response(ctx, uid, started_at_us)
 
 

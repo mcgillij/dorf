@@ -17,7 +17,7 @@ import time
 import wave
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -174,6 +174,23 @@ def test_godot_source_synthesizes_and_publishes_key(
     assert wav is not None and Path(wav).is_absolute()
     assert wav == str(tmp_path / "pet-speech" / "pet_u1.wav")
     assert Path(wav).exists()  # the fake provider really wrote the wav
+
+
+def test_pet_speech_atomically_regenerates_a_corrupt_cached_wav(monkeypatch, tmp_path):
+    worker = _worker_mod()
+    monkeypatch.setenv("AUDIO_OUTPUT_DIR", str(tmp_path))
+    path = tmp_path / "pet-speech" / "pet_u1.wav"
+    path.parent.mkdir()
+    path.write_bytes(b"RIFF")
+    synthesize = Mock(side_effect=lambda text, voice, output: _tiny_wav(output))
+    monkeypatch.setattr(worker, "synthesize", synthesize)
+    raw = json.dumps({"unique_id": "u1", "response": "ready", "expires_at": time.time() + 60})
+    db = _FakeRedis()
+    queue = worker.SpeechQueue(db, worker.PET_TTS_QUEUE, "pet_tts")
+    asyncio.run(worker._serve_pet_tts(queue, raw))
+    synthesize.assert_called_once()
+    assert worker._valid_wav(path)
+    assert db.get("pet_tts:u1") == str(path)
 
 
 def test_godot_source_empty_response_marks_failed(fake_provider, monkeypatch, tmp_path):

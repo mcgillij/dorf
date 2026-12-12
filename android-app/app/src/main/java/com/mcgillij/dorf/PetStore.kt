@@ -34,21 +34,21 @@ internal class PetStore(
     }
 
     val unassignedDraft: String? get() = preferences.getString("unassigned_draft", null)
-    fun claimDraft() {
-        val text = unassignedDraft ?: return
+    fun claimDraft() = synchronized(lock) {
+        val text = unassignedDraft ?: return@synchronized
         preferences.edit().putString(draftKey, text).remove("unassigned_draft").apply()
     }
 
     var draft: String
         get() = preferences.getString(draftKey, "").orEmpty()
-        set(value) { preferences.edit().putString(draftKey, value).apply() }
+        set(value) = synchronized(lock) { preferences.edit().putString(draftKey, value).apply() }
     var muted: Boolean
         get() = preferences.getBoolean("muted", false)
         set(value) { preferences.edit().putBoolean("muted", value).apply() }
 
     fun server(): Server? = serverUrl.takeIf { it.isNotBlank() }?.let(Server::fromInput)
 
-    fun saveServer(server: Server): Boolean {
+    fun saveServer(server: Server): Boolean = synchronized(lock) {
         val editor = preferences.edit().putString("server_url", server.url)
         if (serverUrl != server.url) {
             // Archive the last reply from versions that predate per-server history.
@@ -62,7 +62,9 @@ internal class PetStore(
 
     var reference: ReplyReference?
         get() = preferences.getString("reply_context:$serverUrl", null)?.let { ReplyReference.read(JSONObject(it)) }
-        set(value) { preferences.edit().putString("reply_context:$serverUrl", value?.json()?.toString()).apply() }
+        set(value) = synchronized(lock) {
+            preferences.edit().putString("reply_context:$serverUrl", value?.json()?.toString()).apply()
+        }
 
     fun pinned(): List<String> {
         val stored = preferences.getString("pins:$serverUrl", null) ?: return listOf("Service health", "GPU load")
@@ -86,9 +88,12 @@ internal class PetStore(
         }
     }.getOrNull()
 
-    fun savePending(request: PendingRequest): Boolean {
+    fun savePending(request: PendingRequest, replace: Boolean = true): Boolean = synchronized(lock) {
         if (request.serverUrl != serverUrl) return false
-        return preferences.edit().putString(pendingKey, request.encode()).remove("pending").commit()
+        val current = pending()
+        if (!replace && current?.key != request.key) return false
+        val updated = if (current?.key == request.key && current.id != null) request.copy(id = current.id) else request
+        return preferences.edit().putString(pendingKey, updated.encode()).remove("pending").commit()
     }
 
     private val historyKey: String get() = "reply_history:$serverUrl"
@@ -131,15 +136,27 @@ internal class PetStore(
 
     fun answer(): Answer? = recentReplies().firstOrNull()
 
-    fun saveAnswer(answer: Answer, submittedReference: ReplyReference? = null): Boolean {
+    fun saveAnswer(answer: Answer, request: PendingRequest? = null): Boolean = synchronized(lock) {
+        if (request != null && request.serverUrl != serverUrl) return false
         val recent = listOf(answer) + recentReplies().filter { it.id != answer.id }.take(HISTORY_LIMIT - 1)
-        val editor = preferences.edit().putString(historyKey, encodeHistory(recent))
-            .removeLegacyAnswer().remove(pendingKey)
-        if (answer.prompt == draft && submittedReference == reference) editor.remove(draftKey).remove("reply_context:$serverUrl")
+        val editor = preferences.edit().putString(historyKey, encodeHistory(recent)).removeLegacyAnswer()
+        if (request != null && pending()?.key == request.key) {
+            editor.remove(pendingKey)
+            if (request.prompt == draft && request.reference == reference) {
+                editor.remove(draftKey).remove("reply_context:$serverUrl")
+            }
+        }
         return editor.commit()
     }
 
-    fun clearHistory(): Boolean = preferences.edit().remove(historyKey).remove("reply_context:$serverUrl").removeLegacyAnswer().commit()
+    fun clearHistory(): Boolean = synchronized(lock) {
+        preferences.edit().remove(historyKey).remove("reply_context:$serverUrl").removeLegacyAnswer().commit()
+    }
+
+    private companion object {
+        // Stores for multiple windows share the same preferences and transaction lock.
+        val lock = Any()
+    }
 }
 
 private const val HISTORY_LIMIT = 20

@@ -1,15 +1,57 @@
 """Exercise the real Lua handoffs against a disposable Redis 8 server."""
 import asyncio
 import os
+import wave
+from types import SimpleNamespace
 
 import pytest
+from redis import Redis as SyncRedis
 from redis.asyncio import Redis
 
+from bot import processing
+from bot.workers import process_response_worker
 from bot.workers.process_response_worker import _publish_result
 from bot.workers.speech_queue import SpeechQueue
 
 PORT = os.getenv("DORF_TEST_REDIS_PORT")
 pytestmark = pytest.mark.skipif(not PORT, reason="run via scripts/run-redis-tests.sh")
+
+
+def test_response_worker_readiness_is_removed_on_shutdown(monkeypatch):
+    async def scenario():
+        async with Redis(host="127.0.0.1", port=int(PORT), decode_responses=True) as db:
+            monkeypatch.setattr(process_response_worker, "async_redis_client", db)
+            ready = "worker_ready:test_ready"
+            task = asyncio.create_task(process_response_worker.process_response_queue("test_ready", "response", None))
+            try:
+                async with asyncio.timeout(2):
+                    while not await db.exists(ready):
+                        await asyncio.sleep(0.01)
+                assert 0 < await db.ttl(ready) <= 15
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            assert not await db.exists(ready)
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_discord_submissions_are_bounded_without_orphaned_mention_maps(monkeypatch):
+    with SyncRedis(host="127.0.0.1", port=int(PORT), decode_responses=True) as db:
+        monkeypatch.setattr(processing, "redis_client", db)
+        monkeypatch.setattr(processing, "_QUEUE_LIMIT", 3)
+        ctx = SimpleNamespace(author=SimpleNamespace(id=42))
+
+        async def submit():
+            return await asyncio.gather(*(
+                processing.queue_message_processing(ctx, "hello", "test_discord_admission") for _ in range(12)
+            ))
+
+        admitted = [uid for uid in asyncio.run(submit()) if uid]
+        assert len(admitted) == db.llen("test_discord_admission") == 3
+        assert set(db.scan_iter("mention_map:*")) == {f"mention_map:{uid}" for uid in admitted}
+        db.delete("test_discord_admission", *(f"mention_map:{uid}" for uid in admitted))
 
 
 def test_recovered_claim_publishes_once_even_if_ack_is_lost():
@@ -85,7 +127,13 @@ def test_expired_mobile_work_cannot_poison_new_replay(tmp_path, monkeypatch):
     from bot.workers import process_response_worker as worker
 
     monkeypatch.setenv("AUDIO_OUTPUT_DIR", str(tmp_path))
-    monkeypatch.setattr(worker, "synthesize", lambda text, voice, path: Path(path).write_bytes(b"audio"))
+
+    def synthesize(text, voice, path):
+        with wave.open(path, "wb") as output:
+            output.setparams((1, 2, 24000, 0, "NONE", ""))
+            output.writeframes(b"\0\0")
+
+    monkeypatch.setattr(worker, "synthesize", synthesize)
 
     async def scenario():
         async with Redis(host="127.0.0.1", port=int(PORT), decode_responses=True) as db:
@@ -100,7 +148,7 @@ def test_expired_mobile_work_cannot_poison_new_replay(tmp_path, monkeypatch):
                 assert not await db.exists("pet_tts:race")
             raw, _ = await queue.receive()
             await worker._serve_pet_tts(queue, raw)
-            assert Path(await db.get("pet_tts:race")).read_bytes() == b"audio"
+            assert worker._valid_wav(Path(await db.get("pet_tts:race")))
             assert 0 < await db.ttl("pet_tts:race") <= 600
             assert not await db.exists(queue.inflight, queue.name)
 

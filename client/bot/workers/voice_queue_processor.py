@@ -107,7 +107,7 @@ async def _process_response(queue, raw, bot, summarizer_queue_name):
             raise CheckpointError("Voice response checkpoint could not be saved") from error
 
     channel = bot.get_channel(CHAT_CHANNEL_ID)
-    if channel is None:
+    if channel is None or getattr(getattr(channel, "guild", None), "id", None) != room.guild_id:
         await _retry_or_record(queue, raw, data, attempt, "channel_not_found")
         return
 

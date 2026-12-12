@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from http.client import HTTPException
 from urllib.parse import urlsplit
 
 from bot.config import SERVICE_URLS
@@ -13,9 +14,14 @@ from bot.tools.service_health import probe_services
 async def service_health():
     rows = []
     measurements = await probe_services(list(SERVICE_URLS)) if SERVICE_URLS else []
-    for url, detail in measurements:
-        parts = urlsplit(url)
-        label = parts.netloc.rsplit("@", 1)[-1] + parts.path.rstrip("/")
+    for index, (url, detail) in enumerate(measurements, 1):
+        try:
+            parts = urlsplit(url)
+            label = parts.netloc.rsplit("@", 1)[-1] + parts.path.rstrip("/") if parts.hostname else ""
+        except ValueError:
+            label = ""
+        if not label:
+            label, detail = f"Configured service {index}", "FAIL (invalid service URL)"
         rows.append({"label": label, "detail": detail, "attention": detail.startswith("FAIL")})
     if not SERVICE_URLS:
         from scripts.check_stack import api_ready, whisper_ready
@@ -25,8 +31,8 @@ async def service_health():
             try:
                 ok = probe()
                 detail = f"Ready ({round((time.monotonic() - started) * 1000)} ms)" if ok else "Readiness check failed"
-            except (OSError, ValueError) as exc:
-                ok, detail = False, str(exc)
+            except (OSError, ValueError, HTTPException) as exc:
+                ok, detail = False, f"Readiness check failed ({type(exc).__name__})"
             return {"label": label, "detail": detail, "attention": not ok}
 
         rows = list(await asyncio.gather(

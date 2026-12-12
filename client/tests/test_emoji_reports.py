@@ -37,10 +37,13 @@ def test_leaderboard_limits_users_after_totals(usage, limit):
 
 def test_emoji_sequences_are_counted_once_by_both_cogs(usage):
     tokens = ["🇨🇦", "👨‍👨‍👦", "👍🏿", "<:tea:22>", "<a:coffee:23>"]
+    war = faction.FactionCog(None)
+    war._advance_war(start=True)
     message = SimpleNamespace(
-        guild=SimpleNamespace(id=1), author=SimpleNamespace(bot=False, id=2), content=" ".join(tokens)
+        guild=SimpleNamespace(id=1), author=SimpleNamespace(bot=False, id=2),
+        content=" ".join(tokens), created_at=datetime.now(timezone.utc)
     )
-    for cog in (usage, faction.FactionCog(None)):
+    for cog in (usage, war):
         asyncio.run(cog.on_message(message))
     for path, table in ((emoji.EMOJI_DB, "emoji_usage"), (faction.FACTION_DB, "faction_scores")):
         with closing(emoji.open_db(path)) as db:

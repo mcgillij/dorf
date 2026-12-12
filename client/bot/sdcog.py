@@ -175,6 +175,10 @@ class ImageGen(commands.Cog):
                     await self.process_reaction(
                         data["attachment_url"], message, data["photo"], goblin=task_type == "goblin"
                     )
+        except Exception as exc:
+            logger.error("image.job_failed request_id=%s error=%s", request_id, type(exc).__name__)
+            send = ctx.send if ctx is not None else message.channel.send
+            await send("Image processing failed. Please try again.")
         finally:
             logger.info(
                 "image.finished request_id=%s duration_ms=%.0f",
@@ -270,41 +274,21 @@ class ImageGen(commands.Cog):
         photo: bool,
         goblin: bool = False,
     ):
-        try:
-            # Download the image from the attachment URL
-            async with aiohttp.ClientSession() as session:
-                async with session.get(attachment_url) as response:
-                    if response.status == 200:
-                        image_data = await response.read()  # Read as binary data
-                        logger.info("image.downloaded request_id=%s bytes=%d", message.id, len(image_data))
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+            async with session.get(attachment_url) as response:
+                if response.status != 200:
+                    await message.channel.send("Failed to download the attached image.")
+                    return
+                image_data = await response.read()
+        logger.info("image.downloaded request_id=%s bytes=%d", message.id, len(image_data))
 
-                        # Process the image (PIL decode/resize blocks — offload)
-                        image = await asyncio.to_thread(process_image_data, image_data)
-                        file_path, file_name = await asyncio.to_thread(
-                            save_image_to_input_dir, image
-                        )
-                        try:
-                            if goblin:
-                                await self.generate_and_send_images(
-                                    file_name,
-                                    message,
-                                    user_prompt="Make the people in the images look like Orcs, green skin orc teeth, angry scowl",
-                                    photo=True,  # force photo True to have the denoise set higher
-                                )
-                            else:
-                                await self.generate_and_send_images(
-                                    file_name, message, user_prompt=None, photo=photo
-                                )
-                        finally:
-                            # ComfyUI reads the temp input during execution, so only
-                            # remove it once get_images has finished.
-                            cleanup_temp_input(file_path)
-                    else:
-                        logger.error(
-                            f"Failed to download image: HTTP {response.status}"
-                        )
-        except Exception as e:
-            logger.error("image.reaction_failed error=%s", type(e).__name__)
+        image = await asyncio.to_thread(process_image_data, image_data)
+        file_path, file_name = await asyncio.to_thread(save_image_to_input_dir, image)
+        try:
+            user_prompt = "Make the people in the images look like Orcs, green skin orc teeth, angry scowl" if goblin else None
+            await self.generate_and_send_images(file_name, message, user_prompt=user_prompt, photo=photo or goblin)
+        finally:
+            cleanup_temp_input(file_path)
 
     async def generate_and_send_images(
         self, file_name, message, user_prompt=None, photo=False
@@ -626,12 +610,15 @@ def process_image_data(image_data):
 
 
 def save_image_to_input_dir(image_data):
-    with tempfile.NamedTemporaryFile(
-        dir=COMFY_INPUT_DIR, suffix=".png", delete=False
-    ) as tmp_file:
-        tmp_file.write(image_data)
-        file_path = Path(tmp_file.name)
-    return (file_path, tmp_file.name)
+    file_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=COMFY_INPUT_DIR, suffix=".png", delete=False) as tmp_file:
+            file_path = Path(tmp_file.name)
+            tmp_file.write(image_data)
+    except OSError:
+        cleanup_temp_input(file_path)
+        raise
+    return file_path, str(file_path)
 
 
 def cleanup_temp_input(file_path):

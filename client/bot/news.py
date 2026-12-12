@@ -108,8 +108,8 @@ class NewsAgent(ScheduledTaskCog):
         await self.show_schedules(ctx)
 
     @commands.command(name="add_topic")
-    async def add_topic(self, ctx, topic: str, source: str):
-        """Add a topic and optional source to the user's preferences. format: <topic>:str <source>:str"""
+    async def add_topic(self, ctx, topic: str, source: str = ""):
+        """Add a topic and optional source to the user's preferences."""
         user_id = ctx.author.id
         username = ctx.author.name
 

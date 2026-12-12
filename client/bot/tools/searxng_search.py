@@ -89,11 +89,12 @@ async def search_internet(q: str, callback=None) -> List[Dict]:
     return [page for page in pages if page["content"]]
 
 
-async def search_source(source_url: str, topic: str, callback=None) -> List[Dict]:
+async def search_source(source_url: str | None, topic: str, callback=None) -> List[Dict]:
     """Search a specific source for the current week's entries related to a topic."""
     url = SEARCH_URL
+    source = (source_url or "").strip()
     params = {
-        "q": f"site: {source_url} {topic}",
+        "q": f"site:{source} {topic}" if source else topic,
         "format": "json",
         "time_range": "week",
     }  # Narrow to current week

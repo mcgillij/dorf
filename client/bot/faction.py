@@ -208,7 +208,7 @@ class FactionCog(GuildCog):
                 conn.commit()
 
     @staticmethod
-    def _score(user_id, emojis):
+    def _score(user_id, emojis, event_time=None):
         # Assignment, validation after a reset and all increments must
         # observe the same war, even when a rollover starts concurrently.
         with closing(open_db(FACTION_DB)) as conn, conn:
@@ -245,6 +245,15 @@ class FactionCog(GuildCog):
                     "ON CONFLICT(user_id) DO UPDATE SET faction_id = excluded.faction_id",
                     (user_id, chosen_faction),
                 )
+            if not emojis:
+                return chosen_faction
+            started_at, = c.execute("SELECT started_at FROM war_state WHERE id = 1").fetchone()
+            if not started_at:
+                return chosen_faction
+            started = datetime.fromisoformat(started_at).replace(tzinfo=timezone.utc)
+            event_time = event_time or datetime.now(timezone.utc)
+            if not started <= event_time < started + timedelta(weeks=1):
+                return chosen_faction
             c.executemany("""
                 INSERT INTO faction_scores (faction_id, emoji, usage_count)
                 VALUES (?, ?, 1)
@@ -260,6 +269,7 @@ class FactionCog(GuildCog):
             return
 
         # Get the emoji as a string
+        event_time = datetime.now(timezone.utc)
         emoji = str(reaction.emoji)
         user_id = user.id
         if not emoji:
@@ -281,7 +291,7 @@ class FactionCog(GuildCog):
             )
             return
 
-        await _writer.run(self._score, user_id, [emoji])
+        await _writer.run(self._score, user_id, [emoji], event_time)
 
     @commands.Cog.listener()
     async def on_message(self, message):
@@ -293,7 +303,7 @@ class FactionCog(GuildCog):
         if not emojis:
             return
 
-        await _writer.run(self._score, user_id, emojis)
+        await _writer.run(self._score, user_id, emojis, message.created_at)
 
     @commands.command(name="factioninfo", aliases=["fi"])
     async def factioninfo(self, ctx):
@@ -554,7 +564,7 @@ class FactionCog(GuildCog):
     @commands.has_permissions(manage_guild=True)
     async def startwar(self, ctx):
         """Start an emoji war after archiving any expired war."""
-        active = self._advance_war(start=True)
+        active = await _writer.run(self._advance_war, True)
         if active is not None:
             await ctx.send(
                 f":warning: An emoji war is already ongoing! It started on `{active.date()}`."
@@ -565,7 +575,7 @@ class FactionCog(GuildCog):
         )
         await self._deliver_announcements()
 
-    def _advance_war(self, *, start=False):
+    def _advance_war(self, start=False):
         """Serialize timer and manual rollover, committing before any Discord I/O."""
         with closing(open_db(FACTION_DB)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -640,7 +650,7 @@ class FactionCog(GuildCog):
     @tasks.loop(minutes=5)
     async def check_war_end(self):
         try:
-            self._advance_war()
+            await _writer.run(self._advance_war)
             await self._deliver_announcements()
         except Exception:
             logger.exception("War rollover failed, retrying on the next tick")

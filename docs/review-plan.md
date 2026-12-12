@@ -47,8 +47,8 @@ In synthetic probes, a 25 ms timer fired at 26 ms while a 48-message burst waite
 ### Rollout notes
 
 1. Back up the SQLite files and verify [guild and channel settings](../client/README.md#discord-data-and-schedules). Unscoped legacy quotes and weekly metrics remain stored but hidden. Unscoped schedules stay paused. Review their destination before restoring them. Existing XP, faction, lifetime emoji and preference data remain installation-wide.
-2. Set `OWNER_DISCORD_ID` if Discord diagnostics should be private to one caller. The documented empty setting still allows all Discord users. Authorized replies are visible to the channel. Legacy unauthenticated pet requests and older unlabelled jobs get public tools only.
-3. Update the bot and Whisper worker together before the [API](../api/README.md#configuration). The new phone checks use `pet_check_queue`. Drain this queue before reverting to an older worker. Mobile speech retries have a 15-second cooldown after failed synthesis.
+2. Set `OWNER_DISCORD_ID` to grant one Discord user access to diagnostics. Authorized replies are visible to the channel. See the [current diagnostic tool settings](../client/README.md#diagnostic-tools).
+3. Update the bot and Whisper worker together before the [API](../api/README.md#configuration). The API now checks worker readiness before accepting new text jobs. The phone checks use `pet_check_queue`. Drain this queue before reverting to an older worker. Mobile speech retries have a 15-second cooldown after failed synthesis.
 4. Review historical logs separately. Previously purged metrics require an independent backup. No production records or running services were changed. A crash between a successful war notice and acknowledgement may repeat the notice. A failed final avatar write can leave stale state until another write or expiry.
 
 Live Discord, deployed model history, GPU and audio hardware, ComfyUI, physical Android devices, Tailscale and hosted CI were outside local verification. Use the [phone acceptance checks](../android-app/README.md#phone-acceptance-checks) during rollout.

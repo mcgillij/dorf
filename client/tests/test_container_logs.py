@@ -6,8 +6,7 @@ def test_strips_ansi_codes():
 
 
 def test_lines_are_bounded():
-    assert cl._logs_args("wiki", 50)[-2] == "50"
-    assert cl._logs_args("wiki", 50)[-1] == "wiki"
+    assert cl._logs_args("wiki", 50)[-3:] == ["50", "--", "wiki"]
 
 
 def test_lines_are_clamped_when_reading(monkeypatch):
@@ -15,7 +14,7 @@ def test_lines_are_clamped_when_reading(monkeypatch):
 
     def run_local(args, *, merge_stderr):
         assert merge_stderr
-        seen["tail"] = args[-2]
+        seen["tail"] = args[-3]
         return "ok"
 
     monkeypatch.setattr(cl.remote, "run_local", run_local)
@@ -26,7 +25,7 @@ def test_lines_are_clamped_when_reading(monkeypatch):
 
 
 def test_falls_back_to_other_hosts(monkeypatch):
-    monkeypatch.setattr(cl.remote, "resolve_hosts", lambda: ["local", "remote-a"])
+    monkeypatch.setattr(cl.remote, "resolve_hosts", lambda *_: ["local", "remote-a"])
 
     def run_local(args, *, merge_stderr):
         assert merge_stderr
@@ -44,7 +43,7 @@ def test_falls_back_to_other_hosts(monkeypatch):
 
 
 def test_not_found_on_any_host(monkeypatch):
-    monkeypatch.setattr(cl.remote, "resolve_hosts", lambda: ["local", "remote-a"])
+    monkeypatch.setattr(cl.remote, "resolve_hosts", lambda *_: ["local", "remote-a"])
 
     def fail(args, *, merge_stderr):
         assert merge_stderr
@@ -62,7 +61,7 @@ def test_not_found_on_any_host(monkeypatch):
 
 
 def test_unreachable_local_host_reported_without_remote_hosts(monkeypatch):
-    monkeypatch.setattr(cl.remote, "resolve_hosts", lambda: ["local"])
+    monkeypatch.setattr(cl.remote, "resolve_hosts", lambda *_: ["local"])
 
     def down(args, *, merge_stderr):
         assert merge_stderr
@@ -99,7 +98,7 @@ def test_log_reads_include_stderr_without_affecting_other_tools(monkeypatch):
 
 
 def test_missing_container_and_unreachable_host_are_partial(monkeypatch):
-    monkeypatch.setattr(cl.remote, "resolve_hosts", lambda: ["local", "remote-a"])
+    monkeypatch.setattr(cl.remote, "resolve_hosts", lambda *_: ["local", "remote-a"])
 
     def read(host, container, lines):
         if host == "local":

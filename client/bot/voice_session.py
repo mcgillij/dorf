@@ -9,7 +9,7 @@ from time import monotonic
 import discord
 
 from bot.audio_capture import RingBufferAudioSink
-from bot.config import CAPTURE_PERSONA, GUILD_ID, VOICE_CHANNEL_ID
+from bot.config import CAPTURE_PERSONA, CHAT_CHANNEL_ID, GUILD_ID, VOICE_CHANNEL_ID
 from bot.voice_jobs import SpeechRequest, VoiceRoom
 from bot.voice_receive import CaptureVoiceClient, failed_reader_parts, patch_voice_recv_opus_decoder
 
@@ -81,12 +81,26 @@ class VoiceSession:
         channel = self.channel_for(room)
         return channel is not None and any(not member.bot for member in channel.members)
 
+    def can_relay_text(self, room: VoiceRoom, text_channel_id: int) -> bool:
+        if text_channel_id != CHAT_CHANNEL_ID:
+            return False
+        voice = self.channel_for(room)
+        if voice is None:
+            return False
+        source = voice.guild.get_channel(text_channel_id)
+        if not isinstance(source, discord.TextChannel):
+            return False
+        listeners = [member for member in voice.members if not member.bot]
+        return bool(listeners) and all(source.permissions_for(member).view_channel for member in listeners)
+
     def speech_cancelled(self, speech: SpeechRequest) -> bool:
         return speech.room == self.room and speech.started_at_us <= self._stopped_before_us
 
     def start_playback(self, client, source, speech: SpeechRequest, *, after) -> bool:
         # The Redis lookup can race a stop handled by this bot before play().
         if self._closed or speech.is_expired() or self.speech_cancelled(speech):
+            return False
+        if speech.text_channel_id is not None and not self.can_relay_text(speech.room, speech.text_channel_id):
             return False
         self.room_playback.started(speech.persona)
         try:
@@ -259,6 +273,10 @@ class VoiceSession:
             if before_id == self.channel_id and self._sink is not None:
                 self._sink.forget_user(member.id)
             if after_id == self.channel_id:
+                if self._active_playback is not None:
+                    client, speech = self._active_playback
+                    if speech.text_channel_id is not None and not self.can_relay_text(speech.room, speech.text_channel_id):
+                        self._stop_playing(client)
                 await self.reconcile()
 
     async def close(self) -> None:

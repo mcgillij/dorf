@@ -43,9 +43,16 @@ WHERE id = 7 AND guild_id IS NULL AND channel_id IS NULL;
 
 Set `OWNER_DISCORD_ID` to the Discord user ID allowed to request host status
 and container logs through `!services`, `!derf` and `#nic`. **Leaving it empty
-allows all Discord users to request diagnostics.** Time and weather remain
+disables Discord diagnostics.** Time and weather remain
 available through ordinary chat. An authorized reply is visible to everyone
 who can read the channel.
+
+Network diagnostics use only operator-configured `SSH_HOSTS`, `SERVICE_URLS`
+and `SSL_HOSTS`. HTTP health probes check the configured URL directly.
+
+Text replies can play in voice from `CHAT_CHANNEL_ID` when everyone in the
+configured voice room can read that channel. The channel breakdown report is
+delivered by DM and includes guild channels visible to its requester.
 
 The [pet API](../api/README.md) grants diagnostics to authenticated requests.
 Update the bot worker before or alongside the API. Older workers ignore tool

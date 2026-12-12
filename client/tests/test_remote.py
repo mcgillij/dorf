@@ -1,12 +1,17 @@
+from unittest.mock import Mock
+
+import pytest
+
 from bot.tools import remote
 
 
 def test_remote_argv_quotes_args_for_the_remote_shell(monkeypatch):
+    monkeypatch.setattr(remote, "SSH_HOSTS", ["ryzen"])
     argv = remote.remote_argv("ryzen", ["docker", "ps", "-a", "--format", "{{json .}}"])
     assert argv[:2] == ["ssh", "-o"]
     assert "BatchMode=yes" in argv
     assert "ConnectTimeout=5" in argv
-    assert "ryzen" in argv
+    assert argv[-3:-1] == ["--", "ryzen"]
     # Every arg is single-quoted so templates survive the remote login shell.
     assert argv[-1] == "docker ps -a --format '{{json .}}'"
 
@@ -18,9 +23,16 @@ def test_resolve_hosts_skips_this_machine_under_its_own_name(monkeypatch):
     assert remote.resolve_hosts(None) == ["local", "ryzen"]
 
 
-def test_resolve_hosts_uses_requested_hosts_verbatim(monkeypatch):
+def test_unknown_host_is_rejected_before_subprocess(monkeypatch):
     monkeypatch.setattr(remote, "SSH_HOSTS", ["ymir"])
-    assert remote.resolve_hosts(["ryzen"]) == ["ryzen"]
+    run = Mock()
+    monkeypatch.setattr(remote.subprocess, "run", run)
+    assert remote.resolve_hosts(["ymir", "local", "ymir"]) == ["ymir", "local"]
+    with pytest.raises(ValueError, match="SSH_HOSTS"):
+        remote.resolve_hosts(["unconfigured.example"])
+    with pytest.raises(ValueError, match="SSH_HOSTS"):
+        remote.run_remote("unconfigured.example", ["df", "-h"])
+    run.assert_not_called()
 
 
 def test_parse_host_param_defaults_on_llm_filler_words():

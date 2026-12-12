@@ -1,6 +1,7 @@
 import asyncio
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -31,10 +32,11 @@ def test_only_configured_guild_gets_commands_and_listener_writes(guilds, monkeyp
         leveling.Leveling(None), emoji.EmojiUsageCog(None),
         faction.FactionCog(None), metrics.Metrics(None),
     )
+    cogs[2]._advance_war(start=True)
     for guild in (None, other, home):
         event = SimpleNamespace(
             author=player, guild=guild, content="👍", channel=SimpleNamespace(id=16),
-            command=SimpleNamespace(name="derf"),
+            command=SimpleNamespace(name="derf"), created_at=datetime.now(timezone.utc),
         )
         reaction = SimpleNamespace(message=event, emoji="👍")
         for cog in cogs:
@@ -75,6 +77,27 @@ def test_reports_exclude_other_guilds_and_unscoped_history(guilds):
     metrics._archive_usage("9999-01-01")
     asyncio.run(cog.weekly_summary.callback(cog, ctx))
     assert cog.create_plot_and_send.await_args.args[1]["message"].sum() == 1
+
+
+def test_channel_breakdown_filters_before_ranking_and_sends_privately(guilds):
+    home, _ = guilds
+    author = SimpleNamespace(send=AsyncMock())
+    visible = SimpleNamespace(id=12, name="shared", permissions_for=Mock(return_value=SimpleNamespace(view_channel=True)))
+    hidden = SimpleNamespace(id=19, name="restricted", permissions_for=Mock(return_value=SimpleNamespace(view_channel=False)))
+    home.channels = [hidden, visible]
+    cog = metrics.Metrics(None)
+    cog.create_plot_and_send = AsyncMock()
+    ctx = SimpleNamespace(guild=home, author=author, send=AsyncMock())
+    with closing(sqlite3.connect(metrics.METRICS_DB)) as db, db:
+        db.executemany(
+            "INSERT INTO bot_usage (type, guild_id, channel_id) VALUES ('message', ?, ?)",
+            [(home.id, hidden.id)] * 12 + [(home.id, visible.id), (home.id, 123)],
+        )
+    asyncio.run(cog.channel_breakdown.callback(cog, ctx))
+    assert cog.create_plot_and_send.await_args.args[1]["message"].to_dict() == {"shared": 1}
+    visible.permissions_for.assert_called_once_with(author)
+    author.send.assert_awaited_once()
+    ctx.send.assert_not_awaited()
 
 
 def test_channel_must_belong_to_configured_guild(guilds):

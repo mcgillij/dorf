@@ -12,6 +12,11 @@ func _ready() -> void:
 	assert(pet.state_http.is_requesting)
 	assert(pet.prompt_window.response.text == "answer late")
 	await _wait_for(func(): return pet.current_state == "drawing", 8.0)
+	await _wait_for(func(): return pet._state_poll_interval > pet.STATE_POLL_S, 3.0)
+	pet.set_process(false)
+	await pet._sleep_s(4.0)
+	assert(pet.current_state == "drawing" and pet.dorf.animation == &"thinking")
+	pet.set_process(true)
 
 	# Speech is published after the original 30s budget. Replay must only
 	# fetch the WAV and preserve the accepted question's idempotency key.

@@ -102,7 +102,9 @@ class PetStoreTest {
     fun `history keeps the newest twenty unique replies without losing a newer draft`() {
         val store = PetStore(context)
         store.draft = "Question"
-        store.saveAnswer(Answer("first", "First answer", "Question"))
+        val request = PendingRequest("Question", "key", 100, id = "first", serverUrl = store.serverUrl)
+        assertTrue(store.savePending(request))
+        assertTrue(store.saveAnswer(Answer("first", "First answer", "Question"), request))
         assertEquals("", store.draft)
         store.draft = "Next draft"
         for (i in 1..20) store.saveAnswer(Answer("id-$i", "Answer $i", "Question"))
@@ -129,5 +131,37 @@ class PetStoreTest {
         assertTrue(store.saveServer(connection.copy(url = "https://other.example")))
         assertNull(store.answer())
         assertNull(store.pending())
+    }
+
+    @Test
+    fun `a superseded request cannot replace or clear the active request and draft`() {
+        val first = PetStore(context, connection.url)
+        val second = PetStore(context, connection.url)
+        val old = PendingRequest("Same prompt", "first-key", 100, id = "first-id", serverUrl = connection.url)
+        val active = old.copy(key = "second-key", id = "second-id")
+        first.draft = old.prompt
+        assertTrue(first.savePending(old))
+        assertTrue(second.savePending(active))
+        assertFalse(first.savePending(old.copy(resume = false), replace = false))
+        assertTrue(first.saveAnswer(Answer("first-id", "Old reply", old.prompt), old))
+        assertEquals(active, second.pending())
+        assertEquals(active.prompt, second.draft)
+        assertEquals("Old reply", second.answer()?.text)
+    }
+
+    @Test
+    fun `saving a reply clears only the matching draft and context`() {
+        val first = PetStore(context, connection.url)
+        val second = PetStore(context, connection.url)
+        val request = PendingRequest("Question", "key", 100, id = "answer", serverUrl = connection.url)
+        assertTrue(first.savePending(request))
+        first.draft = request.prompt
+        val reference = ReplyReference("Another question", "Another answer")
+        second.reference = reference
+        second.draft = "New draft"
+        assertTrue(first.saveAnswer(Answer("answer", "Reply", request.prompt), request))
+        assertNull(second.pending())
+        assertEquals("New draft", second.draft)
+        assertEquals(reference, second.reference)
     }
 }

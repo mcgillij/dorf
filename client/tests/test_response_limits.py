@@ -33,7 +33,7 @@ def test_discord_scope_and_stateless_private_calls(monkeypatch):
             ctx = SimpleNamespace(guild=SimpleNamespace(id=guild), channel=SimpleNamespace(id=channel),
                                   author=SimpleNamespace(id=author))
             await processing.queue_derf_message_processing(ctx, "hello")
-            await worker._answer_request(queue(), redis.lpush.call_args.args[1], "response", bot)
+            await worker._answer_request(queue(), redis.eval.call_args.args[-1], "response", bot)
         for source in ("android", "android", "godot"):
             raw = json.dumps({"unique_id": "test", "message": "hello", "source": source, "discord_session": "0"*64})
             await worker._answer_request(queue(), raw, "response", bot)

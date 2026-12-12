@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import discord
 
 from bot.voice_jobs import PlaybackJob, SpeechRequest, TTSJob, VoiceRoom
 
@@ -17,6 +18,14 @@ SPEECH = SpeechRequest(ROOM, "derf", "trace", 100)
 )
 def test_structured_jobs_keep_destination_persona_and_timestamp(job):
     assert type(job).decode(job.encode(), room=VoiceRoom(1, 99), persona="nic") == job
+
+
+def test_preupgrade_text_relay_without_source_is_expired():
+    payload = SPEECH.payload()
+    del payload["text_channel_id"]
+    assert SpeechRequest.from_payload(payload).is_expired()
+    payload["expires_at_us"] = 9999
+    assert SpeechRequest.from_payload(payload).expires_at_us == 9999
 
 
 def test_legacy_jobs_are_older_than_timestamped_requests():
@@ -245,7 +254,8 @@ def test_playback_cleans_up_and_never_replays_interrupted_job(monkeypatch, tmp_p
         assert json.loads(redis.eval.await_args.args[-2])["dead_reason"] == "playback_interrupted"
 
 
-def test_text_command_keeps_text_channel_separate_from_speech_room(monkeypatch):
+@pytest.mark.parametrize("channel_id, can_listen, spoken", [(99, True, True), (98, True, False), (99, False, False)])
+def test_text_command_requires_linked_channel_and_listener_access(monkeypatch, channel_id, can_listen, spoken):
     from bot import processing
 
     deliver = AsyncMock()
@@ -254,12 +264,13 @@ def test_text_command_keeps_text_channel_separate_from_speech_room(monkeypatch):
     )
     monkeypatch.setattr(processing, "redis_client", Mock(get=Mock(return_value=None)))
     monkeypatch.setattr(processing, "deliver_existing_response", deliver)
+    monkeypatch.setattr(processing, "CHAT_CHANNEL_ID", 99)
     context = SimpleNamespace(
         guild=SimpleNamespace(id=1),
-        channel=SimpleNamespace(id=99),
+        channel=Mock(spec=discord.TextChannel, id=channel_id),
         author=SimpleNamespace(id=5),
         bot=SimpleNamespace(
-            persona="derf", voice_session=SimpleNamespace(room=ROOM, has_listeners=lambda _: True)
+            persona="derf", voice_session=SimpleNamespace(room=ROOM, can_relay_text=lambda *_: can_listen)
         ),
         send=AsyncMock(),
     )
@@ -267,8 +278,34 @@ def test_text_command_keeps_text_channel_separate_from_speech_room(monkeypatch):
     asyncio.run(processing.process_derf_response(context, "id", 100))
 
     request = deliver.await_args.kwargs["ctx"]
-    assert request.channel_id == 99
-    assert request.speech == SpeechRequest(ROOM, "derf", "id", 100)
+    assert request.channel_id == channel_id
+    assert request.speech == (SpeechRequest(ROOM, "derf", "id", 100, text_channel_id=99) if spoken else None)
+
+
+def test_linked_text_playback_stops_when_a_listener_cannot_read_the_source(monkeypatch):
+    from bot import voice_session
+
+    monkeypatch.setattr(voice_session, "CHAT_CHANNEL_ID", 99)
+    bot = SimpleNamespace(persona="derf", user=SimpleNamespace(id=7))
+    session = voice_session.VoiceSession(bot, guild_id=1, channel_id=10, capture_persona="nic")
+    allowed = SimpleNamespace(id=5, bot=False, can_read=True)
+    guild = SimpleNamespace(id=1)
+    denied = SimpleNamespace(id=6, bot=False, can_read=False, guild=guild)
+    text = Mock(spec=discord.TextChannel)
+    text.permissions_for.side_effect = lambda member: SimpleNamespace(view_channel=member.can_read)
+    guild.get_channel = Mock(return_value=text)
+    voice = SimpleNamespace(id=10, guild=guild, members=[allowed])
+    monkeypatch.setattr(session, "channel_for", lambda _: voice)
+    monkeypatch.setattr(session, "reconcile", AsyncMock())
+    client = Mock()
+    speech = SpeechRequest(session.room, "derf", "trace", 100, text_channel_id=99)
+    assert session.start_playback(client, object(), speech, after=lambda _: None)
+
+    voice.members.append(denied)
+    asyncio.run(session.on_voice_state_update(denied, SimpleNamespace(channel=None), SimpleNamespace(channel=voice)))
+    client.stop.assert_called_once()
+    assert not session.start_playback(client, object(), speech, after=lambda _: None)
+    client.play.assert_called_once()
 
 
 def test_nic_voice_requests_a_short_answer_and_bounds_speech(monkeypatch):
@@ -317,8 +354,8 @@ def test_nic_speech_cap_can_cut_at_word_boundary():
     assert spoken.split() == ["word"] * len(spoken.split())
 
 
-@pytest.mark.parametrize("channel_id,expired", [(10, False), (10, True), (20, False)])
-def test_voice_response_uses_its_original_room_and_timestamp(monkeypatch, channel_id, expired):
+@pytest.mark.parametrize("channel_id,expired,chat_guild", [(10, False, 1), (10, True, 1), (20, False, 1), (10, False, 2)])
+def test_voice_response_uses_its_original_room_and_timestamp(monkeypatch, channel_id, expired, chat_guild):
     from bot import voice_jobs
     from bot.workers import voice_queue_processor as processor
 
@@ -346,13 +383,13 @@ def test_voice_response_uses_its_original_room_and_timestamp(monkeypatch, channe
         persona="derf",
         statemanager=None,
         voice_session=SimpleNamespace(room=ROOM, has_listeners=lambda _: True),
-        get_channel=lambda _: SimpleNamespace(send=AsyncMock()),
+        get_channel=lambda _: SimpleNamespace(guild=SimpleNamespace(id=chat_guild), send=AsyncMock()),
     )
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(processor.monitor_derf_response_queue(bot))
 
-    if channel_id == ROOM.channel_id:
+    if channel_id == ROOM.channel_id and chat_guild == ROOM.guild_id:
         speech = run_pipeline.await_args.kwargs["ctx"].speech
         if expired:
             assert speech is None
@@ -380,7 +417,7 @@ def voice_reply(monkeypatch):
         statemanager=None,
         llm=SimpleNamespace(get_response=ask),
         voice_session=SimpleNamespace(room=ROOM, has_listeners=lambda _: True),
-        get_channel=lambda _: SimpleNamespace(send=send),
+        get_channel=lambda _: SimpleNamespace(guild=SimpleNamespace(id=1), send=send),
     )
     monkeypatch.setattr(processor, "ECHO_PROMPT_TO_CHAT", False)
     monkeypatch.setattr(unified, "_redis_lpush", push)
@@ -479,7 +516,7 @@ def test_voice_response_resumes_from_its_last_discord_chunk(monkeypatch, restart
         statemanager=None,
         llm=SimpleNamespace(get_response=llm),
         voice_session=SimpleNamespace(room=ROOM, has_listeners=lambda _: False),
-        get_channel=lambda _: SimpleNamespace(send=send),
+        get_channel=lambda _: SimpleNamespace(guild=SimpleNamespace(id=1), send=send),
     )
     redis = SimpleNamespace(get=AsyncMock(side_effect=checkpoints.get), set=AsyncMock(side_effect=save))
     claim = SimpleNamespace(redis=redis, name="voice", settle=AsyncMock())
