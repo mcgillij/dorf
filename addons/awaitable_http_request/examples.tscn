@@ -1,4 +1,4 @@
-[gd_scene load_steps=3 format=3 uid="uid://bnqsp15ey3wrl"]
+[gd_scene format=3 uid="uid://bnqsp15ey3wrl"]
 
 [ext_resource type="Script" uid="uid://dv8yjm3k2kyv5" path="res://addons/awaitable_http_request/awaitable_http_request.gd" id="1_b05hb"]
 
@@ -71,10 +71,10 @@ func request_image() -> PackedByteArray:
 #endregion
 "
 
-[node name="Press F6 to run examples" type="Node" node_paths=PackedStringArray("http")]
+[node name="Press F6 to run examples" type="Node" unique_id=1498083310 node_paths=PackedStringArray("http")]
 editor_description = "This scene is not required and may be deleted freely."
 script = SubResource("GDScript_qphse")
 http = NodePath("AwaitableHTTPRequest")
 
-[node name="AwaitableHTTPRequest" type="HTTPRequest" parent="."]
+[node name="AwaitableHTTPRequest" type="HTTPRequest" parent="." unique_id=366000418]
 script = ExtResource("1_b05hb")

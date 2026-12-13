@@ -1,4 +1,4 @@
-[gd_scene load_steps=9 format=3 uid="uid://l735hkmnjjh5"]
+[gd_scene format=3 uid="uid://l735hkmnjjh5"]
 
 [ext_resource type="Script" uid="uid://djscrenns3xsb" path="res://bot.gd" id="1_6e6p7"]
 [ext_resource type="PackedScene" uid="uid://dl2k1ph046i2p" path="res://prefab/text_input_window.tscn" id="2_4qqjq"]
@@ -14,7 +14,7 @@ animations = [{
 "duration": 1.0,
 "texture": ExtResource("3_pbiqb")
 }],
-"loop": true,
+"loop": 1,
 "name": &"idle",
 "speed": 5.0
 }, {
@@ -25,7 +25,7 @@ animations = [{
 "duration": 1.0,
 "texture": ExtResource("3_pbiqb")
 }],
-"loop": true,
+"loop": 1,
 "name": &"talking",
 "speed": 5.0
 }, {
@@ -36,31 +36,31 @@ animations = [{
 "duration": 1.0,
 "texture": ExtResource("6_dfvr4")
 }],
-"loop": true,
+"loop": 1,
 "name": &"thinking",
 "speed": 5.0
 }]
 
-[node name="Bot" type="Control" node_paths=PackedStringArray("http", "state_http")]
+[node name="Bot" type="Control" unique_id=1192504178 node_paths=PackedStringArray("http", "state_http")]
 layout_mode = 3
 anchors_preset = 0
 script = ExtResource("1_6e6p7")
 http = NodePath("AwaitableHTTPRequest")
 state_http = NodePath("StatePoll")
 
-[node name="AwaitableHTTPRequest" type="HTTPRequest" parent="."]
+[node name="AwaitableHTTPRequest" type="HTTPRequest" parent="." unique_id=651815284]
 script = ExtResource("2_noa4f")
 
-[node name="StatePoll" type="HTTPRequest" parent="."]
+[node name="StatePoll" type="HTTPRequest" parent="." unique_id=821207038]
 timeout = 2.0
 script = ExtResource("2_noa4f")
 
-[node name="TextInputWindow" parent="." instance=ExtResource("2_4qqjq")]
+[node name="TextInputWindow" parent="." unique_id=1589436706 instance=ExtResource("2_4qqjq")]
 position = Vector2i(-172, -22)
 visible = false
 always_on_top = true
 
-[node name="dorf" type="AnimatedSprite2D" parent="."]
+[node name="dorf" type="AnimatedSprite2D" parent="." unique_id=1425606277]
 unique_name_in_owner = true
 position = Vector2(128, 128)
 scale = Vector2(0.25, 0.25)

@@ -1,4 +1,4 @@
-[gd_scene load_steps=4 format=3 uid="uid://dl2k1ph046i2p"]
+[gd_scene format=3 uid="uid://dl2k1ph046i2p"]
 
 [ext_resource type="Script" uid="uid://bqyjmj42cpvn8" path="res://prefab/input_window.gd" id="1_cnt15"]
 
@@ -10,21 +10,22 @@ keycode = 4194309
 [sub_resource type="Shortcut" id="Shortcut_nclul"]
 events = [SubResource("InputEventKey_1ikxv")]
 
-[node name="TextInputWindow" type="Window"]
+[node name="TextInputWindow" type="Window" unique_id=680825402]
+oversampling_override = 1.0
 title = "Ask Dorf"
 position = Vector2i(0, 36)
 size = Vector2i(600, 460)
 min_size = Vector2i(380, 400)
 script = ExtResource("1_cnt15")
 
-[node name="Panel" type="Panel" parent="."]
+[node name="Panel" type="Panel" parent="." unique_id=1471537784]
 anchors_preset = 15
 anchor_right = 1.0
 anchor_bottom = 1.0
 grow_horizontal = 2
 grow_vertical = 2
 
-[node name="MarginContainer" type="MarginContainer" parent="Panel"]
+[node name="MarginContainer" type="MarginContainer" parent="Panel" unique_id=529929365]
 layout_mode = 1
 anchors_preset = 15
 anchor_right = 1.0
@@ -36,85 +37,85 @@ theme_override_constants/margin_top = 12
 theme_override_constants/margin_right = 16
 theme_override_constants/margin_bottom = 12
 
-[node name="VBoxContainer" type="VBoxContainer" parent="Panel/MarginContainer"]
+[node name="VBoxContainer" type="VBoxContainer" parent="Panel/MarginContainer" unique_id=1664416020]
 layout_mode = 2
 theme_override_constants/separation = 8
 
-[node name="Label" type="Label" parent="Panel/MarginContainer/VBoxContainer"]
+[node name="Label" type="Label" parent="Panel/MarginContainer/VBoxContainer" unique_id=578261496]
 layout_mode = 2
 text = "Prompt"
 
-[node name="text_input" type="TextEdit" parent="Panel/MarginContainer/VBoxContainer"]
+[node name="text_input" type="TextEdit" parent="Panel/MarginContainer/VBoxContainer" unique_id=930779875]
 unique_name_in_owner = true
 custom_minimum_size = Vector2(0, 100)
 layout_mode = 2
 placeholder_text = "Ask a question"
 wrap_mode = 1
 
-[node name="Actions" type="HBoxContainer" parent="Panel/MarginContainer/VBoxContainer"]
+[node name="Actions" type="HBoxContainer" parent="Panel/MarginContainer/VBoxContainer" unique_id=308796318]
 layout_mode = 2
 theme_override_constants/separation = 8
 
-[node name="SendButton" type="Button" parent="Panel/MarginContainer/VBoxContainer/Actions"]
+[node name="SendButton" type="Button" parent="Panel/MarginContainer/VBoxContainer/Actions" unique_id=508744365]
 unique_name_in_owner = true
 custom_minimum_size = Vector2(96, 0)
 layout_mode = 2
 shortcut = SubResource("Shortcut_nclul")
 text = "Send"
 
-[node name="RetryButton" type="Button" parent="Panel/MarginContainer/VBoxContainer/Actions"]
+[node name="RetryButton" type="Button" parent="Panel/MarginContainer/VBoxContainer/Actions" unique_id=852106772]
 unique_name_in_owner = true
 visible = false
 custom_minimum_size = Vector2(96, 0)
 layout_mode = 2
-text = "Retry"
 tooltip_text = "Resume the previous request and keep your draft."
+text = "Retry"
 
-[node name="RequestStatus" type="Label" parent="Panel/MarginContainer/VBoxContainer"]
+[node name="RequestStatus" type="Label" parent="Panel/MarginContainer/VBoxContainer" unique_id=1522143494]
 unique_name_in_owner = true
 custom_minimum_size = Vector2(0, 40)
 layout_mode = 2
 autowrap_mode = 3
 
-[node name="AnswerHeader" type="HBoxContainer" parent="Panel/MarginContainer/VBoxContainer"]
+[node name="AnswerHeader" type="HBoxContainer" parent="Panel/MarginContainer/VBoxContainer" unique_id=641431191]
 layout_mode = 2
 theme_override_constants/separation = 8
 
-[node name="ResponseLabel" type="Label" parent="Panel/MarginContainer/VBoxContainer/AnswerHeader"]
+[node name="ResponseLabel" type="Label" parent="Panel/MarginContainer/VBoxContainer/AnswerHeader" unique_id=1127468343]
 layout_mode = 2
 size_flags_horizontal = 3
 text = "Last answer"
 
-[node name="ReplayButton" type="Button" parent="Panel/MarginContainer/VBoxContainer/AnswerHeader"]
+[node name="ReplayButton" type="Button" parent="Panel/MarginContainer/VBoxContainer/AnswerHeader" unique_id=75395324]
 unique_name_in_owner = true
 layout_mode = 2
+tooltip_text = "Replay the last answer."
 disabled = true
 text = "Replay"
-tooltip_text = "Replay the last answer."
 
-[node name="StopButton" type="Button" parent="Panel/MarginContainer/VBoxContainer/AnswerHeader"]
+[node name="StopButton" type="Button" parent="Panel/MarginContainer/VBoxContainer/AnswerHeader" unique_id=1553166317]
 unique_name_in_owner = true
 layout_mode = 2
+tooltip_text = "Stop current or pending speech."
 disabled = true
 text = "Stop"
-tooltip_text = "Stop current or pending speech."
 
-[node name="MuteButton" type="Button" parent="Panel/MarginContainer/VBoxContainer/AnswerHeader"]
+[node name="MuteButton" type="Button" parent="Panel/MarginContainer/VBoxContainer/AnswerHeader" unique_id=777089844]
 unique_name_in_owner = true
 layout_mode = 2
+tooltip_text = "Toggle pet speech."
 toggle_mode = true
 text = "Mute"
-tooltip_text = "Toggle pet speech."
 
-[node name="response" type="TextEdit" parent="Panel/MarginContainer/VBoxContainer"]
+[node name="response" type="TextEdit" parent="Panel/MarginContainer/VBoxContainer" unique_id=1347210298]
 unique_name_in_owner = true
 custom_minimum_size = Vector2(0, 120)
 layout_mode = 2
 size_flags_vertical = 3
-editable = false
-wrap_mode = 1
 theme_override_colors/font_color = Color(1, 1, 1, 1)
 theme_override_font_sizes/font_size = 15
+editable = false
+wrap_mode = 1
 
 [connection signal="pressed" from="Panel/MarginContainer/VBoxContainer/Actions/SendButton" to="." method="_on_button_pressed"]
 [connection signal="pressed" from="Panel/MarginContainer/VBoxContainer/Actions/RetryButton" to="." method="_on_retry_pressed"]
