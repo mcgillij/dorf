@@ -107,9 +107,15 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: gradle
-      - uses: android-actions/setup-android@v3
       - name: Install Android SDK components
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          sdkmanager="$(find "$sdk_root" -path '*/cmdline-tools/*/bin/sdkmanager' -type f | sort | tail -n 1)"
+          test -n "$sdkmanager"
+          echo "$(dirname "$sdkmanager")" >> "$GITHUB_PATH"
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          yes | "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "platform-tools" >/dev/null
       - name: Preflight tests
         working-directory: android-app
         run: python3 -m unittest discover -s tests
