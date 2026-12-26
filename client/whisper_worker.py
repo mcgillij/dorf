@@ -486,6 +486,12 @@ class WhisperWorker:
             await sweep_old_documents(max_age_days=90)
         except Exception:
             logger.exception("whisper.chroma_sweep_failed")
+        try:
+            from bot.history import sweep_chat_history
+
+            await asyncio.to_thread(sweep_chat_history)
+        except Exception:
+            logger.exception("whisper.chat_history_sweep_failed")
 
     async def process_audio(self):
         """Process audio paths from the Redis queue."""

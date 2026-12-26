@@ -8,24 +8,36 @@ import logging
 from bot.tools.searxng_search import search_internet
 from bot.tools.registry import DIAGNOSTIC_TOOLS, PUBLIC_TOOLS, TOOL_QUERY_SUFFIX
 
+from bot.config import LLM_MAX_CONCURRENCY, LLM_TIMEOUT_S
 from bot.constants import MAX_PREDICTION_ROUNDS
 from bot.chroma import RAGContextBuilder, collection
 
 rag_builder = RAGContextBuilder(collection, search_internet, similarity_threshold=0.5)
 logger = logging.getLogger(__name__)
+Chat = lms.Chat
 
 
 class LLMConfigError(RuntimeError):
     """Raised when the LM Studio model's prompt template is misconfigured (e.g. missing bosToken)."""
 
 
-_LLM_CALL_TIMEOUT_S = 120
+class LLMRequestError(Exception):
+    """The LLM request failed (timeout/unreachable/error response)."""
+
+
+_LLM_CALL_TIMEOUT_S = LLM_TIMEOUT_S
 _ACT_CALL_TIMEOUT_S = 300
 
 # Cancellation cannot stop synchronous SDK work. Keep its slot occupied
 # until the real call exits and avoid flooding the default I/O executor.
 _tool_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="model-tools")
 _tool_slots = BoundedSemaphore(2)
+
+# Chat responses are bounded separately from tool calls so a timed-out
+# synchronous prediction cannot spawn an unbounded number of worker threads.
+_chat_pool = ThreadPoolExecutor(
+    max_workers=LLM_MAX_CONCURRENCY, thread_name_prefix="model-chat"
+)
 
 
 async def _run_tool_call(call):
@@ -52,6 +64,42 @@ async def get_model():
             if _model is None:
                 _model = await _run_tool_call(lms.llm)
     return _model
+
+
+async def respond_chat(chat: "lms.Chat", *, timeout: float | None = None) -> str:
+    """Send one chat to the loaded LM Studio model off the event loop."""
+    loop = asyncio.get_running_loop()
+    effective_timeout = _LLM_CALL_TIMEOUT_S if timeout is None else timeout
+
+    async def _run():
+        model = await get_model()
+        return await loop.run_in_executor(_chat_pool, lambda: model.respond(chat))
+
+    try:
+        result = await asyncio.wait_for(_run(), timeout=effective_timeout)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.error("model.failed stage=respond_chat error=%s", type(e).__name__)
+        if isinstance(e, LLMConfigError):
+            raise
+        error_text = str(e)
+        if "bosToken" in error_text or "ValidationError" in error_text:
+            raise LLMConfigError(
+                "Model configuration issue: the LM Studio model's prompt template is missing required fields. Please check your LM Studio model configuration."
+            ) from e
+        if isinstance(e, LLMRequestError):
+            raise
+        if isinstance(e, TimeoutError):
+            raise LLMRequestError("timeout") from e
+        raise LLMRequestError(type(e).__name__) from e
+
+    if isinstance(result, str):
+        return result
+    content = extract_content(result)
+    if content is None:
+        return ""
+    return content if isinstance(content, str) else str(content)
 
 
 async def wrap_model_to_indian_translate(

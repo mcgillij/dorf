@@ -1,5 +1,8 @@
+import atexit
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -10,12 +13,23 @@ import pytest
 for _name, _value in {
     "DISCORD_BOT_TOKEN": "test-discord-token",
     "NIC_DISCORD_BOT_TOKEN": "test-nic-token",
-    "AUTH_TOKEN": "test-auth-token",
     "VOICE_CHANNEL_ID": "0",
     "CHAT_CHANNEL_ID": "0",
     "GUILD_ID": "0",
 }.items():
     os.environ.setdefault(_name, _value)
+
+# Keep tests from creating or modifying a real chat history database in the
+# repository checkout, and pin history defaults regardless of the outer env.
+_CHAT_HISTORY_DIR = tempfile.mkdtemp(prefix="dorf-chat-history-")
+atexit.register(shutil.rmtree, _CHAT_HISTORY_DIR, ignore_errors=True)
+os.environ["CHAT_HISTORY_DB"] = os.path.join(_CHAT_HISTORY_DIR, "chat_history.db")
+os.environ["CHAT_HISTORY_MAX_MESSAGES"] = "40"
+os.environ["CHAT_HISTORY_MAX_AGE_DAYS"] = "14"
+os.environ["CHAT_HISTORY_MAX_CHARS"] = "8000"
+os.environ["CHAT_HISTORY_RETENTION_DAYS"] = "90"
+os.environ["LLM_TIMEOUT_S"] = "120"
+os.environ["LLM_MAX_CONCURRENCY"] = "2"
 
 # Make `import bot...` work when pytest runs from client/ (or anywhere).
 REPO_ROOT = Path(__file__).resolve().parents[1]

@@ -35,11 +35,9 @@ from bot.workers.voice_queue_processor import (
 from bot.workers.voice_control_worker import monitor_voice_control_queue
 
 from bot.constants import (
-    WORKSPACE,
-    NIC_WORKSPACE,
     FILTERED_RESPONSES,
 )
-from bot.config import AUTH_TOKEN, AvatarState
+from bot.config import AvatarState
 from bot.statemanager import avatar_activity
 
 logger = logging.getLogger(__name__)
@@ -251,7 +249,7 @@ class NicBot(BaseBot):
     def __init__(self, *args, **kwargs):
         super().__init__(name="nic_bot", prefix="#", persona="nic", *args, **kwargs)
         self.add_command(nic)
-        self.llm = LLMClient(AUTH_TOKEN, NIC_WORKSPACE)
+        self.llm = LLMClient("nic")
 
     async def on_ready(self):
         await super().on_ready()
@@ -290,7 +288,7 @@ class DerfBot(BaseBot):
         super().__init__(name="derfbot", prefix="!", persona="derf", *args, **kwargs)
         logger.info("attaching derf command")
         self.add_command(derf)
-        self.llm = LLMClient(AUTH_TOKEN, WORKSPACE)
+        self.llm = LLMClient("derf")
 
     async def on_ready(self):
         await super().on_ready()

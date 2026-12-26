@@ -1,9 +1,10 @@
 import asyncio
 import json
 import time
+from hashlib import sha256
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -20,32 +21,97 @@ def test_discord_scope_and_stateless_private_calls(monkeypatch):
     redis = Mock()
     monkeypatch.setattr(processing, "redis_client", redis)
     monkeypatch.setattr(worker, "_publish_result", AsyncMock())
-    http = MagicMock()
-    http.__aenter__.return_value = http
-    response = http.post.return_value.__aenter__.return_value
-    response.status = 200
-    response.json = AsyncMock(return_value={"textResponse": "hello"})
-    monkeypatch.setattr(utilities.aiohttp, "ClientSession", Mock(return_value=http))
-    bot = SimpleNamespace(llm=utilities.LLMClient("token", "workspace"))
+    calls = []
+
+    async def fake_get_response(self, message, **kwargs):
+        calls.append((message, kwargs))
+        return "hello"
+
+    monkeypatch.setattr(utilities.LLMClient, "get_response", fake_get_response)
+    bot = SimpleNamespace(llm=utilities.LLMClient("derf"))
+    scopes = [
+        (1, 2, 3),
+        (1, 2, 3),
+        (1, 4, 3),
+        (1, 2, 5),
+        (6, 2, 3),
+        (None, 7, 3),
+    ]
 
     async def scenario():
-        for guild, channel, author in [(1, 2, 3), (1, 2, 3), (1, 4, 3), (1, 2, 5), (6, 2, 3), (None, 7, 3)]:
-            ctx = SimpleNamespace(guild=SimpleNamespace(id=guild), channel=SimpleNamespace(id=channel),
-                                  author=SimpleNamespace(id=author))
+        for guild, channel, author in scopes:
+            ctx = SimpleNamespace(
+                guild=SimpleNamespace(id=guild),
+                channel=SimpleNamespace(id=channel),
+                author=SimpleNamespace(id=author, display_name=f"user{author}"),
+            )
             await processing.queue_derf_message_processing(ctx, "hello")
-            await worker._answer_request(queue(), redis.eval.call_args.args[-1], "response", bot)
-        for source in ("android", "android", "godot"):
-            raw = json.dumps({"unique_id": "test", "message": "hello", "source": source, "discord_session": "0"*64})
+            raw = redis.eval.call_args.args[-1]
+            queued = json.loads(raw)
+            assert queued["discord_guild_id"] == guild
+            assert queued["discord_channel_id"] == channel
+            assert queued["discord_author_id"] == author
+            assert queued["discord_author_name"] == f"user{author}"
+            await worker._answer_request(queue(), raw, "response", bot)
+        for source in ("android", "android", "godot", "text"):
+            raw = json.dumps({
+                "unique_id": "test",
+                "message": "hello",
+                "source": source,
+                "discord_session": "0" * 64,
+            })
             await worker._answer_request(queue(), raw, "response", bot)
         await bot.llm.get_response("voice")
         await bot.llm.get_response("voice")
 
     asyncio.run(scenario())
-    sessions = [call.kwargs["json"]["sessionId"] for call in http.post.call_args_list]
-    assert len(sessions) == 11
-    assert sessions[0] == sessions[1]
-    assert len(set(sessions[1:])) == 10
-    assert "0"*64 not in sessions
+    assert len(calls) == 12
+
+    text_calls = calls[: len(scopes)]
+    expected_ids = [
+        sha256(f"response_queue:{guild}:{channel}:{author}".encode()).hexdigest()
+        for guild, channel, author in scopes
+    ]
+    actual_ids = [kwargs["conversation_id"] for _, kwargs in text_calls]
+    assert actual_ids == expected_ids
+    assert actual_ids[0] == actual_ids[1]
+    assert len(set(actual_ids)) == 5
+    for (message, kwargs), (guild, channel, author) in zip(
+        text_calls, scopes, strict=True
+    ):
+        assert message == "hello"
+        assert kwargs["guild_id"] == guild
+        assert kwargs["channel_id"] == channel
+        assert kwargs["user_id"] == author
+        assert kwargs["author_name"] == f"user{author}"
+        assert kwargs["source"] == "text"
+        assert kwargs["turn_id"]
+        assert "session_id" not in kwargs
+
+    stateless = calls[len(scopes):]
+    assert len(stateless) == 6
+    assert all(kwargs == {} for _, kwargs in stateless)
+
+
+def test_legacy_text_job_without_new_metadata_uses_session(monkeypatch):
+    monkeypatch.setattr(worker, "_publish_result", AsyncMock())
+    get_response = AsyncMock(return_value="legacy reply")
+    bot = SimpleNamespace(llm=SimpleNamespace(get_response=get_response))
+    session = "a" * 64
+    raw = json.dumps({"unique_id": "legacy", "message": "hello", "discord_session": session})
+
+    asyncio.run(worker._answer_request(queue(), raw, "response", bot))
+
+    get_response.assert_awaited_once_with(
+        "hello",
+        conversation_id=session,
+        turn_id="legacy",
+        guild_id=None,
+        channel_id=None,
+        user_id=None,
+        author_name=None,
+        source="text",
+    )
 
 
 def test_stalled_tool_does_not_block_quick_check_or_start_late_fallback(monkeypatch):

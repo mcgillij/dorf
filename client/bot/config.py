@@ -1,3 +1,4 @@
+import math
 import os
 from enum import Enum
 from pathlib import Path
@@ -5,11 +6,6 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
-AUTH_TOKEN = os.getenv("AUTH_TOKEN", "")  # To LLM
-if not AUTH_TOKEN:
-    raise ValueError(
-        "AUTH_TOKEN is missing. Please set it in the environment variables."
-    )
 NIC_DISCORD_BOT_TOKEN = os.getenv("NIC_DISCORD_BOT_TOKEN", "")
 if not NIC_DISCORD_BOT_TOKEN:
     raise ValueError(
@@ -26,8 +22,6 @@ REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
 REDIS_DB = int(os.getenv("REDIS_DB", 0))
 REDIS_PASSWORD = os.getenv("REDIS_PASSWORD") or None
 
-# Constants for LLM API interaction
-LLM_HOST = os.getenv("LLM_HOST", "")
 # Discord guild id
 GUILD_ID = os.getenv("GUILD_ID", "")
 
@@ -44,12 +38,47 @@ def _require_int(name: str) -> int:
         ) from None
 
 
+def _env_int_min(name: str, default: int, minimum: int) -> int:
+    raw = os.getenv(name, str(default))
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from None
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+def _env_float_min(name: str, default: float, minimum: float) -> float:
+    raw = os.getenv(name, str(default))
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from None
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {raw!r}")
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
 # Voice Channel id
 VOICE_CHANNEL_ID = _require_int("VOICE_CHANNEL_ID")
 CAPTURE_PERSONA = os.getenv("CAPTURE_PERSONA", "derf").strip().lower()
 # Chat channel id
 CHAT_CHANNEL_ID = _require_int("CHAT_CHANNEL_ID")
-WHEREAMI = os.getenv("WHEREAMI", "")
+
+# Tunable SQLite chat history.
+CLIENT_DIR = Path(__file__).resolve().parents[1]
+CHAT_HISTORY_DB = os.getenv("CHAT_HISTORY_DB") or str(CLIENT_DIR / "chat_history.db")
+CHAT_HISTORY_MAX_MESSAGES = _env_int_min("CHAT_HISTORY_MAX_MESSAGES", 40, 1)
+CHAT_HISTORY_MAX_AGE_DAYS = _env_float_min("CHAT_HISTORY_MAX_AGE_DAYS", 14.0, 0.0)
+CHAT_HISTORY_MAX_CHARS = _env_int_min("CHAT_HISTORY_MAX_CHARS", 8000, 1)
+CHAT_HISTORY_RETENTION_DAYS = _env_float_min("CHAT_HISTORY_RETENTION_DAYS", 90.0, 0.0)
+
+# Direct LM Studio calls.
+LLM_TIMEOUT_S = _env_float_min("LLM_TIMEOUT_S", 120.0, 1.0)
+LLM_MAX_CONCURRENCY = _env_int_min("LLM_MAX_CONCURRENCY", 2, 1)
 
 # Tool-call framework
 # Remote hosts queried over SSH by the status tools (comma separated). The

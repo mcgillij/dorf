@@ -23,7 +23,6 @@ EXAMPLES = (
 CLIENT_FILL = {
     "DISCORD_BOT_TOKEN": "fake-discord-token",
     "NIC_DISCORD_BOT_TOKEN": "fake-nic-token",
-    "AUTH_TOKEN": "fake-auth-token",
     "VOICE_CHANNEL_ID": "123456789",
     "CHAT_CHANNEL_ID": "987654321",
     "GUILD_ID": "555555555",
@@ -66,7 +65,7 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(root_env["DORF_API_TOKEN"], api_env["DORF_API_TOKEN"])
         self.assertTrue(client_env["REDIS_PASSWORD"])
         self.assertEqual(client_env["REDIS_PASSWORD"], api_env["REDIS_PASSWORD"])
-        self.assertEqual(client_env["LLM_HOST"], "127.0.0.1:3001")
+        self.assertEqual(client_env["CHAT_HISTORY_MAX_MESSAGES"], "40")
         self.assertNotIn(root_env["DORF_API_TOKEN"], " ".join(actions))
         self.assertNotIn(client_env["REDIS_PASSWORD"], " ".join(actions))
 
@@ -74,7 +73,7 @@ class PreflightTest(unittest.TestCase):
         preflight.init_env(self.root)
         preflight.write_env_updates(
             self.root / "client" / ".env",
-            {**CLIENT_FILL, "AUTH_TOKEN": "keep-this-token"},
+            {**CLIENT_FILL, "CHAT_HISTORY_MAX_MESSAGES": "55"},
         )
         original_root = preflight.read_env(self.root / ".env")
         original_client = preflight.read_env(self.root / "client" / ".env")
@@ -99,7 +98,7 @@ class PreflightTest(unittest.TestCase):
         root_env = preflight.read_env(self.root / ".env")
         self.assertEqual(api_env["REDIS_PASSWORD"], client_env["REDIS_PASSWORD"])
         self.assertEqual(api_env["DORF_API_TOKEN"], root_env["DORF_API_TOKEN"])
-        self.assertEqual(client_env["AUTH_TOKEN"], "keep-this-token")
+        self.assertEqual(client_env["CHAT_HISTORY_MAX_MESSAGES"], "55")
         for rel in (".env", "client/.env", "api/.env"):
             self.assertEqual(
                 stat.S_IMODE((self.root / rel).stat().st_mode), 0o600
@@ -124,7 +123,7 @@ class PreflightTest(unittest.TestCase):
     def test_validate_allows_nonempty_placeholder_like_values(self):
         self.init_and_fill()
         preflight.write_env_updates(
-            self.root / "client" / ".env", {"AUTH_TOKEN": "replace-me"}
+            self.root / "client" / ".env", {"DISCORD_BOT_TOKEN": "replace-me"}
         )
         self.assertEqual(preflight.validate(self.root), [])
 

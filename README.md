@@ -19,10 +19,12 @@ test -e client/.env || install -m 600 client/.env.example client/.env
 test -e api/.env || install -m 600 api/.env.example api/.env
 ```
 
-In `client/.env`, set the two Discord bot tokens, the guild and channel IDs,
-and the LLM host and API token. Give the bots access to the configured chat and
-voice channels and enable the Message Content, Server Members, and Presence
-intents for both Discord applications. Set a Redis password in `client/.env`
+In `client/.env`, set the two Discord bot tokens and the guild and channel IDs.
+Run LM Studio's local server with the model loaded; the bots call it directly,
+and tool calls use that same loaded model. Give the bots access to the
+configured chat and voice channels and enable the Message Content, Server
+Members, and Presence intents for both Discord applications. Set a Redis
+password in `client/.env`
 and use the same password, host, port, and database in `api/.env`. The sample
 files use Redis database `0`.
 

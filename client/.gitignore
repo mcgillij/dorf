@@ -9,11 +9,12 @@ __pycache__/
 .ruff_cache/
 spack
 frieren
-# Local ComfyUI workflows and prompt files. See README.md.
+# Local ComfyUI workflows and prompt files. See README.md. Tracked bot
+# persona prompts live under bot/prompts/.
 *.json
 !examples/
 !examples/**/*.json
-prompts/
+/prompts/
 docs/
 models/
 logs/
