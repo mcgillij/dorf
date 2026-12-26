@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import logging
 import time
@@ -18,6 +19,45 @@ from rapidfuzz import fuzz
 
 logger = logging.getLogger(__name__)
 
+HELP_PAGE_SIZE = 8
+
+
+def _command_usage(cmd, prefix):
+    signature = getattr(cmd, "signature", "") or ""
+    if not signature:
+        params = getattr(cmd, "clean_params", {}) or {}
+        signature = " ".join(f"<{name}>" for name in params)
+    return f"{prefix}{cmd.name}" + (f" {signature}" if signature else "")
+
+
+def _command_doc(cmd):
+    return inspect.cleandoc(getattr(cmd, "help", "") or "")
+
+
+def _permission_hints(cmd):
+    """Extract permission requirements from has_permissions-style checks."""
+    hints = []
+    for check in getattr(cmd, "checks", ()) or ():
+        predicate = getattr(check, "predicate", None) or check
+        code = getattr(predicate, "__code__", None)
+        closure = getattr(predicate, "__closure__", None)
+        if not code or not closure:
+            continue
+        for name, cell in zip(code.co_freevars, closure):
+            if name != "perms":
+                continue
+            try:
+                perms = cell.cell_contents
+            except ValueError:
+                continue
+            if not isinstance(perms, dict) or not perms:
+                continue
+            needed = [perm for perm, enabled in perms.items() if enabled]
+            needed += [f"not {perm}" for perm, enabled in perms.items() if not enabled]
+            if needed:
+                hints.append("requires " + ", ".join(needed))
+    return hints
+
 
 class MiscCog(commands.Cog):
     def __init__(self, bot):
@@ -25,20 +65,116 @@ class MiscCog(commands.Cog):
         self.bot.launch_time = discord.utils.utcnow()
         # channel_id -> last "chup" reply timestamp (per-channel rate limit)
         self._last_chup_reply = {}
+        # Replace Discord's built-in help command so `help` can live here with
+        # the current prefix, docstrings, categories and permissions.
+        if isinstance(getattr(bot, "help_command", None), commands.DefaultHelpCommand):
+            bot.help_command = None
 
-    @commands.command(name="list", aliases=["commands"])
-    async def list_commands(self, ctx):
-        """Lists all commands, their parameter combinations, and aliases."""
-        command_details = []
-        for cmd in self.bot.commands:
-            params = ", ".join(cmd.clean_params.keys())
-            aliases = ", ".join(cmd.aliases) if cmd.aliases else "None"
-            command_details.append(f"!{cmd.name}({params}) - Aliases: [{aliases}]")
-        # One message per 2000 chars: !list used to exceed Discord's limit
-        # and raise once the command count grew.
-        text = "Available commands:\n" + "\n".join(command_details)
-        for chunk in split_message(text):
+    def _help_entries(self):
+        entries = []
+        seen = set()
+        for cmd in getattr(self.bot, "commands", ()) or ():
+            name = getattr(cmd, "name", None)
+            if not name or name in seen or getattr(cmd, "hidden", False):
+                continue
+            seen.add(name)
+            cog = getattr(cmd, "cog", None)
+            category = (
+                getattr(cog, "qualified_name", None)
+                or getattr(cmd, "cog_name", None)
+                or "General"
+            )
+            entries.append((category, name, cmd))
+        entries.sort(key=lambda item: (str(item[0]).lower(), item[1].lower()))
+        return entries
+
+    def _format_help_entry(self, cmd, prefix):
+        usage = _command_usage(cmd, prefix)
+        doc = _command_doc(cmd)
+        summary = doc.splitlines()[0].strip() if doc else ""
+        lines = [f"**{usage}**"]
+        if summary:
+            lines.append(summary)
+        extras = []
+        aliases = [alias for alias in getattr(cmd, "aliases", ()) if alias]
+        if aliases:
+            extras.append("aliases: " + ", ".join(f"{prefix}{alias}" for alias in aliases))
+        hints = _permission_hints(cmd)
+        if hints:
+            extras.append("; ".join(hints))
+        if extras:
+            lines.append("  " + " | ".join(extras))
+        return "\n".join(lines)
+
+    async def _send_help_page(self, ctx, page):
+        prefix = getattr(ctx, "prefix", None) or "!"
+        entries = self._help_entries()
+        if not entries:
+            await ctx.send("No commands available.")
+            return
+        total_pages = max(1, (len(entries) + HELP_PAGE_SIZE - 1) // HELP_PAGE_SIZE)
+        if page < 1 or page > total_pages:
+            await ctx.send(
+                f"Page {page} does not exist. There are {total_pages} help page(s)."
+            )
+            return
+        start = (page - 1) * HELP_PAGE_SIZE
+        lines = [f"**Help - Page {page}/{total_pages}** (prefix `{prefix}`)"]
+        current_category = None
+        for category, _name, cmd in entries[start : start + HELP_PAGE_SIZE]:
+            if category != current_category:
+                lines.append(f"\n__**{category}**__")
+                current_category = category
+            lines.append(self._format_help_entry(cmd, prefix))
+        lines.append(
+            f"\nUse `{prefix}help <page>` to page through commands or "
+            f"`{prefix}help <command>` for details."
+        )
+        for chunk in split_message("\n".join(lines)):
             await ctx.send(chunk)
+
+    async def _send_command_detail(self, ctx, cmd):
+        prefix = getattr(ctx, "prefix", None) or "!"
+        lines = [f"**{_command_usage(cmd, prefix)}**"]
+        doc = _command_doc(cmd)
+        if doc:
+            lines.append(doc)
+        aliases = [alias for alias in getattr(cmd, "aliases", ()) if alias]
+        if aliases:
+            lines.append("Aliases: " + ", ".join(f"{prefix}{alias}" for alias in aliases))
+        hints = _permission_hints(cmd)
+        if hints:
+            lines.append("Permissions: " + "; ".join(hints))
+        for chunk in split_message("\n".join(lines)):
+            await ctx.send(chunk)
+
+    @commands.command(name="help", aliases=["list", "commands"])
+    async def help(self, ctx, *, arg: str = None):
+        """Show commands by category, with usage, aliases and permission hints.
+        Use `help <page>` to page through commands or `help <command>` for details."""
+        prefix = getattr(ctx, "prefix", None) or "!"
+        if arg is None or not str(arg).strip():
+            await self._send_help_page(ctx, 1)
+            return
+        arg = str(arg).strip()
+        if arg.isdigit():
+            await self._send_help_page(ctx, int(arg))
+            return
+        name = arg[len(prefix) :] if prefix and arg.startswith(prefix) else arg
+        cmd = None
+        if hasattr(self.bot, "get_command"):
+            cmd = self.bot.get_command(name)
+        if cmd is None:
+            for candidate in getattr(self.bot, "commands", ()) or ():
+                if name == getattr(candidate, "name", None) or name in getattr(
+                    candidate, "aliases", ()
+                ):
+                    cmd = candidate
+                    break
+        if cmd is None:
+            await ctx.send(f"No command called `{arg}`. Try `{prefix}help`.")
+            return
+        await self._send_command_detail(ctx, cmd)
 
     @commands.command(name="deadletters")
     @commands.has_permissions(manage_messages=True)

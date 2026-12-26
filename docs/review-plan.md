@@ -40,7 +40,7 @@ The [root checks](../README.md#verify-changes) and [Android checks](../android-a
 | Ruff and Python suites | Ruff passed. 346 client tests and 34 API tests passed. The client emitted 71 dependency warnings. |
 | Disposable Redis 8 | All 13 tests skipped by the offline suites passed separately, four client and nine API. |
 | Android | Six loopback preflight tests and 36 JVM tests passed. The debug APK built. Lint found zero errors and two existing warnings. The project retains target SDK 35. The flagged background belongs to an inflated result row inside a panel. |
-| Godot 4.7.2 | Headless import, five-frame smoke test and loopback scene regression passed. |
+| Godot 4.8 | Headless import, five-frame smoke test and loopback scene regression passed. |
 
 In synthetic probes, a 25 ms timer fired at 26 ms while a 48-message burst waited on a metrics write lock. Eight simulated 40 ms host probes took 321 ms sequentially and 80 ms with the shared pool. Six simulated 40 ms page fetches took 82 ms with three workers. The idle-buffer probe released all drained buffers after 31 seconds. These are local measurements. They do not establish production latency, phone frame timing or live answer quality.
 
@@ -74,7 +74,7 @@ Three reviewers covered voice, Discord features, and the Android and Godot clien
 | API pytest | 26 passed |
 | Android preflight | 6 passed using local loopback |
 | Android offline debug build, JVM tests and lint | Build passed, 26 tests passed, 0 lint errors. Two warnings cover target API age and possible overdraw in `result_row.xml`. |
-| Godot 4.7.2 headless import and five frames | Passed. No script or engine errors. This ends before the first normal state poll. |
+| Godot 4.8 headless import and five frames | Passed. No script or engine errors. This ends before the first normal state poll. |
 
 **Reproduced** indicates a test, isolated probe or synthetic fixture. Other findings follow from the cited code paths. Conditional cases state their prerequisite. Timings and memory figures below describe those probes only. No production throughput was measured. Live Discord, Redis scripts, Whisper, model backends, GPU synthesis, ComfyUI, real phone playback and Tailscale were outside the test run.
 

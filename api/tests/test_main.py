@@ -1,4 +1,5 @@
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest.mock import Mock
@@ -447,3 +448,158 @@ def test_timed_out_pet_request_can_be_fetched_later(api, monkeypatch):
     db.set("pet_response:late", "saved")
     for _ in range(2):
         assert client.post("/api/fetch_response", json={"unique_id": "late"}).json() == {"response": "saved"}
+
+
+def test_openapi_documents_paths_schemas_and_constraints(api):
+    client, _ = api
+    response = client.get("/openapi.json")
+    assert response.status_code == 200
+    spec = response.json()
+    assert spec["info"]["title"] == "DORF API"
+    assert spec["info"]["version"] == "0.1.0"
+    assert spec["info"]["description"]
+
+    expected_paths = {
+        "/api/avatar_state",
+        "/api/health",
+        "/api/pet/status",
+        "/api/process_query",
+        "/api/fetch_response",
+        "/api/pet/requests/{request_id}",
+        "/api/pet/requests/{request_id}/speech",
+        "/api/tts/{unique_id}",
+    }
+    assert expected_paths <= set(spec["paths"])
+
+    schemas = spec["components"]["schemas"]
+    for name in (
+        "ProcessQueryRequest",
+        "FollowUpContext",
+        "FetchResponseRequest",
+        "ProcessQueryResponse",
+        "FetchResponse",
+        "RequestStatusResponse",
+        "SpeechRequestResponse",
+        "PetStatusResponse",
+        "HealthResponse",
+        "AvatarStateResponse",
+        "ErrorResponse",
+    ):
+        assert name in schemas, name
+
+    process_query = spec["paths"]["/api/process_query"]["post"]
+    assert process_query["requestBody"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ProcessQueryRequest"
+    }
+    query_schema = schemas["ProcessQueryRequest"]["properties"]["query"]
+    assert query_schema["minLength"] == 1
+    assert query_schema["maxLength"] == 4000
+    context_schema = schemas["FollowUpContext"]["properties"]
+    assert context_schema["question"]["maxLength"] == 1000
+    assert context_schema["answer"]["maxLength"] == 4000
+    assert schemas["FetchResponse"]["additionalProperties"] is True
+    assert {"detail", "code", "request_id"} <= set(schemas["ErrorResponse"]["properties"])
+
+    request_param = spec["paths"]["/api/pet/requests/{request_id}"]["get"]["parameters"][0]
+    assert request_param["name"] == "request_id"
+    assert request_param["schema"]["pattern"]
+    tts_param = spec["paths"]["/api/tts/{unique_id}"]["get"]["parameters"][0]
+    assert tts_param["name"] == "unique_id"
+    assert "pattern" not in tts_param["schema"]
+    health_schema = spec["paths"]["/api/health"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+    assert health_schema == {"$ref": "#/components/schemas/HealthResponse"}
+    for operation in spec["paths"].values():
+        for route in operation.values():
+            for status, response_doc in route["responses"].items():
+                if status.startswith(("4", "5")):
+                    assert response_doc["content"]["application/json"]["schema"] == {
+                        "$ref": "#/components/schemas/ErrorResponse"
+                    }
+
+
+def test_request_id_header_is_generated_and_echoed(api):
+    client, _ = api
+    generated = client.get("/api/health")
+    assert re.fullmatch(r"[0-9a-f]{32}", generated.headers["X-Request-ID"])
+
+    echoed = client.get("/api/health", headers={"X-Request-ID": "client-request_7"})
+    assert echoed.headers["X-Request-ID"] == "client-request_7"
+
+    replaced = client.get("/api/health", headers={"X-Request-ID": "bad/value"})
+    assert replaced.headers["X-Request-ID"] != "bad/value"
+    assert re.fullmatch(r"[0-9a-f]{32}", replaced.headers["X-Request-ID"])
+
+
+def test_uniform_error_payload_preserves_detail_and_headers(api):
+    client, _ = api
+    invalid = client.post(
+        "/api/process_query",
+        json={"query": 42},
+        headers={"X-Request-ID": "req-422"},
+    )
+    assert invalid.status_code == 422
+    assert invalid.json() == {
+        "detail": "Missing 'query' string field",
+        "code": "unprocessable_entity",
+        "request_id": "req-422",
+    }
+    assert invalid.headers["X-Request-ID"] == "req-422"
+
+    missing_tts = client.get("/api/tts/nope", headers={"X-Request-ID": "req-404"})
+    assert missing_tts.status_code == 404
+    assert missing_tts.headers["X-Dorf-TTS-State"] == "pending"
+    assert missing_tts.json() == {
+        "detail": "No TTS for this query",
+        "code": "not_found",
+        "request_id": "req-404",
+    }
+    assert missing_tts.headers["X-Request-ID"] == "req-404"
+
+    unknown_route = client.get("/api/not-a-route", headers={"X-Request-ID": "req-route"})
+    assert unknown_route.status_code == 404
+    assert unknown_route.json() == {
+        "detail": "Not Found",
+        "code": "not_found",
+        "request_id": "req-route",
+    }
+
+
+def test_fetch_response_validation_error_uses_uniform_schema(api):
+    client, _ = api
+    response = client.post(
+        "/api/fetch_response",
+        json={"unique_id": 42},
+        headers={"X-Request-ID": "fetch-bad"},
+    )
+    assert response.status_code == 422
+    body = response.json()
+    assert isinstance(body["detail"], str)
+    assert body["code"] == "unprocessable_entity"
+    assert body["request_id"] == "fetch-bad"
+    assert response.headers["X-Request-ID"] == "fetch-bad"
+
+
+def test_pydantic_models_are_strict_strings():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        main.ProcessQueryRequest.model_validate({"query": 42})
+    with pytest.raises(ValidationError):
+        main.ProcessQueryRequest.model_validate({"query": "   "})
+    with pytest.raises(ValidationError):
+        main.ProcessQueryRequest.model_validate({"query": "hi", "context": {"question": "q", "answer": "a"}})
+    with pytest.raises(ValidationError):
+        main.ProcessQueryRequest.model_validate(
+            {"query": "hi", "client": "android", "context": {"question": "q"}}
+        )
+    with pytest.raises(ValidationError):
+        main.FetchResponseRequest.model_validate({"unique_id": 42})
+    parsed = main.ProcessQueryRequest.model_validate(
+        {
+            "query": "hi",
+            "client": "android",
+            "context": {"question": "q", "answer": "a", "ignored": True},
+        }
+    )
+    assert parsed.context.question == "q"
+    assert parsed.context.answer == "a"

@@ -140,7 +140,7 @@ class Stack:
             for container in self.inspect(ids)
         ):
             raise StackError("The Compose project contains containers from another checkout")
-        self.command("docker", "compose", "up", "-d", *services)
+        self.command("docker", "compose", "up", "-d", "--wait", *services)
 
     def owned_dependencies(self) -> dict[str, str]:
         ids = self.command(

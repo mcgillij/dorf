@@ -11,6 +11,8 @@ spack
 frieren
 # Local ComfyUI workflows and prompt files. See README.md.
 *.json
+!examples/
+!examples/**/*.json
 prompts/
 docs/
 models/

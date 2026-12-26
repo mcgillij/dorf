@@ -60,3 +60,57 @@ export_path := "dist/dorf.x86_64"
 # Sanity-check the stack (redis/whisper/model/bot/worker/api)
 @check:
     cd client && just check
+
+# --- setup, verification, and data ------------------------------------------
+
+# Install Poetry deps and initialize .env files (no Docker/model download).
+@setup:
+    (cd client && poetry install)
+    (cd api && poetry install)
+    python3 scripts/preflight.py init-env
+    @echo "Next: fill in Discord tokens and channel IDs in client/.env,"
+    @echo "then run 'just model' in client/, 'just up', and 'just check'."
+
+# Create missing .env files and fill empty shared secrets without clobbering.
+@init-env:
+    python3 scripts/preflight.py init-env
+
+# Validate .env files, permissions, required keys, and shared-secret parity.
+@validate-env:
+    python3 scripts/preflight.py validate
+
+# Check local prerequisites and environment files.
+@doctor:
+    python3 scripts/preflight.py check
+
+# Alias for `just doctor`.
+@preflight:
+    python3 scripts/preflight.py check
+
+# Run client, API, and root script tests.
+@test:
+    bash scripts/verify.sh client-test api-test script-test
+
+# Lint client, API, and root scripts (same paths as CI).
+@lint:
+    bash scripts/verify.sh client-lint
+
+# Run the full verification suite (Android runs when ANDROID_HOME is set).
+@verify:
+    bash scripts/verify.sh all
+
+# Back up SQLite/Chroma and Redis; empty dir writes backups/dorf-<timestamp>.
+@backup dir="":
+    python3 scripts/backup.py backup {{quote(dir)}}
+
+# Restore a backup directory into client/ (prompts on a terminal).
+@restore dir:
+    python3 scripts/backup.py restore {{quote(dir)}}
+
+# Run the dorf API with auto-reload on :8100.
+@api-watch:
+    cd api && poetry run uvicorn main:app --host 127.0.0.1 --port 8100 --reload
+
+# Tail every stack log (redis, whisper server, worker, bot).
+@logs:
+    cd client && just up-logs

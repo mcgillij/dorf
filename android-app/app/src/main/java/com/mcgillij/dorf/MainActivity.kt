@@ -13,10 +13,12 @@ import android.os.Handler
 import android.os.Looper
 import android.speech.RecognizerIntent
 import android.text.Editable
+import android.text.InputFilter
 import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.WindowInsets
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
@@ -35,6 +37,8 @@ class MainActivity : Activity() {
     private lateinit var store: PetStore
     private lateinit var audio: PetAudio
     private lateinit var prompt: EditText
+    private lateinit var promptCounter: TextView
+    private lateinit var promptAction: Button
     private lateinit var status: TextView
     private lateinit var answerView: TextView
     private lateinit var send: Button
@@ -72,6 +76,12 @@ class MainActivity : Activity() {
 
     private var draftDirty = false
     private val writeDraft = Runnable { flushDraft() }
+    private var undoSnapshot: String? = null
+    private var internalEdit = false
+    private val clearUndoTimeout = Runnable {
+        undoSnapshot = null
+        render()
+    }
 
     private fun flushDraft() {
         main.removeCallbacks(writeDraft)
@@ -143,6 +153,8 @@ class MainActivity : Activity() {
         reference = store.reference
         muted = store.muted
         prompt = findViewById(R.id.prompt)
+        promptCounter = findViewById(R.id.prompt_counter)
+        promptAction = findViewById(R.id.prompt_action)
         status = findViewById(R.id.status)
         answerView = findViewById(R.id.answer)
         send = findViewById(R.id.send)
@@ -157,17 +169,30 @@ class MainActivity : Activity() {
         audio = PetAudio(this, ::render) { setStatus("The answer’s audio couldn’t be played.") }
         // Android's default EditText restoration is not scoped to the saved server.
         prompt.isSaveEnabled = false
+        prompt.filters = arrayOf(InputFilter.LengthFilter(MAX_PROMPT_CHARS))
         prompt.setText(store.draft)
         prompt.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(value: Editable?) {
+                if (!internalEdit && undoSnapshot != null) {
+                    undoSnapshot = null
+                    main.removeCallbacks(clearUndoTimeout)
+                }
                 draftDirty = true
                 main.removeCallbacks(writeDraft)
                 main.postDelayed(writeDraft, 300)
                 render()
             }
         })
+        prompt.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId != EditorInfo.IME_ACTION_SEND) return@setOnEditorActionListener false
+            if (send.isEnabled) send.performClick()
+            true
+        }
+        promptAction.setOnClickListener {
+            if (undoSnapshot != null) restoreUndo() else clearPrompt()
+        }
         findViewById<Button>(R.id.settings).setOnClickListener { showSettings() }
         findViewById<Button>(R.id.dictate).setOnClickListener { dictatePrompt() }
         send.setOnClickListener {
@@ -274,10 +299,43 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        main.removeCallbacks(clearUndoTimeout)
         settingsCall?.cancel()
         settingsDialog?.dismiss()
         workers.shutdown()
         super.onDestroy()
+    }
+
+    private fun offerUndo(previous: String) {
+        undoSnapshot = previous
+        main.removeCallbacks(clearUndoTimeout)
+        main.postDelayed(clearUndoTimeout, UNDO_TIMEOUT_MS)
+        render()
+    }
+
+    private fun clearUndo() {
+        if (undoSnapshot == null) return
+        undoSnapshot = null
+        main.removeCallbacks(clearUndoTimeout)
+    }
+
+    private fun clearPrompt() {
+        val current = prompt.text.toString()
+        if (current.isEmpty()) return
+        internalEdit = true
+        prompt.setText("")
+        internalEdit = false
+        offerUndo(current)
+    }
+
+    private fun restoreUndo() {
+        val snapshot = undoSnapshot ?: return
+        clearUndo()
+        internalEdit = true
+        prompt.setText(snapshot)
+        prompt.setSelection(prompt.length())
+        internalEdit = false
+        render()
     }
 
     @Suppress("DEPRECATION")
@@ -306,14 +364,18 @@ class MainActivity : Activity() {
         val words = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()
         if (words.isNullOrEmpty()) return
 
+        val before = prompt.text.toString()
         val separator = if (prompt.text.lastOrNull()?.isWhitespace() == false) " " else ""
+        internalEdit = true
         prompt.append(separator + words)
         prompt.setSelection(prompt.length())
+        internalEdit = false
+        if (prompt.text.toString() != before) offerUndo(before)
     }
 
     private fun sendNewPrompt() {
         val text = prompt.text.toString()
-        if (text.isNotBlank()) {
+        if (text.isNotBlank() && text.length <= MAX_PROMPT_CHARS) {
             submitFromScreen(PendingRequest(text, UUID.randomUUID().toString(), System.currentTimeMillis(), reference = reference, serverUrl = server?.url), replace = true)
         }
     }
@@ -337,6 +399,7 @@ class MainActivity : Activity() {
                 .setNegativeButton(android.R.string.cancel, null).show()
             return
         }
+        clearUndo()
         flushDraft()
         audioCall?.cancel()
         audioCall = null
@@ -633,6 +696,13 @@ class MainActivity : Activity() {
         pin.visibility = if (answer?.prompt.isNullOrBlank()) View.GONE else View.VISIBLE
         pin.setText(if (isPinned(answer?.prompt)) R.string.unpin_question else R.string.pin_question)
         renderCard(answer)
+        promptCounter.text = getString(R.string.prompt_counter, prompt.length(), MAX_PROMPT_CHARS)
+        val undo = undoSnapshot
+        promptAction.setText(if (undo != null) R.string.undo_prompt else R.string.clear_prompt)
+        promptAction.contentDescription = getString(
+            if (undo != null) R.string.undo_prompt_description else R.string.clear_prompt_description
+        )
+        promptAction.isEnabled = undo != null || prompt.text.isNotBlank()
         val request = pending
         val samePrompt = request != null && request.prompt == prompt.text.toString() && request.reference == reference
         val action = when {
@@ -642,7 +712,7 @@ class MainActivity : Activity() {
             else -> R.string.ask_again
         }
         send.setText(action)
-        send.isEnabled = requestCall == null && prompt.text.isNotBlank()
+        send.isEnabled = requestCall == null && prompt.text.isNotBlank() && prompt.length() <= MAX_PROMPT_CHARS
         retry.setText(when {
             samePrompt -> R.string.ask_again
             request?.id != null -> R.string.check_reply
@@ -803,5 +873,7 @@ class MainActivity : Activity() {
         var writesInFlight = 0 // main thread only
         const val CONNECTION_URL = "connection_url"
         const val DICTATE_PROMPT = 1
+        const val MAX_PROMPT_CHARS = 4000
+        const val UNDO_TIMEOUT_MS = 6_000L
     }
 }

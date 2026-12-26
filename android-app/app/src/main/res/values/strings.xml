@@ -3,6 +3,11 @@
     <string name="prompt_label">Your question</string>
     <string name="prompt_hint">Ask Dorf a question</string>
     <string name="dictate">Dictate</string>
+    <string name="clear_prompt">Clear</string>
+    <string name="clear_prompt_description">Clear prompt</string>
+    <string name="undo_prompt">Undo</string>
+    <string name="undo_prompt_description">Undo prompt change</string>
+    <string name="prompt_counter">%1$d / %2$d</string>
     <string name="send">Send</string>
     <string name="ask_again">Ask again</string>
     <string name="retry">Retry</string>

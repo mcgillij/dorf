@@ -8,6 +8,73 @@ from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
 QUOTE_DB = "quotes.db"
+QUOTES_PER_PAGE = 5
+MAX_SEARCH_RESULTS = 100
+
+
+def _format_quote(quote_id, author, text, *, source=None, pinned=False):
+    line = f"**#{quote_id}**"
+    if pinned:
+        line += " 📌 pinned"
+    line += " "
+    if author:
+        line += f"{author}: "
+    line += text
+    if source:
+        line += f" - {source}"
+    return line
+
+
+class DeleteQuoteConfirmView(discord.ui.View):
+    """Two-button confirmation prompt for deletequote."""
+
+    def __init__(self, cog, ctx, quote_id):
+        super().__init__(timeout=60)
+        self.cog = cog
+        self.ctx = ctx
+        self.quote_id = quote_id
+        self.message = None
+
+    async def interaction_check(self, interaction):
+        theirs = getattr(getattr(interaction, "user", None), "id", None)
+        mine = getattr(getattr(self.ctx, "author", None), "id", None)
+        if theirs is not None and mine is not None and theirs != mine:
+            await interaction.response.send_message(
+                "Only the person who requested this can confirm deletion.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    def _disable_buttons(self):
+        for child in self.children:
+            child.disabled = True
+
+    async def on_timeout(self):
+        self._disable_buttons()
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction, button):
+        deleted = self.cog._delete_quote(self.ctx, self.quote_id)
+        self._disable_buttons()
+        content = (
+            f"Quote #{self.quote_id} deleted! 🗑️" if deleted else "Quote not found!"
+        )
+        await interaction.response.edit_message(content=content, view=self)
+        self.stop()
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        self._disable_buttons()
+        await interaction.response.edit_message(
+            content=f"Deletion of quote #{self.quote_id} cancelled.", view=self
+        )
+        self.stop()
 
 
 class QuoteCog(commands.Cog):
@@ -32,6 +99,10 @@ class QuoteCog(commands.Cog):
             """)
             # Older rows have no trustworthy audience. Preserve them with NULL scope.
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(quotes)")}
+            if "pinned" not in columns:
+                self.db.execute(
+                    "ALTER TABLE quotes ADD COLUMN pinned BOOLEAN DEFAULT 0"
+                )
             for column in ("guild_id", "channel_id"):
                 if column not in columns:
                     self.db.execute(f"ALTER TABLE quotes ADD COLUMN {column} INTEGER")
@@ -73,26 +144,52 @@ class QuoteCog(commands.Cog):
 
     @commands.command(name="quote", aliases=["q"])
     async def quote(self, ctx, arg=None):
-        """Show a random quote from this channel or find one by ID or keyword."""
-        query = "SELECT id, author, quote_text, source FROM quotes WHERE guild_id = ? AND channel_id = ?"
-        params = (ctx.guild.id, ctx.channel.id)
-        if arg is None:
-            query += " ORDER BY RANDOM()"
+        """Show a random quote from this channel or find one by ID or keyword.
+        Use `quote pinned` for a random pinned quote, or `quote pinned <keyword>`."""
+        arg = str(arg).strip() if arg is not None else None
+        query = (
+            "SELECT id, author, quote_text, source, pinned FROM quotes "
+            "WHERE guild_id = ? AND channel_id = ?"
+        )
+        params = [ctx.guild.id, ctx.channel.id]
+        pinned_only = False
+        keyword = None
+        by_id = False
+        if arg is None or arg == "":
+            pass
+        elif arg.lower() == "pinned":
+            pinned_only = True
+        elif arg.lower().startswith("pinned "):
+            pinned_only = True
+            keyword = arg[len("pinned ") :].strip()
         elif arg.isdigit():
+            by_id = True
             query += " AND id = ?"
-            params += (arg,)
+            params.append(arg)
         else:
-            query += " AND quote_text LIKE ?"
-            params += (f"%{arg}%",)
+            keyword = arg
+
+        if pinned_only:
+            query += " AND pinned = 1"
+        if keyword:
+            if keyword.isdigit():
+                by_id = True
+                query += " AND id = ?"
+                params.append(keyword)
+            else:
+                query += " AND quote_text LIKE ?"
+                params.append(f"%{keyword}%")
+        if not by_id and keyword is None:
+            query += " ORDER BY RANDOM()"
 
         result = self.db.execute(query + " LIMIT 1", params).fetchone()
         if not result:
             await ctx.send("Quote not found!")
             return
-        quote_id, author, text, source = result
-        formatted = f"**#{quote_id}** {author + ': ' if author else ''}{text}"
-        if source:
-            formatted += f" - {source}"
+        quote_id, author, text, source, pinned = result
+        formatted = _format_quote(
+            quote_id, author, text, source=source, pinned=bool(pinned)
+        )
         for chunk in split_message(formatted):
             await ctx.send(chunk)
 
@@ -113,44 +210,134 @@ class QuoteCog(commands.Cog):
         await ctx.send("Quote added! ✅")
 
     @commands.command(name="listquotes", aliases=["lq"])
-    async def listquotes(self, ctx, page: int = 1):
-        """List this channel's quotes, five per page."""
+    async def listquotes(self, ctx, *, page: str = "1"):
+        """List this channel's quotes, five per page.
+        Use `listquotes pinned [page]` to list only pinned quotes."""
+        pinned_only = False
+        parts = str(page).split()
+        if parts and parts[0].lower() in ("pinned", "pins", "pin"):
+            pinned_only = True
+            parts = parts[1:]
+        try:
+            page_number = int(parts[0]) if parts else 1
+        except ValueError:
+            page_number = 1
+        if page_number < 1:
+            page_number = 1
+
+        where = "guild_id = ? AND channel_id = ?"
+        params = [ctx.guild.id, ctx.channel.id]
+        if pinned_only:
+            where += " AND pinned = 1"
+        total = self.db.execute(
+            f"SELECT COUNT(*) FROM quotes WHERE {where}", params
+        ).fetchone()[0]
+        if not total:
+            await ctx.send("No quotes found on that page.")
+            return
+        total_pages = max(1, (total + QUOTES_PER_PAGE - 1) // QUOTES_PER_PAGE)
+        if page_number > total_pages:
+            await ctx.send(
+                f"No quotes found on that page. (Page {page_number} of {total_pages})"
+            )
+            return
         quotes = self.db.execute(
-            """SELECT id, author, quote_text FROM quotes
-               WHERE guild_id = ? AND channel_id = ? ORDER BY id LIMIT 5 OFFSET ?""",
-            (ctx.guild.id, ctx.channel.id, (page - 1) * 5),
+            f"""SELECT id, author, quote_text, pinned FROM quotes
+                WHERE {where} ORDER BY id LIMIT ? OFFSET ?""",
+            (*params, QUOTES_PER_PAGE, (page_number - 1) * QUOTES_PER_PAGE),
         ).fetchall()
         if not quotes:
             await ctx.send("No quotes found on that page.")
             return
-        text = "\n".join(f"**#{i}** {a + ': ' if a else ''}{q}" for i, a, q in quotes)
-        for chunk in split_message(f"**Quotes (Page {page}):**\n{text}"):
+        text = "\n".join(
+            _format_quote(quote_id, author, quote_text, pinned=bool(pinned))
+            for quote_id, author, quote_text, pinned in quotes
+        )
+        header = f"**Quotes (Page {page_number}/{total_pages})** - {total} total"
+        if pinned_only:
+            header += " [pinned only]"
+        for chunk in split_message(f"{header}\n{text}"):
             await ctx.send(chunk)
+
+    def _delete_quote(self, ctx, quote_id):
+        with self.db:
+            result = self.db.execute(
+                "DELETE FROM quotes WHERE guild_id = ? AND channel_id = ? AND id = ?",
+                (ctx.guild.id, ctx.channel.id, quote_id),
+            )
+        return result.rowcount > 0
 
     @commands.command(name="deletequote", aliases=["dq"])
     @commands.has_permissions(manage_messages=True)
     async def deletequote(self, ctx, id: int):
-        """Delete a quote from this channel by ID."""
+        """Delete a quote from this channel by ID (asks for confirmation)."""
+        exists = self.db.execute(
+            "SELECT 1 FROM quotes WHERE guild_id = ? AND channel_id = ? AND id = ?",
+            (ctx.guild.id, ctx.channel.id, id),
+        ).fetchone()
+        if not exists:
+            await ctx.send("Quote not found!")
+            return
+        view = DeleteQuoteConfirmView(self, ctx, id)
+        message = await ctx.send(
+            f"Delete quote #{id}? This cannot be undone.", view=view
+        )
+        view.message = message
+
+    @commands.command(name="pinquote", aliases=["pin"])
+    @commands.has_permissions(manage_messages=True)
+    async def pinquote(self, ctx, id: int):
+        """Pin a quote from this channel by ID."""
         with self.db:
             result = self.db.execute(
-                "DELETE FROM quotes WHERE guild_id = ? AND channel_id = ? AND id = ?",
+                "UPDATE quotes SET pinned = 1 WHERE guild_id = ? AND channel_id = ? AND id = ?",
                 (ctx.guild.id, ctx.channel.id, id),
             )
-        await ctx.send(f"Quote #{id} deleted! 🗑️" if result.rowcount else "Quote not found!")
+        if result.rowcount:
+            await ctx.send(f"Quote #{id} pinned! 📌")
+        else:
+            await ctx.send("Quote not found!")
+
+    @commands.command(name="unpinquote", aliases=["unpin"])
+    @commands.has_permissions(manage_messages=True)
+    async def unpinquote(self, ctx, id: int):
+        """Unpin a quote from this channel by ID."""
+        with self.db:
+            result = self.db.execute(
+                "UPDATE quotes SET pinned = 0 WHERE guild_id = ? AND channel_id = ? AND id = ?",
+                (ctx.guild.id, ctx.channel.id, id),
+            )
+        if result.rowcount:
+            await ctx.send(f"Quote #{id} unpinned!")
+        else:
+            await ctx.send("Quote not found!")
 
     @commands.command(name="searchquote", aliases=["sq"])
     async def searchquote(self, ctx, *, keyword):
         """Search this channel's quotes for a keyword."""
-        results = self.db.execute(
-            """SELECT id, author, quote_text FROM quotes
-               WHERE guild_id = ? AND channel_id = ? AND quote_text LIKE ? LIMIT 100""",
-            (ctx.guild.id, ctx.channel.id, f"%{keyword}%"),
-        ).fetchall()
-        if not results:
+        where = "guild_id = ? AND channel_id = ? AND quote_text LIKE ?"
+        params = (ctx.guild.id, ctx.channel.id, f"%{keyword}%")
+        total = self.db.execute(
+            f"SELECT COUNT(*) FROM quotes WHERE {where}", params
+        ).fetchone()[0]
+        if not total:
             await ctx.send("No quotes matching that keyword.")
             return
-        text = "\n".join(f"**#{i}** {a + ': ' if a else ''}{q}" for i, a, q in results)
-        await ctx.send(f"**Search Results:**\n{text}"[:2000])
+        results = self.db.execute(
+            f"""SELECT id, author, quote_text, pinned FROM quotes
+                WHERE {where} ORDER BY id LIMIT ?""",
+            (*params, MAX_SEARCH_RESULTS),
+        ).fetchall()
+        text = "\n".join(
+            _format_quote(quote_id, author, quote_text, pinned=bool(pinned))
+            for quote_id, author, quote_text, pinned in results
+        )
+        if total > len(results):
+            footer = f"Showing {len(results)} of {total} matching quotes."
+        else:
+            footer = f"{total} matching quote(s)."
+        for chunk in split_message(f"**Search Results:**\n{text}\n{footer}"):
+            await ctx.send(chunk)
 
 
 async def setup(bot):

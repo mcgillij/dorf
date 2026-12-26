@@ -141,6 +141,7 @@ func _on_input_window_send(query: String) -> void:
 	if _request_in_progress or query.strip_edges().is_empty():
 		return
 	_submitted_prompt = query
+	prompt_window.record_prompt(query)
 	_request_key = Crypto.new().generate_random_bytes(16).hex_encode()
 	_response_id = ""
 	_retry_deadline_ms = Time.get_ticks_msec() + REQUEST_RETRY_WINDOW_MS
@@ -194,6 +195,14 @@ func _run_prompt_request() -> void:
 	prompt_window.show_response(reply["response"])
 	_fetch_and_play_tts(_answer_audio_id, _tts_fetch_seq)
 
+func _http_error_detail(result: HTTPResult) -> String:
+	var body: Variant = result.body_as_json()
+	if body is Dictionary:
+		var detail: Variant = body.get("detail")
+		if detail is String:
+			return (detail as String).strip_edges()
+	return ""
+
 func _show_http_failure(result: HTTPResult) -> void:
 	if not result.success():
 		_show_send_error("Couldn’t reach the pet API. Retry to resume this request.", true)
@@ -212,7 +221,11 @@ func _show_http_failure(result: HTTPResult) -> void:
 			if result.status >= 500:
 				_show_send_error("The pet API couldn’t finish the request. Try Retry in a moment.", true)
 			else:
-				_show_send_error("The pet API rejected the request (HTTP %d)." % result.status, false)
+				var detail := _http_error_detail(result)
+				if not detail.is_empty():
+					_show_send_error(detail, false)
+				else:
+					_show_send_error("The pet API rejected the request (HTTP %d)." % result.status, false)
 
 func _sleep_s(seconds: float) -> void:
 	await get_tree().create_timer(seconds).timeout
@@ -313,14 +326,24 @@ func _post_prompt_request(endpoint: String, payload: Dictionary, retry_key := ""
 			await _sleep_s(0.5)
 	return result
 
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST or what == NOTIFICATION_EXIT_TREE:
+		if is_node_ready() and is_instance_valid(prompt_window):
+			prompt_window.flush_state()
+
 func toggle_window() -> void:
+	var input_window = $TextInputWindow
+	if input_window.visible:
+		input_window.hide()
+		return
 	var dorf_pos = get_window().position
 	var pos = dorf_pos + Vector2i(-600, 0)
 	# Don't spawn the window off-screen when the pet sits near the left edge.
 	if pos.x < 0:
 		pos.x = 0
-	$TextInputWindow.position = pos
-	$TextInputWindow.visible = not $TextInputWindow.visible
+	input_window.position = pos
+	input_window.visible = true
+	input_window.focus_prompt()
 
 func dorf_clicked() -> void:
 	toggle_window()
