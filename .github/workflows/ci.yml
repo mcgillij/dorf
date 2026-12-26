@@ -3,6 +3,14 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
   POETRY_VERSION: "2.2.1"
@@ -10,9 +18,7 @@ env:
 jobs:
   lint-test:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: client
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -28,6 +34,7 @@ jobs:
         run: python -m pip install "poetry==$POETRY_VERSION"
 
       - name: Check lockfile
+        working-directory: client
         run: poetry check --lock
 
       - name: Cache poetry
@@ -40,29 +47,20 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y portaudio19-dev
 
       - name: Install project dependencies
+        working-directory: client
         run: poetry install --no-interaction
 
       - name: Lint
-        run: poetry run ruff check bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py scripts/install_services.py scripts/capture_log.py
+        run: bash scripts/verify.sh client-lint
 
       - name: Tests
         run: |
-          poetry run python -m pytest tests/ -q
-          poetry run bash ../scripts/run-redis-tests.sh
-        env:
-          # bot.config hard-fails at import without tokens; CI only needs the
-          # imports to succeed, not real credentials.
-          DISCORD_BOT_TOKEN: ci-placeholder
-          NIC_DISCORD_BOT_TOKEN: ci-placeholder
-          AUTH_TOKEN: ci-placeholder
-          VOICE_CHANNEL_ID: "0"
-          CHAT_CHANNEL_ID: "0"
+          bash scripts/verify.sh client-test
+          bash scripts/verify.sh client-redis-test
 
   api-test:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: api
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -71,6 +69,7 @@ jobs:
       - name: Install Poetry
         run: python -m pip install "poetry==$POETRY_VERSION"
       - name: Check lockfile
+        working-directory: api
         run: poetry check --lock
       - name: Cache poetry
         uses: actions/cache@v4
@@ -78,37 +77,64 @@ jobs:
           path: ~/.cache/pypoetry
           key: poetry-api-${{ runner.os }}-${{ env.POETRY_VERSION }}-${{ hashFiles('.python-version', 'api/poetry.lock') }}
       - name: Install dependencies
+        working-directory: api
         run: poetry install --no-interaction
       - name: Contract tests
         run: |
-          poetry run python -m pytest tests/ -q
-          poetry run bash ../scripts/run-redis-tests.sh
+          bash scripts/verify.sh api-test
+          bash scripts/verify.sh api-redis-test
+
+  scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Script tests
+        run: bash scripts/verify.sh script-test
 
   android:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: android-app
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
       - name: Install Android SDK components
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
       - name: Preflight tests
+        working-directory: android-app
         run: python3 -m unittest discover -s tests
       - name: Unit tests, lint and debug APK
+        working-directory: android-app
         run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+      - name: Upload APK and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-debug
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            android-app/app/build/outputs/apk/debug/app-debug.apk
+            android-app/app/build/reports/
 
   godot-smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
-      GODOT_VERSION: "4.7.2"
-      GODOT_SHA256: cadd3204e728a35d3f13adb7fd0d7902636b79f6b95c40c265eb73b6c35329e4
+      GODOT_VERSION: "4.8"
+      GODOT_SHA256: df6cc1aa1dab73ae61bfe9607a4cbcd8e9d8312f1c2792bc7234c2c3bb3b8893
     steps:
       - uses: actions/checkout@v4
+      - name: Check Godot version matches project
+        run: |
+          grep -q "config/features=PackedStringArray(\"${GODOT_VERSION}\"" project.godot
       - name: Install Godot
         run: |
           archive="Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
@@ -117,15 +143,6 @@ jobs:
           printf '%s  %s\n' "$GODOT_SHA256" "$RUNNER_TEMP/$archive" | sha256sum --check
           unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP/godot"
       - name: Import project and run the main scene
-        run: |
-          set -o pipefail
-          export XDG_DATA_HOME="$RUNNER_TEMP/godot-data"
-          # On a clean runner the editor profiler checks its storage before the game creates it.
-          mkdir -p "$XDG_DATA_HOME/godot/app_userdata/DORF/objectdb_snapshots"
-          godot="$RUNNER_TEMP/godot/Godot_v${GODOT_VERSION}-stable_linux.x86_64"
-          "$godot" --headless --path . --import 2>&1 | tee "$RUNNER_TEMP/godot-import.log"
-          "$godot" --headless --path . --quit-after 5 2>&1 | tee "$RUNNER_TEMP/godot-run.log"
-          if grep -Eq '^(SCRIPT ERROR|ERROR):' "$RUNNER_TEMP/godot-import.log" "$RUNNER_TEMP/godot-run.log"; then
-            exit 1
-          fi
-          python3 tests/test_desktop_pet.py --godot "$godot"
+        env:
+          GODOT_BIN: ${{ runner.temp }}/godot/Godot_v4.8-stable_linux.x86_64
+        run: bash scripts/verify.sh godot

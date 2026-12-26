@@ -9,7 +9,7 @@ service in `api/`, and both Python projects use the same Redis database.
 Use Python 3.13.11, Poetry 2.2.1, and `just`. The Discord client build needs a C
 compiler and the PortAudio development headers (`portaudio19-dev` on Ubuntu).
 The full Linux stack also needs FFmpeg, libopus, Docker Compose, and an AMD ROCm
-host for the bundled Whisper image. Use Godot 4.7.2 to run the desktop pet.
+host for the bundled Whisper image. Use Godot 4.8 to run the desktop pet.
 
 ```sh
 pipx install poetry==2.2.1
@@ -49,6 +49,15 @@ included. Note that `just restart` from `client/` is narrower: it restarts
 only the app processes and leaves the Redis and Whisper containers as they
 are, so it cannot recover a stopped container.
 
+Other root tasks: `just setup` installs both Poetry projects and creates any
+missing `.env` files with generated shared secrets (run `just init-env` on its
+own to fill only empty `.env` files); `just validate-env` checks required keys,
+permissions and matching Redis/API settings; `just doctor` also checks Docker,
+FFmpeg, the Whisper model and optional TTS; `just backup` writes a consistent
+SQLite/Chroma/Redis snapshot and `just restore <dir>` restores it. `just lint`
+and `just test` cover the client, API and root scripts, and `just verify` runs
+the same checks as CI (including Godot and, with `ANDROID_HOME` set, Android).
+
 `just down` stops this checkout's background processes and Compose containers.
 Redis data stays in its volume. Run `./kill --apps-only` from `client/` to
 stop the bot, worker, and API while leaving Redis and Whisper available.
@@ -70,14 +79,24 @@ are installed. The [API reference](api/README.md) describes the pet endpoints.
 
 ## Verify changes
 
-The client imports bot configuration during tests. In a shell without bot
-credentials, set dummy values before running the suite.
+`just verify` runs the client, API and root-script checks and the Godot 4.8
+smoke/desktop regression; with `ANDROID_HOME` set it also runs the Android
+checks. The individual commands below are available for narrower loops; the
+client suite no longer needs dummy credentials exported.
+
+```sh
+just test
+just lint
+bash scripts/verify.sh godot
+```
+
+The client imports bot configuration during tests. CI and `conftest.py` supply
+unused placeholder values, so a bare pytest run works without bot credentials.
+To run the commands manually in a shell:
 
 ```sh
 (
   cd client
-  export DISCORD_BOT_TOKEN=test NIC_DISCORD_BOT_TOKEN=test AUTH_TOKEN=test
-  export VOICE_CHANNEL_ID=0 CHAT_CHANNEL_ID=0
   poetry check --lock && just lint && just test
 )
 (cd api && poetry check --lock && poetry run python -m pytest tests/ -q)
@@ -88,7 +107,7 @@ python3 tests/test_desktop_pet.py
 
 The desktop regression runs a local HTTP stub and takes about 35 seconds.
 For the real Redis script checks, run `poetry run bash ../scripts/run-redis-tests.sh`
-once from `client/` with the same dummy variables and once from `api/`.
+once from `client/` and once from `api/`.
 Each run starts a disposable Docker container on a random loopback port
 and stops it on exit. The ordinary pytest runs skip these checks.
 

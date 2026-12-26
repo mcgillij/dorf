@@ -130,7 +130,10 @@ The default input folder is `~/ComfyUI/input`.
 
 Use workflow JSON exported in ComfyUI API format. The workflows must use the
 node IDs expected by `bot/sdcog.py`. A request with missing assets reports what
-to install. `!spack` can also serve a local image from `spack/`.
+to install. Sanitized starting examples live in `client/examples/comfyui/`;
+copy them into `client/` as `war_waifus.json`, `input_spack.json`,
+`checkpoints.json` and `waifu_prompts.json`. `!spack` can also serve a local
+image from `spack/`.
 
 ## Upgrading the speech workers
 

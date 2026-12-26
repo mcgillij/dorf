@@ -1,10 +1,14 @@
 package com.mcgillij.dorf
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.ClipboardManager
+import android.content.Intent
 import android.os.Looper
 import android.media.AudioManager
+import android.speech.RecognizerIntent
+import android.view.inputmethod.EditorInfo
 import android.widget.Switch
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -333,6 +337,101 @@ class MainActivityTest {
             assertTrue(shadowOf(confirm).message.toString().contains(store.serverUrl))
             confirm.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
             assertEquals(false, store.pending()?.resume)
+        }
+    }
+
+    @Test
+    fun `prompt counter updates and input is limited to the server maximum`() {
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            val input = activity.findViewById<EditText>(R.id.prompt)
+            val counter = activity.findViewById<TextView>(R.id.prompt_counter)
+            assertEquals(activity.getString(R.string.prompt_counter, 0, 4000), counter.text.toString())
+            input.setText("Hello")
+            assertEquals(activity.getString(R.string.prompt_counter, 5, 4000), counter.text.toString())
+            input.setText("x".repeat(4500))
+            assertEquals(4000, input.length())
+            assertEquals(activity.getString(R.string.prompt_counter, 4000, 4000), counter.text.toString())
+            input.append("more")
+            assertEquals(4000, input.length())
+        }
+    }
+
+    @Test
+    fun `clearing the prompt is undoable`() {
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            val input = activity.findViewById<EditText>(R.id.prompt)
+            val action = activity.findViewById<Button>(R.id.prompt_action)
+            assertEquals(activity.getString(R.string.clear_prompt), action.text.toString())
+            assertEquals(activity.getString(R.string.clear_prompt_description), action.contentDescription.toString())
+            assertTrue(!action.isEnabled)
+            input.setText("Keep this")
+            assertTrue(action.isEnabled)
+            action.performClick()
+            assertEquals("", input.text.toString())
+            assertEquals(activity.getString(R.string.undo_prompt), action.text.toString())
+            assertEquals(activity.getString(R.string.undo_prompt_description), action.contentDescription.toString())
+            assertTrue(action.isEnabled)
+            action.performClick()
+            assertEquals("Keep this", input.text.toString())
+            assertEquals(activity.getString(R.string.clear_prompt), action.text.toString())
+            assertEquals(activity.getString(R.string.prompt_counter, 9, 4000),
+                activity.findViewById<TextView>(R.id.prompt_counter).text.toString())
+        }
+    }
+
+    @Test
+    fun `dictation is limited to the maximum and can be undone`() {
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            val input = activity.findViewById<EditText>(R.id.prompt)
+            val action = activity.findViewById<Button>(R.id.prompt_action)
+            input.setText("a".repeat(3995))
+            val result = Intent().putStringArrayListExtra(
+                RecognizerIntent.EXTRA_RESULTS, arrayListOf("world")
+            )
+            val deliver = Activity::class.java.getDeclaredMethod(
+                "onActivityResult",
+                Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Intent::class.java,
+            )
+            deliver.isAccessible = true
+            deliver.invoke(activity, 1, Activity.RESULT_OK, result)
+            assertEquals(4000, input.length())
+            assertEquals("a".repeat(3995) + " worl", input.text.toString())
+            assertEquals(activity.getString(R.string.undo_prompt), action.text.toString())
+            action.performClick()
+            assertEquals("a".repeat(3995), input.text.toString())
+        }
+    }
+
+    @Test
+    fun `ime send action submits when the send action is enabled`() {
+        MockWebServer().use { api ->
+            val endpoint = Server(api.url("/").toString().trimEnd('/'))
+            val store = PetStore(RuntimeEnvironment.getApplication())
+            store.saveServer(endpoint)
+            store.muted = true
+            api.enqueue(MockResponse().setBody("""{"unique_id":"ime"}"""))
+            api.enqueue(MockResponse().setBody("""{"response":"Keyboard reply"}"""))
+            Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+                val activity = controller.setup().get()
+                shadowOf(Looper.getMainLooper()).idle()
+                ReflectionHelpers.setField(activity, "server", endpoint)
+                val input = activity.findViewById<EditText>(R.id.prompt)
+                val send = activity.findViewById<Button>(R.id.send)
+                assertTrue(!send.isEnabled)
+                input.onEditorAction(EditorInfo.IME_ACTION_SEND)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(0, api.requestCount)
+                input.setText("From keyboard")
+                assertTrue(send.isEnabled)
+                input.onEditorAction(EditorInfo.IME_ACTION_SEND)
+                awaitUi { activity.findViewById<TextView>(R.id.answer).text.toString() == "Keyboard reply" }
+                val requests = List(2) { api.takeRequest(1, TimeUnit.SECONDS)!! }
+                assertEquals(listOf("/api/process_query", "/api/fetch_response"), requests.map { it.path })
+                assertTrue(requests[0].body.readUtf8().contains("From keyboard"))
+            }
         }
     }
 

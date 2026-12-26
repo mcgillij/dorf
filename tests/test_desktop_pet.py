@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 from threading import Thread
 import time
 import wave
@@ -85,19 +86,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--godot", default="godot")
     args = parser.parse_args()
-    with ThreadingHTTPServer(("127.0.0.1", 0), PetApi) as server:
-        server.prompts = []
-        server.downloads = Counter()
-        server.polls = []
-        Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            result = subprocess.run(
-                [args.godot, "--headless", "--path", str(ROOT), "res://tests/desktop_pet.tscn"],
-                env=dict(os.environ, DORF_API_TOKEN="", DORF_API_URL=f"http://127.0.0.1:{server.server_port}"),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=50,
-            )
-        finally:
-            server.shutdown()
+    with tempfile.TemporaryDirectory() as state_dir:
+        state_path = Path(state_dir) / "dorf_state.cfg"
+        with ThreadingHTTPServer(("127.0.0.1", 0), PetApi) as server:
+            server.prompts = []
+            server.downloads = Counter()
+            server.polls = []
+            Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                result = subprocess.run(
+                    [args.godot, "--headless", "--path", str(ROOT), "res://tests/desktop_pet.tscn"],
+                    env=dict(
+                        os.environ,
+                        DORF_API_TOKEN="",
+                        DORF_API_URL=f"http://127.0.0.1:{server.server_port}",
+                        DORF_STATE_FILE=str(state_path),
+                    ),
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=50,
+                )
+            finally:
+                server.shutdown()
         print(result.stdout, end="")
         result.check_returncode()
         assert "Desktop pet checks passed" in result.stdout and "ERROR:" not in result.stdout
@@ -106,6 +114,7 @@ def main():
         assert server.downloads["failed"] == server.downloads["slow"] == server.downloads["muted"] == 1
         assert server.polls[1] - server.polls[0] >= 2.8
         assert server.polls[2] - server.polls[1] < 1.0
+        assert state_path.is_file()
 
 
 if __name__ == "__main__":

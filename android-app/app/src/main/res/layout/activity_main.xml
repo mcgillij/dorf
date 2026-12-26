@@ -79,11 +79,29 @@
                 android:layout_marginTop="6dp"
                 android:gravity="top|start"
                 android:hint="@string/prompt_hint"
+                android:imeOptions="actionSend"
                 android:importantForAutofill="no"
                 android:inputType="textMultiLine|textCapSentences"
                 android:maxLines="6"
                 android:minLines="2"
                 android:textSize="18sp" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical">
+                <TextView
+                    android:id="@+id/prompt_counter"
+                    style="@style/Detail"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1" />
+                <Button
+                    android:id="@+id/prompt_action"
+                    style="@style/Action"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/clear_prompt" />
+            </LinearLayout>
             <HorizontalScrollView
                 android:id="@+id/pin_strip"
                 android:layout_width="match_parent"

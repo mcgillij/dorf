@@ -1,8 +1,21 @@
-import importlib
+import os
 import sys
 from pathlib import Path
 
 import pytest
+
+# These tests import bot.config, which fails at import time without credentials.
+# Set test defaults before any bot module is imported so `pytest` and
+# `just test` work on a fresh checkout without a filled-in client/.env.
+for _name, _value in {
+    "DISCORD_BOT_TOKEN": "test-discord-token",
+    "NIC_DISCORD_BOT_TOKEN": "test-nic-token",
+    "AUTH_TOKEN": "test-auth-token",
+    "VOICE_CHANNEL_ID": "0",
+    "CHAT_CHANNEL_ID": "0",
+    "GUILD_ID": "0",
+}.items():
+    os.environ.setdefault(_name, _value)
 
 # Make `import bot...` work when pytest runs from client/ (or anywhere).
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -23,12 +36,17 @@ class _FakeRedis:
     def __init__(self):
         self._data = {}
 
-    def set(self, name, value, ex=None):
+    def set(self, name, value, ex=None, nx=False, **_kwargs):
+        if nx and name in self._data:
+            return None
         self._data[name] = value
         return True
 
     def get(self, name):
         return self._data.get(name)
+
+    def mget(self, names):
+        return [self._data.get(name) for name in names]
 
     def getdel(self, name):
         return self._data.pop(name, None)
@@ -36,51 +54,155 @@ class _FakeRedis:
     def delete(self, *names):
         for name in names:
             self._data.pop(name, None)
+        return len(names)
 
     def ttl(self, name):
         return -1 if name in self._data else -2
 
+    def expire(self, name, seconds):
+        return name in self._data
+
+    def incr(self, name, amount=1):
+        value = int(self._data.get(name, 0)) + amount
+        self._data[name] = str(value)
+        return value
+
     def ping(self):
         return True
 
-    def exists(self, name):
-        return name in self._data
+    def exists(self, *names):
+        return sum(name in self._data for name in names)
 
     def llen(self, name):
-        return 0
+        return len(self._data.get(name, []))
 
     def lrange(self, name, start, end):
-        return []
+        values = list(self._data.get(name, []))
+        if end == -1:
+            return values[start:]
+        return values[start : end + 1]
 
-    def lpush(self, name, value):
-        return 1
+    def lpush(self, name, *values):
+        queue = self._data.setdefault(name, [])
+        for value in values:
+            queue.insert(0, value)
+        return len(queue)
+
+    def rpush(self, name, *values):
+        queue = self._data.setdefault(name, [])
+        queue.extend(values)
+        return len(queue)
+
+    def lrem(self, name, count, value):
+        queue = self._data.get(name, [])
+        removed = queue.count(value) if count == 0 else min(abs(count), queue.count(value))
+        if count >= 0:
+            self._data[name] = [item for item in queue if item != value]
+        else:
+            self._data[name] = []
+        return removed
+
+    def lpop(self, name):
+        queue = self._data.get(name, [])
+        return queue.pop(0) if queue else None
 
     def rpop(self, name):
+        queue = self._data.get(name, [])
+        return queue.pop() if queue else None
+
+
+class _FakeAsyncRedis:
+    """Async counterpart used by worker modules that bind async_redis_client."""
+
+    def __init__(self):
+        self.sync = _FakeRedis()
+
+    async def get(self, *args, **kwargs):
+        return self.sync.get(*args, **kwargs)
+
+    async def mget(self, *args, **kwargs):
+        return self.sync.mget(*args, **kwargs)
+
+    async def set(self, *args, **kwargs):
+        return self.sync.set(*args, **kwargs)
+
+    async def delete(self, *args, **kwargs):
+        return self.sync.delete(*args, **kwargs)
+
+    async def exists(self, *args, **kwargs):
+        return self.sync.exists(*args, **kwargs)
+
+    async def llen(self, *args, **kwargs):
+        return self.sync.llen(*args, **kwargs)
+
+    async def lrange(self, *args, **kwargs):
+        return self.sync.lrange(*args, **kwargs)
+
+    async def lpush(self, *args, **kwargs):
+        return self.sync.lpush(*args, **kwargs)
+
+    async def rpush(self, *args, **kwargs):
+        return self.sync.rpush(*args, **kwargs)
+
+    async def lrem(self, *args, **kwargs):
+        return self.sync.lrem(*args, **kwargs)
+
+    async def brpop(self, *_args, **_kwargs):
+        return None
+
+    async def blpop(self, *_args, **_kwargs):
+        return None
+
+    async def eval(self, *_args, **_kwargs):
+        return None
+
+    async def ping(self):
+        return True
+
+    async def aclose(self):
         return None
 
 
 @pytest.fixture(autouse=True)
 def _isolate_redis(monkeypatch):
-    """Replace every imported redis client with _FakeRedis for the test.
+    """Replace every imported redis client with in-memory fakes and reject live I/O.
 
     Modules bind `from bot.redis_client import redis_client` at import, so
-    both the source module and each consumer's binding get patched.
+    every loaded module is patched rather than a hand-maintained list. A
+    guard on the redis client classes also fails any attempt to reach a real
+    server from a unit test. The disposable-Redis integration suite opts out
+    by setting DORF_TEST_REDIS_PORT.
     """
     fake = _FakeRedis()
+    fake_async = _FakeAsyncRedis()
     import bot.redis_client as redis_module
 
     monkeypatch.setattr(redis_module, "redis_client", fake)
-    for modname in (
-        "bot.statemanager",
-        "bot.misc",
-        "bot.audio_capture",
-        "bot.utilities",
-        "bot.db",
-    ):
-        try:
-            module = importlib.import_module(modname)
-        except Exception:
+    monkeypatch.setattr(redis_module, "blocking_redis_client", fake)
+    monkeypatch.setattr(redis_module, "async_redis_client", fake_async)
+
+    replacements = {
+        "redis_client": fake,
+        "blocking_redis_client": fake,
+        "async_redis_client": fake_async,
+    }
+    for module in list(sys.modules.values()):
+        name = getattr(module, "__name__", "")
+        if module is None or not (
+            name.startswith(("bot", "whisper_worker", "derfbot")) or name == "__main__"
+        ):
             continue
-        if hasattr(module, "redis_client"):
-            monkeypatch.setattr(module, "redis_client", fake)
+        for attribute, replacement in replacements.items():
+            if hasattr(module, attribute):
+                monkeypatch.setattr(module, attribute, replacement)
+
+    if not os.getenv("DORF_TEST_REDIS_PORT"):
+        import redis
+        import redis.asyncio
+
+        def refuse(*_args, **_kwargs):
+            raise RuntimeError("Unit tests must not connect to a real Redis server")
+
+        monkeypatch.setattr(redis.Redis, "execute_command", refuse)
+        monkeypatch.setattr(redis.asyncio.Redis, "execute_command", refuse)
     yield

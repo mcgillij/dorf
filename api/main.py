@@ -2,18 +2,24 @@ import asyncio
 import json
 import os
 import re
-import uuid
 import time
+import uuid
 import wave
 from hashlib import sha256
+from http import HTTPStatus
 from pathlib import Path
+from typing import Annotated
 
 import redis
 from redis.backoff import NoBackoff
 from redis.retry import Retry
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.openapi.utils import get_openapi
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, field_validator, model_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
 # Load the api/.env that lives next to this file so the service is not
@@ -80,7 +86,265 @@ redis_client = redis.Redis(
     socket_connect_timeout=2,
 )
 
-app = FastAPI()
+_MAX_FOLLOWUP_QUESTION_CHARS = 1000
+_MAX_FOLLOWUP_ANSWER_CHARS = 4000
+_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_ID_PATTERN = r"^[A-Za-z0-9_-]{1,128}$"
+
+
+class FollowUpContext(BaseModel):
+    """Previous mobile question and answer included with a follow-up."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    question: Annotated[
+        StrictStr,
+        Field(max_length=_MAX_FOLLOWUP_QUESTION_CHARS, description="Previous question text."),
+    ]
+    answer: Annotated[
+        StrictStr,
+        Field(max_length=_MAX_FOLLOWUP_ANSWER_CHARS, description="Previous answer text."),
+    ]
+
+
+class ProcessQueryRequest(BaseModel):
+    """Request body for POST /api/process_query."""
+
+    model_config = ConfigDict(
+        extra="ignore",
+        json_schema_extra={
+            "examples": [
+                {"query": "What is a dorf?"},
+                {
+                    "query": "What changed?",
+                    "client": "android",
+                    "context": {"question": "GPU load", "answer": "56 C"},
+                },
+            ]
+        },
+    )
+
+    query: Annotated[
+        StrictStr,
+        Field(
+            min_length=1,
+            max_length=_MAX_PROMPT_CHARS,
+            description="The prompt to submit. Leading and trailing whitespace is allowed but blank text is rejected.",
+        ),
+    ]
+    client: Annotated[
+        StrictStr | None,
+        Field(
+            default=None,
+            examples=["android", "godot"],
+            description="Client mode. Only the exact value 'android' uses the mobile flow; other values use the desktop flow.",
+        ),
+    ] = None
+    context: FollowUpContext | None = Field(
+        default=None,
+        description="Previous question and answer. Requires client='android'.",
+    )
+
+    @field_validator("client", mode="before")
+    @classmethod
+    def _non_string_client_uses_desktop(cls, value: object) -> object:
+        # Preserve the legacy behavior where only the exact string "android"
+        # selects mobile handling and any other client value uses the desktop path.
+        if isinstance(value, str) or value is None:
+            return value
+        return None
+
+    @field_validator("query")
+    @classmethod
+    def _query_must_not_be_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Query must not be blank")
+        return value
+
+    @model_validator(mode="after")
+    def _context_requires_android(self) -> "ProcessQueryRequest":
+        if self.context is not None and self.client != "android":
+            raise ValueError("Follow-up context requires client='android'")
+        return self
+
+
+class FetchResponseRequest(BaseModel):
+    """Request body for POST /api/fetch_response."""
+
+    unique_id: Annotated[
+        StrictStr,
+        Field(min_length=1, description="Identifier returned by POST /api/process_query."),
+    ]
+
+
+class ProcessQueryResponse(BaseModel):
+    """Identifier for a queued query."""
+
+    unique_id: str
+
+
+class FetchResponse(BaseModel):
+    """A query result. Mobile results may add card, speech_on_demand, and other fields."""
+
+    model_config = ConfigDict(extra="allow")
+
+    response: str | None = Field(default=None, description="The generated reply text.")
+
+
+class RequestStatusResponse(BaseModel):
+    """Mobile request processing stage."""
+
+    stage: str
+
+
+class SpeechRequestResponse(BaseModel):
+    """Speech scheduling acknowledgement."""
+
+    status: str
+
+
+class PetStatusResponse(BaseModel):
+    """Mobile credential and worker readiness status."""
+
+    status: str
+
+
+class HealthResponse(BaseModel):
+    """API and Redis health."""
+
+    status: str
+    redis: bool
+
+
+class AvatarStateResponse(BaseModel):
+    """Current Godot avatar state."""
+
+    state: str
+
+
+class ErrorResponse(BaseModel):
+    """Uniform error payload returned by the API."""
+
+    detail: str
+    code: str | None = None
+    request_id: str | None = None
+
+
+_ERROR_CODES = {
+    400: "bad_request",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    409: "conflict",
+    413: "payload_too_large",
+    422: "unprocessable_entity",
+    429: "too_many_requests",
+    499: "client_disconnected",
+    503: "service_unavailable",
+    504: "gateway_timeout",
+}
+
+_ERROR_DESCRIPTIONS = {
+    401: "Missing or invalid credentials.",
+    403: "Credentials are not allowed to access this route.",
+    404: "Resource not found or expired.",
+    409: "Idempotency key was already used for a different query.",
+    413: "Request body exceeds the 128 KiB limit.",
+    422: "Request validation failed.",
+    429: "Speech retry is cooling down; see Retry-After.",
+    503: "Redis or the request worker is unavailable.",
+    504: "Timed out waiting for a response.",
+}
+
+
+def _error_code(status_code: int) -> str:
+    if status_code in _ERROR_CODES:
+        return _ERROR_CODES[status_code]
+    try:
+        return HTTPStatus(status_code).name.lower()
+    except ValueError:
+        return f"http_{status_code}"
+
+
+def _error_document(request: Request, status_code: int, detail: str) -> dict:
+    return {
+        "detail": detail,
+        "code": _error_code(status_code),
+        "request_id": getattr(request.state, "request_id", None),
+    }
+
+
+def error_responses(*status_codes: int) -> dict:
+    """OpenAPI response entries for uniform errors."""
+    return {
+        code: {
+            "model": ErrorResponse,
+            "description": _ERROR_DESCRIPTIONS.get(code, "Error response."),
+        }
+        for code in status_codes
+    }
+
+
+app = FastAPI(
+    title="DORF API",
+    version="0.1.0",
+    description=(
+        "FastAPI shim between the Godot desktop pet, the Android app, and the Discord bot's "
+        "Redis queues. Errors keep the FastAPI `detail` field and add a stable `code` and the "
+        "request's `X-Request-ID` value."
+    ),
+    openapi_tags=[
+        {"name": "queries", "description": "Submit prompts and fetch replies."},
+        {"name": "mobile", "description": "Mobile request status and speech scheduling."},
+        {"name": "tts", "description": "Synthesized speech download."},
+        {"name": "avatar", "description": "Godot avatar state."},
+        {"name": "health", "description": "Service and Redis health."},
+    ],
+)
+
+
+@app.middleware("http")
+async def request_id_middleware(request: Request, call_next):
+    supplied = request.headers.get("x-request-id")
+    request_id = supplied if supplied and _REQUEST_ID.fullmatch(supplied) else uuid.uuid4().hex
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    return response
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+    response = JSONResponse(
+        status_code=exc.status_code,
+        content=_error_document(request, exc.status_code, detail),
+        headers=exc.headers,
+    )
+    request_id = getattr(request.state, "request_id", None)
+    if request_id:
+        response.headers["X-Request-ID"] = request_id
+    return response
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    errors = exc.errors()
+    if errors:
+        first = errors[0]
+        location = ".".join(str(part) for part in first.get("loc", ()) if part != "body")
+        message = first.get("msg", "Invalid request")
+        detail = f"Invalid '{location}': {message}" if location else message
+    else:
+        detail = "Invalid request"
+    response = JSONResponse(
+        status_code=422,
+        content=_error_document(request, 422, detail),
+    )
+    request_id = getattr(request.state, "request_id", None)
+    if request_id:
+        response.headers["X-Request-ID"] = request_id
+    return response
 
 
 async def require_pet_access(request: Request) -> bool:
@@ -102,8 +366,14 @@ async def require_pet_access(request: Request) -> bool:
     return False
 
 
-@app.get("/api/avatar_state")
-async def avatar_state() -> dict:
+@app.get(
+    "/api/avatar_state",
+    tags=["avatar"],
+    summary="Get the current avatar state",
+    response_model=AvatarStateResponse,
+    responses=error_responses(503),
+)
+async def avatar_state() -> AvatarStateResponse:
     """Current avatar state for the Godot pet (written by the bot to Redis).
 
     A missing key is idle. A failed read lets the pet keep its current state.
@@ -115,8 +385,13 @@ async def avatar_state() -> dict:
     return {"state": state if state else "idle"}
 
 
-@app.get("/api/health")
-async def health() -> dict:
+@app.get(
+    "/api/health",
+    tags=["health"],
+    summary="Check API and Redis health",
+    response_model=HealthResponse,
+)
+async def health() -> HealthResponse:
     try:
         redis_ok = bool(await asyncio.to_thread(redis_client.ping))
     except Exception:
@@ -133,8 +408,14 @@ async def require_mobile_access(_: bool = Depends(require_pet_access)) -> None:
     require_mobile_configuration()
 
 
-@app.get("/api/pet/status")
-async def pet_status(_: None = Depends(require_mobile_access)) -> dict:
+@app.get(
+    "/api/pet/status",
+    tags=["mobile"],
+    summary="Check mobile access and reply workers",
+    response_model=PetStatusResponse,
+    responses=error_responses(401, 403, 503),
+)
+async def pet_status(_: None = Depends(require_mobile_access)) -> PetStatusResponse:
     """Check mobile credentials and queue readiness without submitting work."""
     try:
         active = await asyncio.to_thread(redis_client.exists, f"worker_ready:{RESPONSE_QUEUE}", f"worker_ready:{PET_CHECK_QUEUE}")
@@ -152,20 +433,22 @@ def generate_unique_id() -> str:
 
 @app.post(
     "/api/process_query",
-    openapi_extra={"requestBody": {
-        "required": True,
-        "content": {"application/json": {"schema": {
-            "type": "object",
-            "required": ["query"],
-            "properties": {
-                "query": {"type": "string", "maxLength": _MAX_PROMPT_CHARS},
-                "client": {"type": "string", "examples": ["android", "godot"]},
-                "context": {"type": "object"},
+    tags=["queries"],
+    summary="Submit a query",
+    response_model=ProcessQueryResponse,
+    responses=error_responses(401, 403, 409, 413, 422, 503),
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {"$ref": "#/components/schemas/ProcessQueryRequest"},
+                }
             },
-        }}},
-    }},
+        }
+    },
 )
-async def process_query(request: Request, authenticated: bool = Depends(require_pet_access)):
+async def process_query(request: Request, authenticated: bool = Depends(require_pet_access)) -> ProcessQueryResponse:
     body = bytearray()
     try:
         async for chunk in request.stream():
@@ -190,17 +473,17 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
     mobile = query.get("client") == "android"
     if mobile:
         require_mobile_configuration()
-    task = {"unique_id": unique_id, "message": text, "source": "android" if mobile else "godot"}
+    try:
+        validated = ProcessQueryRequest.model_validate(query)
+    except ValidationError as exc:
+        detail = "Invalid follow-up context" if query.get("context") is not None else "Invalid query request"
+        raise HTTPException(status_code=422, detail=detail) from exc
+    task = {"unique_id": unique_id, "message": validated.query, "source": "android" if mobile else "godot"}
     if authenticated:
         task["allow_diagnostics"] = True
-    context = query.get("context")
+    context = validated.context
     if context is not None:
-        if not mobile or not isinstance(context, dict) or not all(
-            isinstance(context.get(k), str) and len(context[k]) <= limit
-            for k, limit in (("question", 1000), ("answer", 4000))
-        ):
-            raise HTTPException(status_code=422, detail="Invalid follow-up context")
-        task["context"] = {k: context[k] for k in ("question", "answer")}
+        task["context"] = {"question": context.question, "answer": context.answer}
     queued = time.time()
     task.update(queued_at=queued, deadline=queued + 120)
     queue = PET_CHECK_QUEUE if mobile and not context and text.strip().casefold() in PET_CHECKS else RESPONSE_QUEUE
@@ -229,16 +512,37 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
     return {"unique_id": unique_id}
 
 
-@app.post("/api/fetch_response")
-async def get_result(unique_id: dict, request: Request, _: bool = Depends(require_pet_access)) -> dict:
-    key_id = unique_id.get("unique_id")
-    if not key_id or not isinstance(key_id, str):
-        raise HTTPException(status_code=422, detail="Missing 'unique_id' string field")
-    return await poll_redis_for_key(key_id, request=request)
+@app.post(
+    "/api/fetch_response",
+    tags=["queries"],
+    summary="Fetch a query response",
+    response_model=FetchResponse,
+    response_model_exclude_unset=True,
+    responses=error_responses(401, 422, 503, 504),
+)
+async def get_result(
+    body: FetchResponseRequest,
+    request: Request,
+    _: bool = Depends(require_pet_access),
+) -> dict:
+    return await poll_redis_for_key(body.unique_id, request=request)
 
 
-@app.get("/api/pet/requests/{request_id}")
-async def request_status(request_id: str, _: None = Depends(require_mobile_access)):
+@app.get(
+    "/api/pet/requests/{request_id}",
+    tags=["mobile"],
+    summary="Get a mobile request stage",
+    response_model=RequestStatusResponse,
+    responses=error_responses(401, 403, 404, 422, 503),
+)
+async def request_status(
+    request_id: str = PathParam(
+        ...,
+        pattern=_ID_PATTERN,
+        description="Request identifier returned by POST /api/process_query.",
+    ),
+    _: None = Depends(require_mobile_access),
+) -> RequestStatusResponse:
     if not _IDEMPOTENCY_KEY.fullmatch(request_id):
         raise HTTPException(status_code=422, detail="Invalid request ID")
     try:
@@ -289,8 +593,22 @@ def _valid_wav(path: Path) -> bool:
         return False
 
 
-@app.post("/api/pet/requests/{request_id}/speech", status_code=202)
-async def request_speech(request_id: str, _: None = Depends(require_mobile_access)):
+@app.post(
+    "/api/pet/requests/{request_id}/speech",
+    status_code=202,
+    tags=["mobile"],
+    summary="Schedule speech for a saved mobile reply",
+    response_model=SpeechRequestResponse,
+    responses=error_responses(401, 403, 404, 422, 429, 503),
+)
+async def request_speech(
+    request_id: str = PathParam(
+        ...,
+        pattern=_ID_PATTERN,
+        description="Request identifier returned by POST /api/process_query.",
+    ),
+    _: None = Depends(require_mobile_access),
+) -> SpeechRequestResponse:
     if not _IDEMPOTENCY_KEY.fullmatch(request_id):
         raise HTTPException(status_code=422, detail="Invalid request ID")
     key = f"pet_tts:{request_id}"
@@ -313,8 +631,25 @@ async def request_speech(request_id: str, _: None = Depends(require_mobile_acces
     return {"status": "accepted"}
 
 
-@app.get("/api/tts/{unique_id}")
-async def get_tts(unique_id: str, _: bool = Depends(require_pet_access)):
+@app.get(
+    "/api/tts/{unique_id}",
+    tags=["tts"],
+    summary="Download synthesized speech",
+    responses={
+        200: {
+            "description": "WAV audio for the query.",
+            "content": {"audio/wav": {"schema": {"type": "string", "format": "binary"}}},
+        },
+        **error_responses(401, 403, 404, 422, 503),
+    },
+)
+async def get_tts(
+    unique_id: str = PathParam(
+        ...,
+        description="Query identifier returned by POST /api/process_query. Kept permissive so unknown IDs return 404 with X-Dorf-TTS-State.",
+    ),
+    _: bool = Depends(require_pet_access),
+):
     """Serve the WAV or describe its state in the X-Dorf-TTS-State header."""
     try:
         wav_path = await asyncio.to_thread(
@@ -366,3 +701,41 @@ async def poll_redis_for_key(
         raise HTTPException(status_code=504, detail="Timed out waiting for a response") from exc
     except redis.exceptions.RedisError as exc:
         raise HTTPException(status_code=503, detail="Response store unavailable") from exc
+
+
+_OPENAPI_MODELS = (
+    FollowUpContext,
+    ProcessQueryRequest,
+    FetchResponseRequest,
+    ProcessQueryResponse,
+    FetchResponse,
+    RequestStatusResponse,
+    SpeechRequestResponse,
+    PetStatusResponse,
+    HealthResponse,
+    AvatarStateResponse,
+    ErrorResponse,
+)
+
+
+def custom_openapi() -> dict:
+    if app.openapi_schema:
+        return app.openapi_schema
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        description=app.description,
+        routes=app.routes,
+        tags=app.openapi_tags,
+    )
+    components = schema.setdefault("components", {}).setdefault("schemas", {})
+    for model in _OPENAPI_MODELS:
+        model_schema = model.model_json_schema(ref_template="#/components/schemas/{model}")
+        for name, definition in model_schema.pop("$defs", {}).items():
+            components.setdefault(name, definition)
+        components.setdefault(model.__name__, model_schema)
+    app.openapi_schema = schema
+    return schema
+
+
+app.openapi = custom_openapi

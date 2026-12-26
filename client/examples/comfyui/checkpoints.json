@@ -1,0 +1,9 @@
+[
+  {
+    "example.safetensors": {
+      "samplers": ["euler_ancestral", "euler"],
+      "steps": [20, 30],
+      "cfg": [5.0, 7.0]
+    }
+  }
+]

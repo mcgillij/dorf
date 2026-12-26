@@ -51,8 +51,8 @@ def test_quotes_require_matching_channel_and_guild_for_all_reads_and_deletion(co
     asyncio.run(cog.listquotes.callback(cog, private))
     text = private.send.await_args.args[0]
     assert "Alex: private quote" in text and "old private" not in text
-    asyncio.run(cog.deletequote.callback(cog, private, 1))
-    asyncio.run(cog.deletequote.callback(cog, private, 2))
+    assert cog._delete_quote(private, 1) is False
+    assert cog._delete_quote(private, 2) is True
     assert cog.db.execute("SELECT quote_text, guild_id, channel_id FROM quotes").fetchall() == [
         ("old private quote", None, None)
     ]

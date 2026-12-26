@@ -27,6 +27,10 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   succeeds. `just check` requires `redis: true` in the response.
 - `GET /api/pet/status` checks access, Redis, and both pet reply workers for Android’s **Test** button. It returns HTTP 503 when authentication is unconfigured or a reply worker is unavailable.
 
+## API contract
+
+Interactive docs live at `/docs` and the OpenAPI schema at `/openapi.json` (title `DORF API`, version `0.1.0`). Every response includes `X-Request-ID`; a valid incoming value is echoed and otherwise the API generates one. Error responses keep the `detail` field and add a stable `code` plus `request_id`.
+
 ## Configuration
 
 Upgrade the bot worker before the API. The two built-in phone checks use
