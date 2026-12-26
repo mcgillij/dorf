@@ -11,6 +11,7 @@ internal data class PendingRequest(
     val retryable: Boolean = true,
     val reference: ReplyReference? = null,
     val serverUrl: String? = null, // absent on upgrades from the original global queue
+    val sessionId: String? = null,
 ) {
     val canRetry: Boolean get() = !resume && retryable
 
@@ -21,6 +22,7 @@ internal data class PendingRequest(
         .put("server_url", serverUrl)
         .put("created_at", createdAt).put("id", id)
         .put("context", reference?.json())
+        .put("session_id", sessionId)
         .put("resume", resume).put("retryable", retryable)
         .toString()
 
@@ -37,6 +39,8 @@ internal data class PendingRequest(
                 resume = value.getBoolean("resume"), retryable = value.getBoolean("retryable"),
                 serverUrl = value.opt("server_url") as? String,
                 reference = ReplyReference.read(value.optJSONObject("context")),
+                sessionId = (value.opt("session_id") as? String)
+                    ?.takeIf { it.matches(DorfApi.SESSION_ID) },
             )
         }
     }

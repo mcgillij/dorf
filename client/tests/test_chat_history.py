@@ -5,7 +5,10 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
+
+import pytest
 
 from bot import config, history
 
@@ -140,28 +143,66 @@ def test_scope_isolation(tmp_path):
 def test_age_cutoff_and_max_messages_intersection(tmp_path):
     db_path = str(tmp_path / "chat.db")
     base = 1_000_000
-    history.record_exchange("c", "derf", "old-u", "old-a", db_path=db_path, now=base)
     history.record_exchange(
-        "c", "derf", "mid-u", "mid-a", db_path=db_path, now=base + 8 * 86400
+        "c",
+        "derf",
+        "old-u",
+        "old-a",
+        db_path=db_path,
+        now=base,
+        session_ttl_hours=0,
     )
     history.record_exchange(
-        "c", "derf", "new-u", "new-a", db_path=db_path, now=base + 16 * 86400
+        "c",
+        "derf",
+        "mid-u",
+        "mid-a",
+        db_path=db_path,
+        now=base + 8 * 86400,
+        session_ttl_hours=0,
+    )
+    history.record_exchange(
+        "c",
+        "derf",
+        "new-u",
+        "new-a",
+        db_path=db_path,
+        now=base + 16 * 86400,
+        session_ttl_hours=0,
     )
 
     now = base + 16 * 86400
     kept = history.load_history(
-        "c", db_path=db_path, max_age_days=14, max_messages=4, max_chars=1000, now=now
+        "c",
+        db_path=db_path,
+        max_age_days=14,
+        max_messages=4,
+        max_chars=1000,
+        now=now,
+        session_ttl_hours=0,
     )
     assert [m.content for m in kept] == ["mid-u", "mid-a", "new-u", "new-a"]
 
     limited = history.load_history(
-        "c", db_path=db_path, max_age_days=14, max_messages=3, max_chars=1000, now=now
+        "c",
+        db_path=db_path,
+        max_age_days=14,
+        max_messages=3,
+        max_chars=1000,
+        now=now,
+        session_ttl_hours=0,
     )
     # The oldest assistant turn is dropped rather than orphaning an answer.
     assert [m.content for m in limited] == ["new-u", "new-a"]
 
     no_age_cutoff = history.load_history(
-        "c", db_path=db_path, max_age_days=0, max_messages=10, max_chars=1000, now=now
+        "c",
+        db_path=db_path,
+        max_age_days=0,
+        max_messages=10,
+        max_chars=1000,
+        now=now,
+        session_ttl_hours=0,
     )
     assert len(no_age_cutoff) == 6
     assert no_age_cutoff[0].content == "old-u"
@@ -231,9 +272,17 @@ def test_duplicate_turn_id_is_idempotent(tmp_path):
 def test_sweep_retention_and_zero_disables(tmp_path, caplog):
     db_path = str(tmp_path / "chat.db")
     base = 5_000_000
-    history.record_exchange("c", "derf", "old", "old-a", db_path=db_path, now=base)
     history.record_exchange(
-        "c", "derf", "new", "new-a", db_path=db_path, now=base + 40 * 86400
+        "c", "derf", "old", "old-a", db_path=db_path, now=base, session_ttl_hours=0
+    )
+    history.record_exchange(
+        "c",
+        "derf",
+        "new",
+        "new-a",
+        db_path=db_path,
+        now=base + 40 * 86400,
+        session_ttl_hours=0,
     )
 
     now = base + 40 * 86400
@@ -292,6 +341,7 @@ def test_config_env_validation_names_variable():
         "CHAT_HISTORY_MAX_AGE_DAYS",
         "CHAT_HISTORY_MAX_CHARS",
         "CHAT_HISTORY_RETENTION_DAYS",
+        "CHAT_HISTORY_SESSION_TTL_HOURS",
         "LLM_TIMEOUT_S",
         "LLM_MAX_CONCURRENCY",
     ):
@@ -305,6 +355,9 @@ def test_config_env_validation_names_variable():
         ("CHAT_HISTORY_MAX_AGE_DAYS", "inf"),
         ("CHAT_HISTORY_RETENTION_DAYS", "-0.1"),
         ("CHAT_HISTORY_RETENTION_DAYS", "nan"),
+        ("CHAT_HISTORY_SESSION_TTL_HOURS", "-1"),
+        ("CHAT_HISTORY_SESSION_TTL_HOURS", "nan"),
+        ("CHAT_HISTORY_SESSION_TTL_HOURS", "inf"),
         ("LLM_TIMEOUT_S", "inf"),
         ("LLM_MAX_CONCURRENCY", "0"),
     ]:
@@ -368,12 +421,25 @@ def test_recorded_response_lookup_and_exclude(tmp_path):
         now=100,
     )
     assert (
-        history.get_recorded_response("c", "t1", persona="derf", db_path=db_path)
+        history.get_recorded_response(
+            "c", "t1", persona="derf", db_path=db_path, now=200
+        )
         == "stored answer"
     )
-    assert history.get_recorded_response("c", "t1", persona="nic", db_path=db_path) is None
-    assert history.get_recorded_response("other", "t1", db_path=db_path) is None
-    assert history.get_recorded_response("c", "missing", db_path=db_path) is None
+    assert (
+        history.get_recorded_response(
+            "c", "t1", persona="nic", db_path=db_path, now=200
+        )
+        is None
+    )
+    assert (
+        history.get_recorded_response("other", "t1", db_path=db_path, now=200)
+        is None
+    )
+    assert (
+        history.get_recorded_response("c", "missing", db_path=db_path, now=200)
+        is None
+    )
     assert history.load_history(
         "c", db_path=db_path, exclude_turn_id="t1", max_age_days=0, now=200
     ) == []
@@ -475,3 +541,327 @@ def test_whisper_worker_sweep_invokes_chat_history(monkeypatch, tmp_path):
     fake_self.sweep_old_audio = fake_audio_sweep
     asyncio.run(whisper_worker.WhisperWorker._sweep_history(fake_self))
     assert calls == [sweep]
+
+
+def test_memory_settings_defaults_upsert_and_validation(tmp_path):
+    db_path = str(tmp_path / "chat.db")
+    assert history.get_memory_mode(None, None, "derf", db_path=db_path) == "none"
+    assert history.get_memory_mode(10, 20, "derf", db_path=db_path) == "none"
+
+    assert (
+        history.set_memory_mode(
+            10, 20, "derf", "user", scope="text", updated_by=30, db_path=db_path, now=100
+        )
+        == "user"
+    )
+    assert history.get_memory_mode(10, 20, "derf", scope="text", db_path=db_path) == "user"
+    assert history.get_memory_mode(10, 21, "derf", scope="text", db_path=db_path) == "none"
+    assert history.get_memory_mode(10, 20, "nic", scope="text", db_path=db_path) == "none"
+
+    assert (
+        history.set_memory_mode(
+            0, 0, "pet", "pet", scope="pet", db_path=db_path, now=200
+        )
+        == "pet"
+    )
+    assert history.get_memory_mode(0, 0, "pet", scope="pet", db_path=db_path) == "pet"
+
+    # Voice scope coexists with text on the same guild/channel/persona.
+    assert (
+        history.set_memory_mode(
+            10, 20, "derf", "room", scope="voice", updated_by=32, db_path=db_path, now=250
+        )
+        == "room"
+    )
+    assert (
+        history.set_memory_mode(
+            10, 20, "derf", "channel", scope="text", updated_by=31, db_path=db_path, now=300
+        )
+        == "channel"
+    )
+    with closing(sqlite3.connect(db_path)) as conn:
+        rows = conn.execute(
+            """
+            SELECT guild_id, channel_id, persona, scope, mode, updated_by, updated_at
+            FROM memory_settings
+            ORDER BY guild_id, channel_id, persona, scope
+            """
+        ).fetchall()
+    assert rows == [
+        (0, 0, "pet", "pet", "pet", None, 200),
+        (10, 20, "derf", "text", "channel", 31, 300),
+        (10, 20, "derf", "voice", "room", 32, 250),
+    ]
+    assert set(history.MEMORY_MODES) == {"none", "user", "channel", "room", "pet"}
+    with pytest.raises(ValueError):
+        history.set_memory_mode(10, 20, "derf", "invalid", db_path=db_path)
+    with pytest.raises(ValueError):
+        history.set_memory_mode(10, 20, "derf", "user", scope="bogus", db_path=db_path)
+
+
+def test_clear_conversation_and_pet_history(tmp_path, caplog):
+    db_path = str(tmp_path / "chat.db")
+    history.record_exchange("conv-a", "derf", "u1", "a1", db_path=db_path, now=100)
+    history.record_exchange("conv-b", "derf", "u2", "a2", db_path=db_path, now=100)
+    history.record_exchange(
+        "pet-g", "derf", "pet q", "pet a", source="godot", db_path=db_path, now=100
+    )
+    history.record_exchange(
+        "pet-a", "derf", "phone q", "phone a", source="android", db_path=db_path, now=100
+    )
+    history.record_exchange(
+        "pet-nic", "nic", "nic q", "nic a", source="godot", db_path=db_path, now=100
+    )
+    history.record_exchange(
+        "text-extra", "derf", "text q", "text a", source="text", db_path=db_path, now=100
+    )
+
+    caplog.set_level("INFO")
+    assert history.clear_conversation("conv-a", db_path=db_path) == 2
+    assert history.clear_conversation("conv-a", db_path=db_path) == 0
+    assert history.load_history(
+        "conv-a", db_path=db_path, now=200, max_age_days=0
+    ) == []
+    assert len(
+        history.load_history("conv-b", db_path=db_path, now=200, max_age_days=0)
+    ) == 2
+    assert "conv-a" not in caplog.text
+    assert "chat_history.cleared deleted=2" in caplog.text
+
+    caplog.clear()
+    assert history.clear_pet_history("derf", db_path=db_path) == 4
+    assert history.clear_pet_history("derf", db_path=db_path) == 0
+    assert len(
+        history.load_history("pet-nic", db_path=db_path, now=200, max_age_days=0)
+    ) == 2
+    assert len(
+        history.load_history("text-extra", db_path=db_path, now=200, max_age_days=0)
+    ) == 2
+    assert "pet-g" not in caplog.text
+    assert "pet a" not in caplog.text
+    assert "chat_history.pet_cleared deleted=4" in caplog.text
+
+
+def test_has_history_honors_age_ttl_exclude_and_lone_rows(tmp_path):
+    db_path = str(tmp_path / "chat.db")
+    base = 2_000_000
+    history.record_exchange(
+        "c", "derf", "old q", "old a", turn_id="t1", db_path=db_path, now=base
+    )
+    history.record_exchange(
+        "c",
+        "derf",
+        "new q",
+        "new a",
+        turn_id="t2",
+        db_path=db_path,
+        now=base + 100,
+    )
+    assert history.has_history("missing", db_path=db_path, now=base + 200) is False
+    assert (
+        history.has_history("c", db_path=db_path, now=base + 200, max_age_days=0)
+        is True
+    )
+    assert (
+        history.has_history(
+            "c",
+            exclude_turn_id="t2",
+            db_path=db_path,
+            now=base + 200,
+            max_age_days=0,
+        )
+        is True
+    )
+    assert (
+        history.has_history(
+            "c",
+            exclude_turn_id="t1",
+            db_path=db_path,
+            now=base + 200,
+            max_age_days=0,
+        )
+        is True
+    )
+    # Age cutoff: both stored rows are now older than 14 days.
+    assert (
+        history.has_history(
+            "c",
+            db_path=db_path,
+            now=base + 15 * 86400,
+            max_age_days=14,
+            session_ttl_hours=0,
+        )
+        is False
+    )
+    assert (
+        history.has_history(
+            "c",
+            db_path=db_path,
+            now=base + 15 * 86400,
+            max_age_days=0,
+            session_ttl_hours=0,
+        )
+        is True
+    )
+    # Idle session TTL uses the newest stored row.
+    at_ttl = base + 100 + 24 * 3600
+    assert (
+        history.has_history(
+            "c", db_path=db_path, now=at_ttl, max_age_days=0, session_ttl_hours=24
+        )
+        is True
+    )
+    assert (
+        history.has_history(
+            "c",
+            db_path=db_path,
+            now=at_ttl + 1,
+            max_age_days=0,
+            session_ttl_hours=24,
+        )
+        is False
+    )
+    # A lone assistant row is not replayable history (load_history trims it).
+    history.record_exchange(
+        "lone", "derf", "q", "a", db_path=db_path, now=base, session_ttl_hours=0
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO chat_messages (
+                conversation_id, persona, role, content, created_at, source
+            )
+            VALUES ('solo', 'derf', 'assistant', 'only answer', ?, 'text')
+            """,
+            (base,),
+        )
+    assert (
+        history.has_history(
+            "solo", db_path=db_path, now=base + 1, max_age_days=0, session_ttl_hours=0
+        )
+        is False
+    )
+    assert history.load_history(
+        "solo", db_path=db_path, now=base + 1, max_age_days=0, session_ttl_hours=0
+    ) == []
+
+
+def test_recorded_response_lookup_respects_ttl(tmp_path):
+    db_path = str(tmp_path / "chat.db")
+    history.record_exchange(
+        "c", "derf", "question", "stored answer", turn_id="t1", db_path=db_path, now=100
+    )
+    assert (
+        history.get_recorded_response(
+            "c", "t1", persona="derf", db_path=db_path, now=999, session_ttl_hours=0.25
+        )
+        == "stored answer"
+    )
+    assert history.get_recorded_response(
+        "c", "t1", persona="derf", db_path=db_path, now=1001, session_ttl_hours=0.2
+    ) is None
+    assert (
+        history.get_recorded_response(
+            "c", "t1", persona="derf", db_path=db_path, now=1001, session_ttl_hours=0
+        )
+        == "stored answer"
+    )
+
+
+def test_session_ttl_expires_in_load_and_record(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "chat.db")
+    base = 3_000_000
+    monkeypatch.setattr(config, "CHAT_HISTORY_SESSION_TTL_HOURS", 24.0)
+    history.record_exchange("c", "derf", "u1", "a1", db_path=db_path, now=base)
+    history.record_exchange(
+        "c", "derf", "u2", "a2", db_path=db_path, now=base + 100
+    )
+    fresh = history.load_history(
+        "c",
+        db_path=db_path,
+        max_age_days=0,
+        now=base + 100 + 24 * 3600,
+    )
+    assert [m.content for m in fresh] == ["u1", "a1", "u2", "a2"]
+
+    expired = history.load_history(
+        "c",
+        db_path=db_path,
+        max_age_days=0,
+        now=base + 100 + 24 * 3600 + 1,
+    )
+    assert expired == []
+    assert len(
+        history.load_history(
+            "c",
+            db_path=db_path,
+            max_age_days=0,
+            now=base + 100 + 24 * 3600 + 1,
+            session_ttl_hours=0,
+        )
+    ) == 4
+
+    # A fresh exchange after the idle window clears the expired rows first.
+    history.record_exchange(
+        "keep", "derf", "ku", "ka", db_path=db_path, now=base
+    )
+    history.record_exchange(
+        "c",
+        "derf",
+        "u3",
+        "a3",
+        db_path=db_path,
+        now=base + 100 + 24 * 3600 + 1,
+    )
+    c_rows = [row for row in _rows(db_path) if row[0] == "c"]
+    assert [row[7] for row in c_rows] == ["u3", "a3"]
+    assert len([row for row in _rows(db_path) if row[0] == "keep"]) == 2
+
+
+def test_existing_database_migrates_memory_settings(tmp_path):
+    db_path = str(tmp_path / "old.db")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id TEXT NOT NULL,
+                persona TEXT NOT NULL,
+                guild_id INTEGER,
+                channel_id INTEGER,
+                user_id INTEGER,
+                author_name TEXT,
+                role TEXT CHECK(role IN ('user','assistant')) NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                source TEXT NOT NULL DEFAULT 'text',
+                turn_id TEXT,
+                UNIQUE(turn_id, role)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO chat_messages (
+                conversation_id, persona, role, content, created_at
+            )
+            VALUES ('old-conv', 'derf', 'user', 'kept row', 42)
+            """
+        )
+    assert history.get_memory_mode(1, 2, "derf", db_path=db_path) == "none"
+    assert (
+        history.set_memory_mode(1, 2, "derf", "channel", db_path=db_path) == "channel"
+    )
+    assert history.get_memory_mode(1, 2, "derf", db_path=db_path) == "channel"
+    with sqlite3.connect(db_path) as conn:
+        names = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        kept = conn.execute(
+            "SELECT content FROM chat_messages WHERE conversation_id = 'old-conv'"
+        ).fetchall()
+    assert {"chat_messages", "memory_settings"} <= names
+    assert kept == [("kept row",)]

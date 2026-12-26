@@ -2,6 +2,7 @@ package com.mcgillij.dorf
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -18,6 +19,7 @@ internal class PetStore(
         private set
     private val draftKey get() = "draft:$serverUrl"
     private val pendingKey get() = "pending:$serverUrl"
+    private val memorySessionKey get() = "memory_session:$serverUrl"
 
     init {
         // Only an explicitly saved connection identifies a legacy draft's owner.
@@ -65,6 +67,14 @@ internal class PetStore(
         set(value) = synchronized(lock) {
             preferences.edit().putString("reply_context:$serverUrl", value?.json()?.toString()).apply()
         }
+
+    fun memorySessionId(): String = synchronized(lock) {
+        val stored = preferences.getString(memorySessionKey, null)
+        if (stored != null && stored.matches(DorfApi.SESSION_ID)) return@synchronized stored
+        val generated = UUID.randomUUID().toString().replace("-", "")
+        preferences.edit().putString(memorySessionKey, generated).commit()
+        generated
+    }
 
     fun pinned(): List<String> {
         val stored = preferences.getString("pins:$serverUrl", null) ?: return listOf("Service health", "GPU load")
@@ -150,7 +160,8 @@ internal class PetStore(
     }
 
     fun clearHistory(): Boolean = synchronized(lock) {
-        preferences.edit().remove(historyKey).remove("reply_context:$serverUrl").removeLegacyAnswer().commit()
+        preferences.edit().remove(historyKey).remove("reply_context:$serverUrl")
+            .remove(memorySessionKey).removeLegacyAnswer().commit()
     }
 
     private companion object {

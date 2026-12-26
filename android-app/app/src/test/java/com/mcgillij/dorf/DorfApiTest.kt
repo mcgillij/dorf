@@ -71,7 +71,51 @@ class DorfApiTest {
             val body = JSONObject(first.body)
             assertEquals("android", body.getString("client"))
             assertEquals(request.reference, ReplyReference.read(body.getJSONObject("context")))
+            assertFalse(body.has("session_id"))
             assertEquals(first, retry)
+        }
+    }
+
+    @Test
+    fun `memory session id is sent and reused across submission retries`() {
+        val request = PendingRequest(
+            "Hello", "retry-key", System.currentTimeMillis(),
+            serverUrl = "https://pet.example", sessionId = "scope_123-abc",
+        )
+        val attempts = AtomicInteger()
+        withServer({
+            if (attempts.incrementAndGet() == 1) Reply(200, "") else Reply(200, """{"unique_id":"dorf-123"}""")
+        }) { api, requests ->
+            val bound = request.copy(serverUrl = api.server.url)
+            val saved = files.newFile().apply { writeText(bound.encode()) }
+            assertThrows(ApiFailure::class.java) { api.advanceRequest(ApiCall(), bound) }
+            val restored = PendingRequest.decode(saved.readText())
+            assertEquals("scope_123-abc", restored.sessionId)
+            val progress = api.advanceRequest(ApiCall(), restored)
+            assertEquals(RequestProgress.Acknowledged(bound.copy(id = "dorf-123")), progress)
+            val bodies = requests.map { JSONObject(it.body) }
+            assertEquals(2, bodies.size)
+            assertEquals(listOf("scope_123-abc", "scope_123-abc"), bodies.map { it.getString("session_id") })
+            assertEquals(requests[0].body, requests[1].body)
+            assertEquals(requests[0].key, requests[1].key)
+        }
+    }
+
+    @Test
+    fun `saved requests keep valid session ids and decode invalid ones as null`() {
+        val valid = PendingRequest(
+            "Hello", "retry-key", System.currentTimeMillis(), sessionId = "scope_1",
+        )
+        assertEquals(valid, PendingRequest.decode(valid.encode()))
+        val missing = JSONObject(valid.encode()).apply { remove("session_id") }.toString()
+        assertEquals(null, PendingRequest.decode(missing).sessionId)
+        for (invalid in listOf(123, "", "bad space", "../escape", "x".repeat(129))) {
+            val corrupt = JSONObject(valid.encode()).put("session_id", invalid).toString()
+            assertEquals(null, PendingRequest.decode(corrupt).sessionId)
+        }
+        withServer({ Reply(200, """{"unique_id":"dorf-123"}""") }) { api, requests ->
+            api.submit(ApiCall(), "Hello", "retry-key", sessionId = "bad space")
+            assertFalse(JSONObject(requests.single().body).has("session_id"))
         }
     }
 

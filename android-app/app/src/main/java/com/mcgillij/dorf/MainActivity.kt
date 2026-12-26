@@ -376,7 +376,7 @@ class MainActivity : Activity() {
     private fun sendNewPrompt() {
         val text = prompt.text.toString()
         if (text.isNotBlank() && text.length <= MAX_PROMPT_CHARS) {
-            submitFromScreen(PendingRequest(text, UUID.randomUUID().toString(), System.currentTimeMillis(), reference = reference, serverUrl = server?.url), replace = true)
+            submitFromScreen(PendingRequest(text, UUID.randomUUID().toString(), System.currentTimeMillis(), reference = reference, serverUrl = server?.url, sessionId = store.memorySessionId()), replace = true)
         }
     }
 

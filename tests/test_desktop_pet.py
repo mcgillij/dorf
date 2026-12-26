@@ -7,6 +7,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from threading import Thread
@@ -46,6 +47,7 @@ class PetApi(BaseHTTPRequestHandler):
         if self.path == "/api/process_query":
             key = self.headers["Idempotency-Key"]
             self.server.prompts.append((key, data["query"]))
+            self.server.sessions.append(data.get("session_id"))
             if len(self.server.prompts) == 1:
                 # Lose the first acknowledgement after accepting the prompt.
                 self.close_connection = True
@@ -88,8 +90,10 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as state_dir:
         state_path = Path(state_dir) / "dorf_state.cfg"
+        memory_path = Path(state_dir) / "dorf_memory.cfg"
         with ThreadingHTTPServer(("127.0.0.1", 0), PetApi) as server:
             server.prompts = []
+            server.sessions = []
             server.downloads = Counter()
             server.polls = []
             Thread(target=server.serve_forever, daemon=True).start()
@@ -101,6 +105,7 @@ def main():
                         DORF_API_TOKEN="",
                         DORF_API_URL=f"http://127.0.0.1:{server.server_port}",
                         DORF_STATE_FILE=str(state_path),
+                        DORF_MEMORY_FILE=str(memory_path),
                     ),
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=50,
                 )
@@ -111,10 +116,17 @@ def main():
         assert "Desktop pet checks passed" in result.stdout and "ERROR:" not in result.stdout
         assert [p for _, p in server.prompts] == ["late", "late", "slow", "failed", "muted"]
         assert server.prompts[0][0] and server.prompts[0] == server.prompts[1]
+        assert len(server.sessions) == len(server.prompts)
+        assert all(
+            isinstance(session, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session)
+            for session in server.sessions
+        )
+        assert len(set(server.sessions)) == 1
         assert server.downloads["failed"] == server.downloads["slow"] == server.downloads["muted"] == 1
         assert server.polls[1] - server.polls[0] >= 2.8
         assert server.polls[2] - server.polls[1] < 1.0
         assert state_path.is_file()
+        assert memory_path.is_file()
 
 
 if __name__ == "__main__":

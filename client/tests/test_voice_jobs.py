@@ -1,11 +1,13 @@
 import asyncio
 import json
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import discord
 
+from bot import config, memory
 from bot.voice_jobs import PlaybackJob, SpeechRequest, TTSJob, VoiceRoom
 
 
@@ -342,6 +344,131 @@ def test_nic_voice_requests_a_short_answer_and_bounds_speech(monkeypatch):
     queue, payload = push.await_args.args
     assert queue == "audio"
     assert TTSJob.decode(payload, room=ROOM, persona="nic").text == "Yes, I can hear you."
+
+
+@pytest.fixture
+def isolated_memory_db(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "chat.db")
+    monkeypatch.setattr(config, "CHAT_HISTORY_DB", db_path)
+    return db_path
+
+
+def test_voice_pipeline_default_memory_off_is_stateless(monkeypatch, isolated_memory_db):
+    from bot.pipelines import unified
+
+    ask = AsyncMock(return_value="answer")
+    ctx = unified.RequestContext(
+        "trace",
+        guild_id=ROOM.guild_id,
+        channel_id=ROOM.channel_id,
+        user_id=42,
+        source="voice",
+        persona="derf",
+    )
+
+    asyncio.run(
+        unified.run_unified_response_pipeline(
+            bot_instance=SimpleNamespace(
+                persona="derf", llm=SimpleNamespace(get_response=ask)
+            ),
+            send=AsyncMock(),
+            prompt_text="prompt",
+            unique_id="id",
+            summarizer_queue_name="summary",
+            audio_queue_name="audio",
+            ctx=ctx,
+            echo_prompt_to_chat=False,
+        )
+    )
+
+    ask.assert_awaited_once_with("prompt")
+
+
+@pytest.mark.parametrize(
+    "mode, user_id, scope_text",
+    [
+        ("room", 42, f"voice:derf:room:{ROOM.guild_id}:{ROOM.channel_id}"),
+        ("user", 42, f"voice:derf:user:{ROOM.guild_id}:{ROOM.channel_id}:42"),
+    ],
+)
+def test_voice_pipeline_passes_scoped_memory(
+    monkeypatch, isolated_memory_db, mode, user_id, scope_text
+):
+    from bot.pipelines import unified
+
+    memory.set_voice_mode("derf", ROOM.guild_id, ROOM.channel_id, mode)
+    ask = AsyncMock(return_value="answer")
+    ctx = unified.RequestContext(
+        "trace",
+        guild_id=ROOM.guild_id,
+        channel_id=ROOM.channel_id,
+        user_id=user_id,
+        source="voice",
+        persona="derf",
+    )
+
+    asyncio.run(
+        unified.run_unified_response_pipeline(
+            bot_instance=SimpleNamespace(
+                persona="derf", llm=SimpleNamespace(get_response=ask)
+            ),
+            send=AsyncMock(),
+            prompt_text="prompt",
+            unique_id="id",
+            summarizer_queue_name="summary",
+            audio_queue_name="audio",
+            ctx=ctx,
+            echo_prompt_to_chat=False,
+        )
+    )
+
+    ask.assert_awaited_once_with(
+        "prompt",
+        conversation_id=sha256(scope_text.encode()).hexdigest(),
+        turn_id="id",
+        guild_id=ROOM.guild_id,
+        channel_id=ROOM.channel_id,
+        user_id=user_id,
+        source="voice",
+    )
+
+
+def test_voice_user_memory_mode_separates_speakers(monkeypatch, isolated_memory_db):
+    from bot.pipelines import unified
+
+    memory.set_voice_mode("derf", ROOM.guild_id, ROOM.channel_id, "user")
+    ask = AsyncMock(return_value="answer")
+    bot = SimpleNamespace(persona="derf", llm=SimpleNamespace(get_response=ask))
+
+    async def scenario():
+        for user_id in (42, 43):
+            ctx = unified.RequestContext(
+                "trace",
+                guild_id=ROOM.guild_id,
+                channel_id=ROOM.channel_id,
+                user_id=user_id,
+                source="voice",
+                persona="derf",
+            )
+            await unified.run_unified_response_pipeline(
+                bot_instance=bot,
+                send=AsyncMock(),
+                prompt_text="prompt",
+                unique_id=f"id-{user_id}",
+                summarizer_queue_name="summary",
+                audio_queue_name="audio",
+                ctx=ctx,
+                echo_prompt_to_chat=False,
+            )
+
+    asyncio.run(scenario())
+    ids = [call.kwargs["conversation_id"] for call in ask.await_args_list]
+    assert ids == [
+        sha256(f"voice:derf:user:{ROOM.guild_id}:{ROOM.channel_id}:42".encode()).hexdigest(),
+        sha256(f"voice:derf:user:{ROOM.guild_id}:{ROOM.channel_id}:43".encode()).hexdigest(),
+    ]
+    assert ids[0] != ids[1]
+    assert [call.kwargs["user_id"] for call in ask.await_args_list] == [42, 43]
 
 
 def test_nic_speech_cap_can_cut_at_word_boundary():

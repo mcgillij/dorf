@@ -17,6 +17,9 @@ var dorf_thinking := load("res://assets/images/dorf_thinking.png")
 
 const STATE_POLL_S := 0.5
 const STATE_BACKOFF_MAX_S := 8.0
+const DEFAULT_MEMORY_PATH := "user://dorf_memory.cfg"
+const MEMORY_PATH_ENV := "DORF_MEMORY_FILE"
+const SESSION_ID_PATTERN := "^[A-Za-z0-9_-]{1,128}$"
 var _state_poll_interval := STATE_POLL_S
 var time_accumulator: float = 0.0
 # Last known avatar state; kept on failed polls so a transient api outage
@@ -43,6 +46,8 @@ var _submitted_prompt := ""
 var _request_key := ""
 var _response_id := ""
 var _retry_deadline_ms := 0
+var _memory_session_id := ""
+var memory_path := ""
 
 func _ready() -> void:
 	# Endpoint/token come from the environment so the pet can point at a
@@ -53,6 +58,7 @@ func _ready() -> void:
 		fastapi_endpoint = "http://localhost:8100"
 	fastapi_endpoint = fastapi_endpoint.trim_suffix("/")
 	api_token = OS.get_environment("DORF_API_TOKEN")
+	_load_memory_session()
 	# Speech player for pet queries — built in code, no scene edit needed;
 	# reuse swaps .stream and plays again.
 	_tts_player = AudioStreamPlayer.new()
@@ -63,6 +69,37 @@ func _ready() -> void:
 	add_child(_tts_http)
 	connect_signals()
 	_update_audio_controls()
+
+func _valid_memory_session(value: String) -> bool:
+	var regex := RegEx.new()
+	if value.is_empty() or value.length() > 128:
+		return false
+	if value.contains("\n") or value.contains("\r"):
+		return false
+	return regex.compile(SESSION_ID_PATTERN) == OK and regex.search(value) != null
+
+func _resolve_memory_path() -> String:
+	var override_path := OS.get_environment(MEMORY_PATH_ENV)
+	if not override_path.is_empty():
+		return override_path
+	return DEFAULT_MEMORY_PATH
+
+func _load_memory_session() -> void:
+	memory_path = _resolve_memory_path()
+	var cfg := ConfigFile.new()
+	if cfg.load(memory_path) == OK:
+		var saved: Variant = cfg.get_value("memory", "session_id", "")
+		if saved is String and _valid_memory_session(saved):
+			_memory_session_id = saved
+			return
+	_memory_session_id = Crypto.new().generate_random_bytes(16).hex_encode()
+	cfg.set_value("memory", "session_id", _memory_session_id)
+	var dir_path := memory_path.get_base_dir()
+	if not dir_path.is_empty():
+		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir_path))
+	var err := cfg.save(memory_path)
+	if err != OK:
+		push_warning("Couldn't save memory session to %s (%s)." % [memory_path, error_string(err)])
 
 func _wait_http_ready(node: AwaitableHTTPRequest, timeout_s := 2.0) -> bool:
 	# The addon rejects overlapping requests on the same node (ERR_BUSY);
@@ -166,7 +203,10 @@ func _run_prompt_request() -> void:
 	_update_audio_controls()
 	if _response_id.is_empty():
 		prompt_window.show_pending("Sending prompt…", _submitted_prompt)
-		var submission := await _post_prompt_request("process_query", {"query": _submitted_prompt}, _request_key)
+		var payload := {"query": _submitted_prompt}
+		if not _memory_session_id.is_empty():
+			payload["session_id"] = _memory_session_id
+		var submission := await _post_prompt_request("process_query", payload, _request_key)
 		if not submission.success() or not submission.status_ok():
 			_show_http_failure(submission)
 			return

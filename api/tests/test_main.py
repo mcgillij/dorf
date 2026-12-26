@@ -112,6 +112,65 @@ def test_process_query_rejects_invalid_text(api, payload):
     assert resp.status_code == 422
 
 
+def test_process_query_pushes_session_id(api):
+    c, fake = api
+    resp = c.post("/api/process_query", json={"query": "remember this", "session_id": "pet_session-1"})
+    assert resp.status_code == 200
+    payload = json.loads(fake.rpop("response_queue"))
+    payload.pop("deadline")
+    payload.pop("queued_at")
+    assert payload == {
+        "unique_id": resp.json()["unique_id"],
+        "message": "remember this",
+        "source": "godot",
+        "session_id": "pet_session-1",
+    }
+
+
+@pytest.mark.parametrize(
+    "session_id",
+    ["", "bad char", "bad/slash", "x" * 129, "line\nbreak", 42],
+)
+def test_process_query_rejects_invalid_session_id(api, session_id):
+    c, fake = api
+    resp = c.post("/api/process_query", json={"query": "hi", "session_id": session_id})
+    assert resp.status_code == 422
+    assert fake.llen("response_queue") == 0
+
+
+def test_process_query_idempotency_includes_session_id(api, monkeypatch):
+    client, fake = api
+    from hashlib import sha256
+
+    operation = Mock(return_value="previous-id")
+    monkeypatch.setattr(fake, "eval", operation)
+    headers = {"Idempotency-Key": "session-key"}
+
+    plain = client.post("/api/process_query", json={"query": "same"}, headers=headers)
+    plain_again = client.post("/api/process_query", json={"query": "same"}, headers=headers)
+    with_session = client.post(
+        "/api/process_query", json={"query": "same", "session_id": "scope-a"}, headers=headers
+    )
+    other_session = client.post(
+        "/api/process_query", json={"query": "same", "session_id": "scope-b"}, headers=headers
+    )
+
+    assert plain.json() == plain_again.json() == with_session.json() == other_session.json()
+    calls = [call.args for call in operation.call_args_list]
+    expected = sha256(json.dumps(["godot", "same"]).encode("ascii")).hexdigest()
+    assert calls[0][6] == calls[1][6] == expected
+    assert calls[0][10] == calls[1][10] == sha256(json.dumps("same").encode("ascii")).hexdigest()
+    assert calls[2][6] != calls[3][6] != calls[0][6]
+    assert calls[2][6] != calls[0][6]
+    # The legacy digest keeps matching only pre-client-mode records.
+    legacy = sha256(json.dumps("same").encode("ascii")).hexdigest()
+    assert calls[2][10] == calls[3][10] == legacy
+    assert "session_id" not in json.loads(calls[0][7])
+    assert "session_id" not in json.loads(calls[1][7])
+    assert json.loads(calls[2][7])["session_id"] == "scope-a"
+    assert json.loads(calls[3][7])["session_id"] == "scope-b"
+
+
 def test_process_query_ids_dont_collide(api):
     """md5-of-query reused ids for repeat queries and replayed stale answers."""
     c, _ = api
@@ -494,6 +553,11 @@ def test_openapi_documents_paths_schemas_and_constraints(api):
     query_schema = schemas["ProcessQueryRequest"]["properties"]["query"]
     assert query_schema["minLength"] == 1
     assert query_schema["maxLength"] == 4000
+    session_schema = schemas["ProcessQueryRequest"]["properties"]["session_id"]
+    assert session_schema["default"] is None
+    assert any(
+        option.get("pattern") == "^[A-Za-z0-9_-]{1,128}$" for option in session_schema["anyOf"]
+    )
     context_schema = schemas["FollowUpContext"]["properties"]
     assert context_schema["question"]["maxLength"] == 1000
     assert context_schema["answer"]["maxLength"] == 4000

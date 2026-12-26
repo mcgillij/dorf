@@ -12,6 +12,7 @@ from hashlib import sha256
 from pathlib import Path
 from stat import S_ISREG
 
+from bot import history, memory
 from bot.config import discord_diagnostics_allowed
 from bot.constants import (
     DERF_RESPONSE_KEY,
@@ -114,6 +115,42 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         await queue.settle(raw)
         return
 
+    started = time.time()
+    persona = getattr(bot, "persona", None) or (
+        "nic" if response_key_prefix == NIC_RESPONSE_KEY else "derf"
+    )
+    source = task.get("source")
+    pet_source = source in ("godot", "android")
+    scope = None
+    has_prior = False
+    try:
+        resolve_timeout = max(0.1, min(5.0, deadline - started))
+        async with asyncio.timeout(resolve_timeout):
+            if pet_source:
+                scope = await asyncio.to_thread(
+                    memory.resolve_pet_scope, persona, source, task.get("session_id")
+                )
+            elif "source" not in task:
+                scope = await asyncio.to_thread(
+                    memory.resolve_text_scope,
+                    persona,
+                    task.get("discord_guild_id"),
+                    task.get("discord_channel_id"),
+                    task.get("discord_author_id"),
+                )
+            if context is not None and scope is not None:
+                has_prior = await asyncio.to_thread(
+                    history.has_history,
+                    scope.conversation_id,
+                    exclude_turn_id=unique_id,
+                )
+    except Exception as e:
+        logger.error(
+            "response_worker.memory_resolve_failed queue=%s unique_id=%s error=%s",
+            queue.name, unique_id, type(e).__name__,
+        )
+        has_prior = False
+
     # Only the trusted Discord/API producers set this flag. Older jobs and
     # requests from the unauthenticated desktop mode get public tools only.
     allow_diagnostics = task.get("allow_diagnostics") is True
@@ -123,24 +160,23 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
     if mobile:
         await queue.redis.set(f"pet_stage:{unique_id}", check[0] if check else "working", ex=_RESPONSE_TTL_S)
     question = message
-    if context:
+    if context and not has_prior:
         message = (
             f"Earlier question: {context['question']}\nEarlier reply: {context['answer']}\n"
             f"Follow-up question: {question}"
         )
-    session = task.get("discord_session") if "source" not in task else None
 
     async def chat():
-        if isinstance(session, str) and re.fullmatch("[0-9a-f]{64}", session):
+        if scope is not None:
             return await bot.llm.get_response(
                 message,
-                conversation_id=session,
+                conversation_id=scope.conversation_id,
                 turn_id=unique_id,
                 guild_id=task.get("discord_guild_id"),
                 channel_id=task.get("discord_channel_id"),
                 user_id=task.get("discord_author_id"),
                 author_name=task.get("discord_author_name"),
-                source="text",
+                source=source if pet_source else "text",
             )
         return await bot.llm.get_response(message)
 
@@ -159,7 +195,6 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
                 )
         return await chat(), None
 
-    started = time.time()
     remaining = min(120, deadline - started)
     card = None
     try:

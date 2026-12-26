@@ -73,7 +73,7 @@ Serve URL as the `default_server_url` value.
 
 | Feature | Android behavior |
 | --- | --- |
-| Prompt and answer | Show the latest reply with its submitted question. When a reply arrives, clear the submitted text if the draft still matches. **Recent replies** stores up to 20 replies per server on this device. Open or copy a reply offline, or use **Clear history** to remove that server’s replies. |
+| Prompt and answer | Show the latest reply with its submitted question. When a reply arrives, clear the submitted text if the draft still matches. **Recent replies** stores up to 20 replies per server on this device. Open or copy a reply offline, or use **Clear history** to remove that server’s replies and start a new conversation memory session. Each server keeps its own memory session ID and sends it as `session_id` with `/api/process_query`. |
 | Pinned questions | Tap **Service health** or **GPU load** below an empty prompt to run a check. The results show the check time and list unavailable readings first. Pin questions from their replies, up to three per server. Long-press a pin to remove it. |
 | Follow-ups | Tap a measurement or **Ask about this** on a current or saved reply. The next question includes a local copy of that reply and its readings, even after the server copy expires. **Remove** starts a standalone question. |
 | Dictation | **Dictate** opens the phone's speech recognition app and adds the result to the prompt. Review the prompt before tapping **Send**. |

@@ -91,17 +91,25 @@ internal class DorfApi(
 
         val id = request.id
         if (id == null) {
-            val acknowledgedId = submit(call, request.prompt, request.key, request.reference)
+            val acknowledgedId = submit(
+                call, request.prompt, request.key, request.reference, request.sessionId
+            )
             return RequestProgress.Acknowledged(request.copy(id = acknowledgedId))
         }
         return RequestProgress.Completed(fetchAnswer(call, id))
     }
 
-    fun submit(call: ApiCall, prompt: String, key: String, reference: ReplyReference? = null): String {
-        val result = json(
-            call, "/api/process_query", JSONObject().put("client", "android").put("query", prompt)
-                .put("context", reference?.json()), idempotencyKey = key
-        )
+    fun submit(
+        call: ApiCall,
+        prompt: String,
+        key: String,
+        reference: ReplyReference? = null,
+        sessionId: String? = null,
+    ): String {
+        val body = JSONObject().put("client", "android").put("query", prompt)
+            .put("context", reference?.json())
+        sessionId?.takeIf { it.matches(SESSION_ID) }?.let { body.put("session_id", it) }
+        val result = json(call, "/api/process_query", body, idempotencyKey = key)
         return (result.opt("unique_id") as? String)?.takeIf { it.matches(REQUEST_ID) }
             ?: throw ApiFailure("The server returned an incomplete acknowledgement.")
     }
@@ -251,6 +259,7 @@ internal class DorfApi(
     companion object {
         private val deadlines = Executors.newSingleThreadScheduledExecutor()
         val REQUEST_ID = Regex("[A-Za-z0-9_-]{1,128}")
+        val SESSION_ID = Regex("[A-Za-z0-9_-]{1,128}")
         private const val PENDING = 0
         private const val DONE = 1
         private const val UNAVAILABLE = 2
