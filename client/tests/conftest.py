@@ -28,6 +28,7 @@ os.environ["CHAT_HISTORY_MAX_MESSAGES"] = "40"
 os.environ["CHAT_HISTORY_MAX_AGE_DAYS"] = "14"
 os.environ["CHAT_HISTORY_MAX_CHARS"] = "8000"
 os.environ["CHAT_HISTORY_RETENTION_DAYS"] = "90"
+os.environ["CHAT_HISTORY_SESSION_TTL_HOURS"] = "24"
 os.environ["LLM_TIMEOUT_S"] = "120"
 os.environ["LLM_MAX_CONCURRENCY"] = "2"
 

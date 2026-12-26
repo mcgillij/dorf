@@ -6,9 +6,12 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
 
 - `POST /api/process_query` submits `{"query": ...}` and returns `{"unique_id": ...}`.
   Desktop submissions use the Godot worker path. Android sends `"client":"android"` and can attach a `context` object with a previous `question` (up to 1,000 characters) and `answer` (up to 4,000).
+  Clients may also send an optional `session_id` of 1–128 ASCII letters, digits, hyphens, or underscores
+  to scope conversation memory. It is passed to the worker in the queued task. Pet memory
+  takes effect only after `!memory pet on` (or `#memory pet on`) has enabled it.
   Send an `Idempotency-Key` header with 1–128 ASCII letters, digits, hyphens, or underscores
   to retry the same submission. The server returns the same ID for one hour.
-  Changing the client mode, question or context on retry returns HTTP 409.
+  Changing the client mode, question, context, or session ID on retry returns HTTP 409.
   Prompts are limited to 4,000 characters and request bodies to 128 KiB. An
   unavailable worker or a queue with eight waiting jobs returns HTTP 503 for
   new work. Retries of accepted submissions still return their original ID.

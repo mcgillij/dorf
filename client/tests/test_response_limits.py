@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from bot import lms, processing, utilities
+from bot import config, history, lms, memory, processing, utilities
 from bot.workers import process_response_worker as worker
 from bot.workers.process_summarizer_worker import _summarize
 
@@ -17,7 +17,22 @@ def queue(name="response_queue"):
     return SimpleNamespace(name=name, redis=SimpleNamespace(exists=AsyncMock(return_value=False), set=AsyncMock()))
 
 
-def test_discord_scope_and_stateless_private_calls(monkeypatch):
+@pytest.fixture
+def isolated_memory_db(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "chat.db")
+    monkeypatch.setattr(config, "CHAT_HISTORY_DB", db_path)
+    return db_path
+
+
+def _text_ctx(guild, channel, author):
+    return SimpleNamespace(
+        guild=SimpleNamespace(id=guild),
+        channel=SimpleNamespace(id=channel),
+        author=SimpleNamespace(id=author, display_name=f"user{author}"),
+    )
+
+
+def test_default_memory_off_keeps_requests_stateless(monkeypatch, isolated_memory_db):
     redis = Mock()
     monkeypatch.setattr(processing, "redis_client", redis)
     monkeypatch.setattr(worker, "_publish_result", AsyncMock())
@@ -28,23 +43,11 @@ def test_discord_scope_and_stateless_private_calls(monkeypatch):
         return "hello"
 
     monkeypatch.setattr(utilities.LLMClient, "get_response", fake_get_response)
-    bot = SimpleNamespace(llm=utilities.LLMClient("derf"))
-    scopes = [
-        (1, 2, 3),
-        (1, 2, 3),
-        (1, 4, 3),
-        (1, 2, 5),
-        (6, 2, 3),
-        (None, 7, 3),
-    ]
+    bot = SimpleNamespace(llm=utilities.LLMClient("derf"), persona="derf")
 
     async def scenario():
-        for guild, channel, author in scopes:
-            ctx = SimpleNamespace(
-                guild=SimpleNamespace(id=guild),
-                channel=SimpleNamespace(id=channel),
-                author=SimpleNamespace(id=author, display_name=f"user{author}"),
-            )
+        for guild, channel, author in [(1, 2, 3), (1, 4, 3), (6, 2, 3)]:
+            ctx = _text_ctx(guild, channel, author)
             await processing.queue_derf_message_processing(ctx, "hello")
             raw = redis.eval.call_args.args[-1]
             queued = json.loads(raw)
@@ -53,31 +56,76 @@ def test_discord_scope_and_stateless_private_calls(monkeypatch):
             assert queued["discord_author_id"] == author
             assert queued["discord_author_name"] == f"user{author}"
             await worker._answer_request(queue(), raw, "response", bot)
-        for source in ("android", "android", "godot", "text"):
-            raw = json.dumps({
-                "unique_id": "test",
-                "message": "hello",
-                "source": source,
-                "discord_session": "0" * 64,
-            })
-            await worker._answer_request(queue(), raw, "response", bot)
-        await bot.llm.get_response("voice")
-        await bot.llm.get_response("voice")
+        for payload in [
+            {"unique_id": "android", "message": "hello", "source": "android", "session_id": "abc"},
+            {"unique_id": "godot", "message": "hello", "source": "godot", "session_id": "abc"},
+            {"unique_id": "legacy", "message": "hello", "discord_session": "0" * 64},
+        ]:
+            await worker._answer_request(queue(), json.dumps(payload), "response", bot)
 
     asyncio.run(scenario())
-    assert len(calls) == 12
+    assert len(calls) == 6
+    assert all(message == "hello" and kwargs == {} for message, kwargs in calls)
 
-    text_calls = calls[: len(scopes)]
+
+def test_legacy_text_job_without_new_metadata_stays_stateless(monkeypatch, isolated_memory_db):
+    monkeypatch.setattr(worker, "_publish_result", AsyncMock())
+    get_response = AsyncMock(return_value="legacy reply")
+    bot = SimpleNamespace(llm=SimpleNamespace(get_response=get_response), persona="derf")
+    raw = json.dumps({
+        "unique_id": "legacy",
+        "message": "hello",
+        "discord_session": "a" * 64,
+    })
+
+    asyncio.run(worker._answer_request(queue(), raw, "response", bot))
+
+    get_response.assert_awaited_once_with("hello")
+
+
+def test_text_memory_user_mode_scopes_each_author(monkeypatch, isolated_memory_db):
+    redis = Mock()
+    monkeypatch.setattr(processing, "redis_client", redis)
+    monkeypatch.setattr(worker, "_publish_result", AsyncMock())
+    calls = []
+
+    async def fake_get_response(self, message, **kwargs):
+        calls.append((message, kwargs))
+        return "hello"
+
+    monkeypatch.setattr(utilities.LLMClient, "get_response", fake_get_response)
+    bot = SimpleNamespace(llm=utilities.LLMClient("derf"), persona="derf")
+    scopes = [
+        (10, 20, 30),
+        (10, 20, 30),
+        (10, 21, 30),
+        (10, 20, 31),
+        (11, 20, 30),
+    ]
+    for guild, channel, _author in scopes:
+        memory.set_text_mode("derf", guild, channel, "user")
+    queued_ids = []
+
+    async def scenario():
+        for guild, channel, author in scopes:
+            ctx = _text_ctx(guild, channel, author)
+            await processing.queue_derf_message_processing(ctx, "hello")
+            raw = redis.eval.call_args.args[-1]
+            queued_ids.append(json.loads(raw)["unique_id"])
+            await worker._answer_request(queue(), raw, "response", bot)
+
+    asyncio.run(scenario())
+    assert len(calls) == len(scopes)
     expected_ids = [
         sha256(f"response_queue:{guild}:{channel}:{author}".encode()).hexdigest()
         for guild, channel, author in scopes
     ]
-    actual_ids = [kwargs["conversation_id"] for _, kwargs in text_calls]
+    actual_ids = [kwargs["conversation_id"] for _, kwargs in calls]
     assert actual_ids == expected_ids
     assert actual_ids[0] == actual_ids[1]
-    assert len(set(actual_ids)) == 5
-    for (message, kwargs), (guild, channel, author) in zip(
-        text_calls, scopes, strict=True
+    assert len(set(actual_ids)) == 4
+    for index, ((message, kwargs), (guild, channel, author)) in enumerate(
+        zip(calls, scopes, strict=True)
     ):
         assert message == "hello"
         assert kwargs["guild_id"] == guild
@@ -85,33 +133,156 @@ def test_discord_scope_and_stateless_private_calls(monkeypatch):
         assert kwargs["user_id"] == author
         assert kwargs["author_name"] == f"user{author}"
         assert kwargs["source"] == "text"
-        assert kwargs["turn_id"]
+        assert kwargs["turn_id"] == queued_ids[index]
         assert "session_id" not in kwargs
 
-    stateless = calls[len(scopes):]
-    assert len(stateless) == 6
-    assert all(kwargs == {} for _, kwargs in stateless)
 
-
-def test_legacy_text_job_without_new_metadata_uses_session(monkeypatch):
+def test_text_memory_channel_mode_shares_conversation_across_authors(
+    monkeypatch, isolated_memory_db
+):
+    redis = Mock()
+    monkeypatch.setattr(processing, "redis_client", redis)
     monkeypatch.setattr(worker, "_publish_result", AsyncMock())
-    get_response = AsyncMock(return_value="legacy reply")
-    bot = SimpleNamespace(llm=SimpleNamespace(get_response=get_response))
-    session = "a" * 64
-    raw = json.dumps({"unique_id": "legacy", "message": "hello", "discord_session": session})
+    calls = []
 
-    asyncio.run(worker._answer_request(queue(), raw, "response", bot))
+    async def fake_get_response(self, message, **kwargs):
+        calls.append((message, kwargs))
+        return "hello"
 
+    monkeypatch.setattr(utilities.LLMClient, "get_response", fake_get_response)
+    bot = SimpleNamespace(llm=utilities.LLMClient("derf"), persona="derf")
+    memory.set_text_mode("derf", 50, 60, "channel")
+    scopes = [(50, 60, 70), (50, 60, 71)]
+    queued_ids = []
+
+    async def scenario():
+        for guild, channel, author in scopes:
+            ctx = _text_ctx(guild, channel, author)
+            await processing.queue_derf_message_processing(ctx, "hello")
+            raw = redis.eval.call_args.args[-1]
+            queued_ids.append(json.loads(raw)["unique_id"])
+            await worker._answer_request(queue(), raw, "response", bot)
+
+    asyncio.run(scenario())
+    expected_id = sha256(b"response_queue:50:60").hexdigest()
+    assert len(calls) == len(scopes)
+    for index, ((message, kwargs), (guild, channel, author)) in enumerate(
+        zip(calls, scopes, strict=True)
+    ):
+        assert message == "hello"
+        assert kwargs["conversation_id"] == expected_id
+        assert kwargs["guild_id"] == guild
+        assert kwargs["channel_id"] == channel
+        assert kwargs["user_id"] == author
+        assert kwargs["author_name"] == f"user{author}"
+        assert kwargs["source"] == "text"
+        assert kwargs["turn_id"] == queued_ids[index]
+
+
+def test_pet_memory_scopes_valid_session_and_source(monkeypatch, isolated_memory_db):
+    monkeypatch.setattr(worker, "_publish_result", AsyncMock())
+    get_response = AsyncMock(return_value="hello")
+    bot = SimpleNamespace(llm=SimpleNamespace(get_response=get_response), persona="derf")
+    memory.set_pet_mode("derf", "pet")
+
+    async def scenario():
+        await worker._answer_request(queue(), json.dumps({
+            "unique_id": "pet1",
+            "message": "hello",
+            "source": "godot",
+            "session_id": "abc",
+        }), "response", bot)
+
+    asyncio.run(scenario())
     get_response.assert_awaited_once_with(
         "hello",
-        conversation_id=session,
-        turn_id="legacy",
+        conversation_id=sha256(b"pet:derf:godot:abc").hexdigest(),
+        turn_id="pet1",
         guild_id=None,
         channel_id=None,
         user_id=None,
         author_name=None,
-        source="text",
+        source="godot",
     )
+
+
+def test_pet_memory_invalid_session_or_mode_off_is_stateless(monkeypatch, isolated_memory_db):
+    monkeypatch.setattr(worker, "_publish_result", AsyncMock())
+    get_response = AsyncMock(return_value="hello")
+    bot = SimpleNamespace(llm=SimpleNamespace(get_response=get_response), persona="derf")
+
+    async def scenario():
+        memory.set_pet_mode("derf", "pet")
+        await worker._answer_request(queue(), json.dumps({
+            "unique_id": "bad",
+            "message": "hello",
+            "source": "godot",
+            "session_id": "bad/session",
+        }), "response", bot)
+        await worker._answer_request(queue(), json.dumps({
+            "unique_id": "missing",
+            "message": "hello",
+            "source": "godot",
+        }), "response", bot)
+        memory.set_pet_mode("derf", "none")
+        await worker._answer_request(queue(), json.dumps({
+            "unique_id": "off",
+            "message": "hello",
+            "source": "android",
+            "session_id": "abc",
+        }), "response", bot)
+
+    asyncio.run(scenario())
+    assert get_response.await_count == 3
+    for call in get_response.await_args_list:
+        assert call.args == ("hello",)
+        assert call.kwargs == {}
+
+
+def test_mobile_context_falls_back_only_without_stored_history(monkeypatch, isolated_memory_db):
+    monkeypatch.setattr(worker, "_publish_result", AsyncMock())
+    get_response = AsyncMock(return_value="hello")
+    bot = SimpleNamespace(llm=SimpleNamespace(get_response=get_response), persona="derf")
+    memory.set_pet_mode("derf", "pet")
+    with_history = "sess-history"
+    without_history = "sess-new"
+    conv_with = sha256(f"pet:derf:android:{with_history}".encode()).hexdigest()
+    history.record_exchange(
+        conv_with, "derf", "Earlier Q?", "Earlier A.", source="android",
+    )
+    context = {"question": "Earlier Q?", "answer": "Earlier A."}
+
+    async def scenario():
+        await worker._answer_request(queue(), json.dumps({
+            "unique_id": "turn-1",
+            "message": "follow up",
+            "source": "android",
+            "session_id": with_history,
+            "context": context,
+        }), "response", bot)
+        await worker._answer_request(queue(), json.dumps({
+            "unique_id": "turn-2",
+            "message": "follow up",
+            "source": "android",
+            "session_id": without_history,
+            "context": context,
+        }), "response", bot)
+
+    asyncio.run(scenario())
+    assert get_response.await_count == 2
+    first, second = get_response.await_args_list
+    assert first.args == ("follow up",)
+    assert first.kwargs["conversation_id"] == conv_with
+    assert first.kwargs["source"] == "android"
+    prefixed = (
+        "Earlier question: Earlier Q?\nEarlier reply: Earlier A.\n"
+        "Follow-up question: follow up"
+    )
+    assert second.args == (prefixed,)
+    assert second.kwargs["conversation_id"] == sha256(
+        f"pet:derf:android:{without_history}".encode()
+    ).hexdigest()
+    assert second.kwargs["source"] == "android"
 
 
 def test_stalled_tool_does_not_block_quick_check_or_start_late_fallback(monkeypatch):

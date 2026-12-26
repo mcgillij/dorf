@@ -144,6 +144,14 @@ class ProcessQueryRequest(BaseModel):
         default=None,
         description="Previous question and answer. Requires client='android'.",
     )
+    session_id: Annotated[
+        StrictStr | None,
+        Field(
+            default=None,
+            pattern=_ID_PATTERN,
+            description="Optional conversation memory scope. Letters, digits, hyphens, or underscores; 1-128 characters.",
+        ),
+    ] = None
 
     @field_validator("client", mode="before")
     @classmethod
@@ -484,15 +492,24 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
     context = validated.context
     if context is not None:
         task["context"] = {"question": context.question, "answer": context.answer}
+    if validated.session_id is not None:
+        task["session_id"] = validated.session_id
     queued = time.time()
     task.update(queued_at=queued, deadline=queued + 120)
     queue = PET_CHECK_QUEUE if mobile and not context and text.strip().casefold() in PET_CHECKS else RESPONSE_QUEUE
     payload = json.dumps(task)
     identity = [text, task["context"]] if context is not None else text
+    legacy_identity = identity
+    if validated.session_id is not None:
+        identity = (
+            [*identity, validated.session_id]
+            if isinstance(identity, list)
+            else [identity, validated.session_id]
+        )
     digest = legacy_digest = ""
     if retry_key is not None:
         digest = sha256(json.dumps([task["source"], identity]).encode("ascii")).hexdigest()
-        legacy_digest = sha256(json.dumps(identity).encode("ascii")).hexdigest()
+        legacy_digest = sha256(json.dumps(legacy_identity).encode("ascii")).hexdigest()
     try:
         unique_id = await asyncio.to_thread(
             redis_client.eval, _QUEUE_IDEMPOTENT_QUERY, 4,

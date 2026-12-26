@@ -101,6 +101,29 @@ def test_retry_mode_conflict(live, mobile, legacy):
     assert db.llen(main.RESPONSE_QUEUE) == 0
 
 
+def test_session_id_change_conflicts(live):
+    client, db = live
+
+    def submit(key, session_id=None):
+        payload = {"query": "same"}
+        if session_id is not None:
+            payload["session_id"] = session_id
+        return client.post(
+            "/api/process_query", json=payload, headers={"Idempotency-Key": key}
+        )
+
+    plain = submit("plain-to-session")
+    assert plain.status_code == 200
+    assert submit("plain-to-session", "scope-a").status_code == 409
+    assert db.rpop(main.RESPONSE_QUEUE)
+
+    scoped = submit("session-to-session", "scope-a")
+    assert scoped.status_code == 200
+    assert submit("session-to-session", "scope-b").status_code == 409
+    assert submit("session-to-session", "scope-a").json() == scoped.json()
+    assert db.rpop(main.RESPONSE_QUEUE)
+
+
 def test_followup_change_conflicts(live):
     client, db = live
 

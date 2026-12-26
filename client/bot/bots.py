@@ -80,9 +80,10 @@ EXTENTIONS = [
     "bot.news",
     "bot.translate",
     "bot.statemanager",
+    "bot.memory_cog",
 ]
 
-NIC_EXTENTIONS = ["bot.insulter"]
+NIC_EXTENTIONS = ["bot.insulter", "bot.memory_cog"]
 
 
 class BaseBot(commands.Bot):

@@ -62,15 +62,48 @@ to time and weather. Keep write access to Redis restricted to trusted producers.
 ## Chat history
 
 The bots talk directly to LM Studio's local server with no workspace API or
-API token. Text conversations keep bounded context in a local SQLite database
-(`chat_history.db`), with a separate conversation for each bot, server, channel
-and author. Tool calls bypass this history. Voice, pet and Android turns remain
-stateless; only an explicit pet follow-up includes an earlier question and
-answer. Existing AnythingLLM history databases are left untouched.
+token. Text conversations keep bounded context in a local SQLite database
+(`chat_history.db`). Conversation memory is opt-in and **off by default** for
+text, voice, and pet requests. Existing AnythingLLM history databases are left
+untouched.
+
+Use `!memory` (or `#memory` on Nic) to inspect status and limits. Change
+settings with Manage Messages permission where noted:
+
+- Text: `!memory on` scopes sessions to each author in the server and channel;
+  `!memory on channel` (or `!memory mode channel`) shares one session per
+  server and channel; `!memory off` (or `!memory mode none`) turns it off.
+  `!memory clear` clears the current user session, or a channel session with
+  Manage Messages permission. `!reset` and `!newchat` clear the current text
+  conversation. When enabled, text turns replay that scope's stored history.
+- Voice: `!memory room on` (or `room room`) shares one session per voice room;
+  `!memory room user` keeps sessions per speaker in the room; `!memory room off`
+  disables voice memory; `!memory room clear` clears the caller's user session,
+  or the shared room session with Manage Messages permission.
+- Pet: `!memory pet on` enables pet API `session_id` memory for the single pet
+  connection (shared by both bots' commands); `!memory pet off` disables it;
+  `!memory pet clear` deletes stored pet turns (both `godot` and `android`).
+  API clients must send a valid `session_id` (`^[A-Za-z0-9_-]{1,128}$`). The
+  desktop pet persists its ID in `user://dorf_memory.cfg` (`DORF_MEMORY_FILE`
+  overrides); `!memory pet clear` clears stored pet history server-side.
+
+Mode changes, shared channel/room clears, and pet controls require Manage
+Messages in a server (room/pet controls must come from the configured server,
+not DMs or another guild, and require `GUILD_ID`/`VOICE_CHANNEL_ID`). Text mode
+changes can also be used in a DM channel.
+In user scope, `!memory clear`, `!reset`, and `!newchat` work without Manage
+Messages; in channel/room scope those require it. Clearing removes the active
+scope; managers clearing while mode is off remove both user and shared scopes.
+Both bots use their own prefixes (`!` for Derf, `#` for Nic); pet mode is
+shared.
+When memory is off, turns remain stateless and no stored history is attached.
+Idle-expired rows are ignored and replaced on the next stored exchange; older
+rows are removed by the matching scope's clear command or the retention sweep.
 
 Tune history with `CHAT_HISTORY_MAX_MESSAGES` (default `40`),
-`CHAT_HISTORY_MAX_AGE_DAYS` (`14`), `CHAT_HISTORY_MAX_CHARS` (`8000`) and
-`CHAT_HISTORY_RETENTION_DAYS` (`90`). The hourly worker sweep removes rows
+`CHAT_HISTORY_MAX_AGE_DAYS` (`14`), `CHAT_HISTORY_MAX_CHARS` (`8000`),
+`CHAT_HISTORY_RETENTION_DAYS` (`90`) and `CHAT_HISTORY_SESSION_TTL_HOURS`
+(`24`, idle session expiry; `0` disables). The hourly worker sweep removes rows
 older than the retention window. `CHAT_HISTORY_DB` overrides the database
 path (keep it under `client/` so `just backup` includes it).
 `LLM_TIMEOUT_S` (`120`) and `LLM_MAX_CONCURRENCY` (`2`) tune LM Studio calls.

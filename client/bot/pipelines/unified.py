@@ -9,6 +9,7 @@ from typing import Awaitable, Callable, Optional
 
 from redis.exceptions import RedisError
 
+from bot import memory
 from bot.constants import LONG_RESPONSE_THRESHOLD, SUMMARIZER_RESPONSE_KEY
 from bot.redis_client import redis_client
 from bot.utilities import split_message, poll_redis_for_key_with_timeout
@@ -252,7 +253,36 @@ async def run_unified_response_pipeline(
         )
     else:
         llm_prompt = f"{NIC_VOICE_INSTRUCTION}\n\n{prompt_text}" if nic_voice else prompt_text
-        response_text = await bot_instance.llm.get_response(llm_prompt)
+        scope = None
+        if ctx.source == "voice":
+            try:
+                async with asyncio.timeout(5.0):
+                    scope = await asyncio.to_thread(
+                        memory.resolve_voice_scope,
+                        ctx.persona,
+                        ctx.guild_id,
+                        ctx.channel_id,
+                        ctx.user_id,
+                    )
+            except Exception as e:
+                logger.error(
+                    "pipeline.memory_resolve_failed trace_id=%s error=%s",
+                    ctx.trace_id,
+                    type(e).__name__,
+                )
+                scope = None
+        if scope is not None:
+            response_text = await bot_instance.llm.get_response(
+                llm_prompt,
+                conversation_id=scope.conversation_id,
+                turn_id=unique_id,
+                guild_id=ctx.guild_id,
+                channel_id=ctx.channel_id,
+                user_id=ctx.user_id,
+                source="voice",
+            )
+        else:
+            response_text = await bot_instance.llm.get_response(llm_prompt)
         if not isinstance(response_text, str) or not response_text.strip():
             raise EmptyModelResponse("No usable model reply")
         progress["llm_response"] = response_text

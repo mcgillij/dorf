@@ -406,6 +406,31 @@ class MainActivityTest {
     }
 
     @Test
+    fun `new prompts send the server memory session id`() {
+        MockWebServer().use { api ->
+            val endpoint = Server(api.url("/").toString().trimEnd('/'))
+            val store = PetStore(RuntimeEnvironment.getApplication())
+            store.saveServer(endpoint)
+            store.muted = true
+            api.enqueue(MockResponse().setBody("""{"unique_id":"memory"}"""))
+            api.enqueue(MockResponse().setBody("""{"response":"Remembered"}"""))
+            Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+                val activity = controller.setup().get()
+                shadowOf(Looper.getMainLooper()).idle()
+                ReflectionHelpers.setField(activity, "server", endpoint)
+                activity.findViewById<EditText>(R.id.prompt).setText("Remember this")
+                activity.findViewById<Button>(R.id.send).performClick()
+                awaitUi { activity.findViewById<TextView>(R.id.answer).text.toString() == "Remembered" }
+                val request = api.takeRequest(1, TimeUnit.SECONDS)!!
+                assertEquals("/api/process_query", request.path)
+                val body = org.json.JSONObject(request.body.readUtf8())
+                assertEquals(store.memorySessionId(), body.getString("session_id"))
+                assertEquals("Remember this", body.getString("query"))
+            }
+        }
+    }
+
+    @Test
     fun `ime send action submits when the send action is enabled`() {
         MockWebServer().use { api ->
             val endpoint = Server(api.url("/").toString().trimEnd('/'))

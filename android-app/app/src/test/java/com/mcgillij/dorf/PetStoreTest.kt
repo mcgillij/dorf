@@ -150,6 +150,37 @@ class PetStoreTest {
     }
 
     @Test
+    fun `memory session ids persist per server and rotate when history is cleared`() {
+        val store = PetStore(context)
+        store.saveServer(connection)
+        val first = store.memorySessionId()
+        assertTrue(first.matches(Regex("[A-Za-z0-9_-]{1,128}")))
+        assertEquals(32, first.length)
+        assertEquals(first, store.memorySessionId())
+        assertEquals(first, PetStore(context).memorySessionId())
+
+        val other = connection.copy(url = connection.url + "/other")
+        store.saveServer(other)
+        val otherSession = store.memorySessionId()
+        assertTrue(otherSession.matches(Regex("[A-Za-z0-9_-]{1,128}")))
+        assertTrue(otherSession != first)
+        store.saveServer(connection)
+        assertEquals(first, store.memorySessionId())
+
+        prefs.edit().putString("memory_session:${connection.url}", "bad session!").commit()
+        val repaired = PetStore(context).memorySessionId()
+        assertTrue(repaired.matches(Regex("[A-Za-z0-9_-]{1,128}")))
+        assertTrue(repaired != "bad session!")
+
+        assertTrue(store.clearHistory())
+        val rotated = store.memorySessionId()
+        assertTrue(rotated.matches(Regex("[A-Za-z0-9_-]{1,128}")))
+        assertTrue(rotated != repaired)
+        store.saveServer(other)
+        assertEquals(otherSession, store.memorySessionId())
+    }
+
+    @Test
     fun `saving a reply clears only the matching draft and context`() {
         val first = PetStore(context, connection.url)
         val second = PetStore(context, connection.url)
