@@ -1,7 +1,7 @@
 """Cheap regex routing for the pet response worker: which user messages should
-bypass AnythingLLM and run through the LM Studio tool path instead. Deliberately
-conservative — a missed match just falls back to the normal chat flow, while a
-false positive yanks a normal conversation onto the tool model."""
+bypass the normal chat path and run through the LM Studio tool path instead.
+Deliberately conservative — a missed match just falls back to the normal chat
+flow, while a false positive yanks a normal conversation onto the tool model."""
 
 import re
 

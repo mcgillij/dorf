@@ -1,7 +1,5 @@
 import os
 
-from bot.config import WHEREAMI
-
 # Define constants for queue names
 DERF_RESPONSE_QUEUE = "voice_response_queue"
 DERF_RESPONSE_KEY_PREFIX = "response_queue"
@@ -67,15 +65,6 @@ DEFAULT_FACTIONS = [
     {"name": "Rosies", "symbol": "🐕", "color": "#87CEFA"},
     {"name": "Booms", "symbol": "🐩", "color": "#8A2BE2"},
 ]
-
-# temporary conditional based on my local env
-WORKSPACE = ""
-if WHEREAMI == "server":
-    WORKSPACE = "birthright"
-else:
-    WORKSPACE = "a-new-workspace"  # used on my desktop
-
-NIC_WORKSPACE = "nic"
 
 SPACK_DIR = "spack/"
 FRIEREN_DIR = "frieren/"

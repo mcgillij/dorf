@@ -5,7 +5,11 @@ import logging
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
+from bot.config import CHAT_HISTORY_DB
+
 logger = logging.getLogger(__name__)
+
+CHAT_HISTORY_DB_PATH = CHAT_HISTORY_DB
 
 # Files the bot writes per message/reaction. WAL + busy_timeout make
 # concurrent writers (bot + whisper worker + external Godot client reading
@@ -23,6 +27,7 @@ SQLITE_FILES = (
     "insult.db",
     "xp_users.db",
     "quotes.db",
+    CHAT_HISTORY_DB_PATH,
 )
 
 BUSY_TIMEOUT_MS = 5000

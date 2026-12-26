@@ -26,7 +26,6 @@ from pathlib import Path
 REQUIRED_CLIENT_KEYS = (
     "DISCORD_BOT_TOKEN",
     "NIC_DISCORD_BOT_TOKEN",
-    "AUTH_TOKEN",
     "VOICE_CHANNEL_ID",
     "CHAT_CHANNEL_ID",
 )

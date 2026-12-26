@@ -3,11 +3,11 @@
 import asyncio
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from bot import sdcog, utilities
+from bot import lms, sdcog, utilities
 
 PROMPT = "private-prompt-marker"
 ATTACHMENT = b"private-image-marker"
@@ -101,8 +101,6 @@ def test_image_reaction_errors_do_not_log_signed_url(monkeypatch, caplog):
 
 
 def test_tool_messages_and_final_answer_are_returned_privately(monkeypatch, caplog):
-    from bot import lms
-
     def act(query, tools, *, on_message, **kwargs):
         assert query.startswith(PROMPT)
         on_message(SimpleNamespace(role="tool", content=[SimpleNamespace(type="toolCallResult", content=OUTPUT)]))
@@ -114,8 +112,6 @@ def test_tool_messages_and_final_answer_are_returned_privately(monkeypatch, capl
 
 
 def test_rag_context_and_answer_are_not_logged(monkeypatch, caplog):
-    from bot import lms
-
     collection = Mock()
     collection.query.return_value = {
         "documents": [[OUTPUT]],
@@ -132,7 +128,6 @@ def test_rag_context_and_answer_are_not_logged(monkeypatch, caplog):
 
 
 def test_tool_failure_does_not_log_exception_chain(monkeypatch, caplog):
-    from bot import lms
     from bot.workers import process_response_worker as worker
 
     model = Mock()
@@ -150,17 +145,16 @@ def test_tool_failure_does_not_log_exception_chain(monkeypatch, caplog):
     assert "error=LLMConfigError" in caplog.text
 
 
-def test_http_model_errors_skip_response_body(monkeypatch, caplog):
-    session = MagicMock()
-    session.__aenter__.return_value = session
-    response = session.post.return_value.__aenter__.return_value
-    response.status = 502
-    response.text = AsyncMock(return_value=f"{PROMPT} {ANSWER}")
-    monkeypatch.setattr(utilities.aiohttp, "ClientSession", Mock(return_value=session))
+def test_lmstudio_model_errors_skip_response_body(monkeypatch, caplog):
+    def fail_respond(_chat):
+        raise RuntimeError(f"{PROMPT} {URL} {OUTPUT} {ANSWER}")
+
+    monkeypatch.setattr(lms, "_model", SimpleNamespace(respond=fail_respond))
     monkeypatch.setattr(utilities.asyncio, "sleep", AsyncMock())
-    model = utilities.LLMClient("token", "workspace")
+    model = utilities.LLMClient("derf")
     with pytest.raises(utilities.LLMRequestError):
         asyncio.run(model.get_response(PROMPT))
     assert asyncio.run(model.get_summarizer_response(PROMPT)) == ""
-    response.text.assert_not_called()
-    assert "status=502" in caplog.text
+    assert "error=RuntimeError" in caplog.text
+    assert "error=LLMRequestError" in caplog.text
+    assert "summarizer.failed error=LLMRequestError" in caplog.text

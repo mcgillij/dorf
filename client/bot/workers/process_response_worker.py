@@ -132,7 +132,16 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
 
     async def chat():
         if isinstance(session, str) and re.fullmatch("[0-9a-f]{64}", session):
-            return await bot.llm.get_response(message, session_id=session)
+            return await bot.llm.get_response(
+                message,
+                conversation_id=session,
+                turn_id=unique_id,
+                guild_id=task.get("discord_guild_id"),
+                channel_id=task.get("discord_channel_id"),
+                user_id=task.get("discord_author_id"),
+                author_name=task.get("discord_author_name"),
+                source="text",
+            )
         return await bot.llm.get_response(message)
 
     async def answer():

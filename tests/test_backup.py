@@ -93,6 +93,14 @@ class BackupTest(unittest.TestCase):
             ["collection"],
         )
 
+    def test_backup_captures_chat_history_db(self):
+        create_db(self.client / "chat_history.db", ["message"])
+        with redirect_stderr(io.StringIO()):
+            manifest = backup.backup(self.client, self.dest)
+        paths = {entry["path"] for entry in manifest["files"]}
+        self.assertIn("chat_history.db", paths)
+        self.assertEqual(read_rows(self.dest / "chat_history.db"), ["message"])
+
     def test_restore_requires_yes_in_non_interactive_session(self):
         self.make_client_data()
         with redirect_stderr(io.StringIO()):

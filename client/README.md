@@ -59,10 +59,21 @@ Update the bot worker before or alongside the API. Older workers ignore tool
 permissions. The new worker limits queued requests without an explicit grant
 to time and weather. Keep write access to Redis restricted to trusted producers.
 
-Workspace conversations use separate sessions for each bot, server, channel
-and author. Voice and pet turns start fresh sessions. Only an explicit pet
-follow-up includes an earlier question and answer. This changes which history
-the model receives and leaves existing backend history in place.
+## Chat history
+
+The bots talk directly to LM Studio's local server with no workspace API or
+API token. Text conversations keep bounded context in a local SQLite database
+(`chat_history.db`), with a separate conversation for each bot, server, channel
+and author. Tool calls bypass this history. Voice, pet and Android turns remain
+stateless; only an explicit pet follow-up includes an earlier question and
+answer. Existing AnythingLLM history databases are left untouched.
+
+Tune history with `CHAT_HISTORY_MAX_MESSAGES` (default `40`),
+`CHAT_HISTORY_MAX_AGE_DAYS` (`14`), `CHAT_HISTORY_MAX_CHARS` (`8000`) and
+`CHAT_HISTORY_RETENTION_DAYS` (`90`). The hourly worker sweep removes rows
+older than the retention window. `CHAT_HISTORY_DB` overrides the database
+path (keep it under `client/` so `just backup` includes it).
+`LLM_TIMEOUT_S` (`120`) and `LLM_MAX_CONCURRENCY` (`2`) tune LM Studio calls.
 
 ## Local services
 

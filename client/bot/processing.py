@@ -66,6 +66,12 @@ async def queue_message_processing(ctx, message: str, queue_name: str):
             "discord_session": session,
             "discord_author_id": ctx.author.id,
             "allow_diagnostics": discord_diagnostics_allowed(ctx.author.id),
+            "discord_guild_id": guild,
+            "discord_channel_id": channel,
+            "discord_author_name": (
+                getattr(ctx.author, "display_name", None)
+                or getattr(ctx.author, "name", None)
+            ),
         }),
     )
     return unique_id if admitted else None

@@ -17,7 +17,7 @@ env:
 
 jobs:
   lint-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -31,7 +31,9 @@ jobs:
       # real dependencies (tests import bot.audio_capture -> discord.py,
       # discord-ext-voice-recv, pydub), not just ruff+pytest.
       - name: Install Poetry
-        run: python -m pip install "poetry==$POETRY_VERSION"
+        # Keep the global platformdirs out of the pytest entrypoint scan when
+        # client poetry.toml enables system-site-packages.
+        run: python -m pip install "poetry==$POETRY_VERSION" "platformdirs==4.5.1"
 
       - name: Check lockfile
         working-directory: client
@@ -59,7 +61,7 @@ jobs:
           bash scripts/verify.sh client-redis-test
 
   api-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -85,7 +87,7 @@ jobs:
           bash scripts/verify.sh api-redis-test
 
   scripts:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -96,7 +98,7 @@ jobs:
         run: bash scripts/verify.sh script-test
 
   android:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -106,7 +108,14 @@ jobs:
           java-version: "17"
           cache: gradle
       - name: Install Android SDK components
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          sdkmanager="$(find "$sdk_root" -path '*/cmdline-tools/*/bin/sdkmanager' -type f | sort | tail -n 1)"
+          test -n "$sdkmanager"
+          echo "$(dirname "$sdkmanager")" >> "$GITHUB_PATH"
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          yes | "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "platform-tools" >/dev/null
       - name: Preflight tests
         working-directory: android-app
         run: python3 -m unittest discover -s tests
@@ -125,7 +134,7 @@ jobs:
             android-app/app/build/reports/
 
   godot-smoke:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       GODOT_VERSION: "4.8"

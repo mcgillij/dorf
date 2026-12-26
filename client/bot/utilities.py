@@ -2,20 +2,16 @@ import re
 import os
 import uuid
 from random import choice
-import aiohttp
 import asyncio
 import logging
 
-from bot.redis_client import redis_client
-from bot.config import LLM_HOST
+from bot import history, lms
 from bot.constants import FILTERED_KEYWORDS
+from bot.lms import LLMRequestError
+from bot.prompts import load_prompt
+from bot.redis_client import redis_client
 
-timeout = aiohttp.ClientTimeout(total=int(os.getenv("LLM_TIMEOUT_S", "60")))
-
-
-class LLMRequestError(Exception):
-    """The LLM backend failed after retries (timeout/unreachable/error status)."""
-
+_RETRY_BACKOFF_S = 0.5
 
 logger = logging.getLogger(__name__)
 
@@ -147,83 +143,120 @@ def split_message(message: str, max_length: int = 2000) -> list[str]:
         return []
 
 
+def _label_user_message(content: str, user_id: int | None) -> str:
+    return history.label_user_content(content, user_id)
+
+
 class LLMClient:
-    def __init__(self, auth_token: str, workspace: str):
-        self.auth_token = auth_token
-        self.workspace = workspace
+    def __init__(self, persona: str, *, prompt: str | None = None):
+        if not isinstance(persona, str) or not persona.strip():
+            raise ValueError("persona must be a non-empty string")
+        self.persona = persona
+        if prompt is None:
+            self._system_prompt = load_prompt(persona)
+        else:
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError("prompt must be a non-empty string")
+            self._system_prompt = prompt
 
     async def get_summarizer_response(self, message: str) -> str:
-        url = f"http://{LLM_HOST}/api/v1/workspace/summarizer/chat"
-        headers = {
-            "accept": "application/json",
-            "Authorization": f"Bearer {self.auth_token}",
-            "Content-Type": "application/json",
-        }
-        data = {
-            "message": message,
-            "mode": "chat",
-            "sessionId": uuid.uuid4().hex,
-            "attachments": [],
-        }
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            try:
-                async with session.post(url, headers=headers, json=data) as response:
-                    if response.status == 200:
-                        json_response = await response.json()
-                        return json_response.get("textResponse", "")
-                    else:
-                        logger.error("summarizer.failed status=%s", response.status)
-                        return ""
-            except asyncio.TimeoutError:
-                logger.error("Summarizer request timed out.")
-                return ""
-            except Exception as e:
-                logger.error("summarizer.failed error=%s", type(e).__name__)
-                return ""
+        try:
+            chat = lms.Chat(load_prompt("summarizer"))
+            chat.add_user_message(message)
+            return await lms.respond_chat(chat)
+        except Exception as e:
+            logger.error("summarizer.failed error=%s", type(e).__name__)
+            return ""
 
-    async def get_response(self, message: str, *, session_id: str | None = None) -> str:
-        """Ask the LLM workspace for a response.
+    async def get_response(
+        self,
+        message: str,
+        *,
+        conversation_id: str | None = None,
+        turn_id: str | None = None,
+        guild_id: int | None = None,
+        channel_id: int | None = None,
+        user_id: int | None = None,
+        author_name: str | None = None,
+        source: str = "text",
+    ) -> str:
+        """Ask the LM Studio model for a response.
 
         Retries once, then raises LLMRequestError so callers can requeue/dead-
         letter the request instead of speaking an error message aloud.
         """
-        url = f"http://{LLM_HOST}/api/v1/workspace/{self.workspace}/chat"
-        headers = {
-            "accept": "application/json",
-            "Authorization": f"Bearer {self.auth_token}",
-            "Content-Type": "application/json",
-        }
-        data = {
-            "message": message,
-            "mode": "chat",
-            # Voice, pets and legacy jobs have no implicit shared history.
-            "sessionId": session_id or uuid.uuid4().hex,
-            "attachments": [],
-        }
+        use_history = bool(conversation_id)
+        if use_history and turn_id:
+            try:
+                recorded = await asyncio.to_thread(
+                    history.get_recorded_response,
+                    conversation_id,
+                    turn_id,
+                    persona=self.persona,
+                )
+            except Exception as e:
+                logger.error("llm.history_load_failed error=%s", type(e).__name__)
+                recorded = None
+            if recorded:
+                return recorded
+
+        chat = lms.Chat(self._system_prompt)
+
+        if use_history:
+            try:
+                prior = await asyncio.to_thread(
+                    history.load_history,
+                    conversation_id,
+                    user_labels=True,
+                    exclude_turn_id=turn_id,
+                )
+            except Exception as e:
+                logger.error("llm.history_load_failed error=%s", type(e).__name__)
+                prior = []
+            for item in prior:
+                if item.role == "user":
+                    chat.add_user_message(_label_user_message(item.content, item.user_id))
+                elif item.role == "assistant":
+                    chat.add_assistant_response(item.content)
+
+        chat.add_user_message(_label_user_message(message, user_id))
 
         attempts = 2
-        last_error: Exception | None = None
+        last_error: LLMRequestError | None = None
+        response = ""
         for attempt in range(1, attempts + 1):
             try:
-                async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.post(
-                        url, headers=headers, json=data
-                    ) as response:
-                        if response.status == 200:
-                            json_response = await response.json()
-                            return json_response.get("textResponse", "") or ""
-                        logger.error("llm.error attempt=%s status=%s", attempt, response.status)
-                        last_error = LLMRequestError(f"status {response.status}")
-            except asyncio.TimeoutError:
-                logger.error("llm.timeout attempt=%s", attempt)
-                last_error = LLMRequestError("timeout")
-            except LLMRequestError:
+                raw = await lms.respond_chat(chat)
+                if not isinstance(raw, str) or not raw.strip():
+                    raise LLMRequestError("empty response")
+                response = raw
+                break
+            except lms.LLMConfigError:
                 raise
+            except LLMRequestError as e:
+                last_error = e
+                logger.error("llm.request_failed attempt=%s error=%s", attempt, type(e).__name__)
+                if attempt < attempts:
+                    await asyncio.sleep(_RETRY_BACKOFF_S)
+        else:
+            raise last_error or LLMRequestError("unknown error")
+
+        if use_history:
+            try:
+                await asyncio.to_thread(
+                    history.record_exchange,
+                    conversation_id,
+                    self.persona,
+                    message,
+                    response,
+                    guild_id=guild_id,
+                    channel_id=channel_id,
+                    user_id=user_id,
+                    author_name=author_name,
+                    turn_id=turn_id,
+                    source=source,
+                )
             except Exception as e:
-                logger.error("llm.exception attempt=%s error=%s", attempt, type(e).__name__)
-                last_error = LLMRequestError(type(e).__name__)
+                logger.error("llm.history_save_failed error=%s", type(e).__name__)
 
-            if attempt < attempts:
-                await asyncio.sleep(1.0)
-
-        raise last_error or LLMRequestError("unknown error")
+        return response

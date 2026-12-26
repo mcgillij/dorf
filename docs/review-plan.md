@@ -1,6 +1,6 @@
 # DORF bug fixes and performance plan
 
-Reviewed 12 December 2026 at `727bb53`. The original findings below describe that revision. The status tables track subsequent work.
+Reviewed 12 December 2026 at `727bb53`. The original findings below describe that revision. The status tables track subsequent work. AnythingLLM workspace/session notes predate issue #6; the bots now use direct LM Studio calls with local SQLite history (see [client README](../client/README.md#chat-history)).
 
 [Data and privacy](#a-data-integrity-and-privacy) · [API and queues](#b-api-queues-and-model-responses) · [Voice](#c-voice-and-avatar-reliability) · [Discord](#d-discord-features-and-reporting) · [Images and pets](#e-image-processing-and-pet-clients) · [Performance](#f-performance-work-and-how-to-measure-it) · [Tests and deployment](#t-tests-startup-and-deployment)
 
@@ -12,7 +12,7 @@ Reviewed 12 December 2026 at `727bb53`. The original findings below describe tha
 | --- | --- | --- |
 | A1, F1 | A transaction adds only newly expired usage to weekly totals, separated by guild. Chart renders use independent figures and serialized plotting. | `test_metrics.py` and `test_guild_scope.py` cover successive cutoffs, reruns, legacy duplicates, rollback, migration, concurrent plots and failed renders. |
 | A2 | Logging omits the reviewed private payloads. Images download after admission. The launcher rotates active captures at 50 MiB and keeps one backup. | `test_private_logs.py`, `test_manage_stack.py` and `test_setup_checks.py` check marked content, full queues, missing assets, multi-rotation writes, restart and shutdown. |
-| A3, A6 | Discord permissions apply to both bots. The API derives permissions from authentication. Discord model sessions include bot, guild, channel and author. Voice and pet turns get unique sessions. | `test_model_tools.py`, `test_response_limits.py` and API contract tests inspect tool lists, forged flags and outgoing session IDs. Backend retention was not changed. |
+| A3, A6 | Discord permissions apply to both bots. The API derives permissions from authentication. Text model sessions include bot, guild, channel and author, stored in local SQLite; tool calls bypass history. Voice and pet turns stay stateless. | `test_model_tools.py`, `test_response_limits.py`, `test_chat_history.py` and API contract tests inspect tool lists, forged flags, conversation scopes and history retention. |
 | A4, E3, F6 | Android binds requests, history, context and drafts to the server, pauses ambiguous work, coalesces edits and saves on a background writer. Replay can recover a corrupt file. | `MainActivityTest`, `PetStoreTest` and `DorfApiTest` exercise default changes, two windows, delayed writes, rotation, malformed WAVs, focus denial and replay. |
 | A5, D8, D11 | Quotes use guild and channel scope. Macros use creator IDs. Installation-wide features require the configured guild. | `test_quote_scope.py` and `test_guild_scope.py` check DMs, two servers, restricted channels, reports, rename, name reuse and legacy rows. |
 | B1, B6, C1 | Invalid claims settle to a bounded failure queue. Final assistant text survives legitimate JSON references. Empty voice replies retry before delivery. | `test_tts.py`, `test_model_tools.py`, `test_voice_jobs.py` and Redis tests check interrupted settlement, a later good request, incomplete checkpoints and repeated failures. |
@@ -113,6 +113,8 @@ Persist the normalized origin with each request, scope drafts by server, and pau
 Choose a designated quote channel or store guild and channel scope and enforce visibility for all reads and moderation. Apply the same policy to manually added quotes and duplicate detection. Test two guilds, a private channel, DMs and unknown legacy rows. Avoid assigning old rows to a public audience by default.
 
 ### A6 · P1 if history is retained · Private and public model calls share a session
+
+Superseded by issue #6: the AnythingLLM workspace client was replaced with direct LM Studio calls and local SQLite chat history. Text conversations use a separate scope per bot, guild, channel and author, with configurable count/age/character limits and periodic retention; voice, pet and Android turns remain stateless. The historical notes below describe the original `727bb53` revision.
 
 `constants.py:78–80`, `bots.py:307–312`, `utilities.py:198–209`, `workers/process_response_worker.py:81–109` and `pipelines/unified.py:230–235` pass a constant session ID within Derf's workspace across pet, Discord text and voice requests. The backend's history behavior was not exercised. Cross-user recall remains unverified.
 
