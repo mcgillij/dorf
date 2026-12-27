@@ -17,9 +17,11 @@ from bot.constants import (
 from bot.guild_scope import GuildCog, configured_channel, in_configured_guild
 from bot.db import EventWriter, open_db
 from bot.migrations import LEVELING_MIGRATIONS, migrate_database
+from bot.ui import PaginatedView
 
 logger = logging.getLogger(__name__)
 _writer = EventWriter("leveling")
+LEADERBOARD_PAGE_SIZE = 10
 
 
 async def send_fancy_levelup(destination, user, level, new_title=None, next_title=None):
@@ -334,61 +336,97 @@ class Leveling(GuildCog):
         rank = user_ids.index(user.id) + 1
         prestige = prestige_lookup.get(user.id, 0)
         flair = get_prestige_flair(prestige)
+        total_xp = sum(row[1] for row in rows)
+        user_xp = rows[rank - 1][1]
+        share = (user_xp / total_xp * 100) if total_xp else 0.0
 
         medals = {1: "🥇", 2: "🥈", 3: "🥉"}
         medal = medals.get(rank, "🎖️")
 
         await ctx.send(
-            f"{medal} {user.display_name} {flair} is ranked **#{rank}** out of {len(user_ids)} adventurers!"
+            f"{medal} {user.display_name} {flair} is ranked **#{rank}** out of "
+            f"{len(user_ids)} adventurers! ({share:.1f}% of server XP)"
         )
 
     @commands.command(name="leaderboard", aliases=["lb"])
-    async def leaderboard(self, ctx, limit: int = 10):
-        """Show the level leaderboard"""
-        limit = max(1, min(limit, 20))
+    async def leaderboard(self, ctx, page: int = 1):
+        """Show the level leaderboard (10 adventurers per page)."""
         with open_db(XP_DB) as conn:
-            c = conn.cursor()
-            c.execute(
-                "SELECT user_id, xp, level, prestige FROM user_xp ORDER BY xp DESC LIMIT ?",
-                (limit,),
-            )
-            rows = c.fetchall()
+            total_users, total_xp = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(xp), 0) FROM user_xp"
+            ).fetchone()
 
-        if not rows:
+        if not total_users:
             await ctx.send("No adventurers found on the leaderboard yet!")
             return
 
-        medals = ["🥇", "🥈", "🥉"]
-        description = ""
-        for idx, (user_id, xp, level, prestige) in enumerate(rows, start=1):
-            # Cache-first, API-on-miss, and never crash the command on a
-            # deleted user (same pattern as emoji.py's leaderboard).
-            member = ctx.guild.get_member(user_id) if ctx.guild else None
-            if member is not None:
-                display_name = member.display_name
-            else:
-                try:
-                    user = await self.bot.fetch_user(user_id)
-                    display_name = user.display_name
-                except (discord.NotFound, discord.HTTPException):
-                    display_name = "Unknown user"
-            title = get_title_for_level(level)
-            flair = get_prestige_flair(prestige)
-            prestige_title = get_prestige_title(prestige)
-            bold_prestige_title = (
-                f"{flair}***{prestige_title}*** " if prestige_title else ""
-            )
-            medal = medals[idx - 1] if idx <= 3 else "🎖️"
-
-            description += f"{medal} **{idx}. {display_name} ** — Level {level} ({bold_prestige_title}{title}{flair}) — {xp} XP\n"
-
-        embed = discord.Embed(
-            title="🏆 Server Leaderboard",
-            description=description,
-            color=discord.Color.blue(),
+        total_pages = max(
+            1,
+            (total_users + LEADERBOARD_PAGE_SIZE - 1) // LEADERBOARD_PAGE_SIZE,
         )
-        embed.set_footer(text="Top adventurers based on total XP!")
-        await ctx.send(embed=embed)
+        page = max(1, min(int(page), total_pages))
+
+        async def render(index):
+            offset = index * LEADERBOARD_PAGE_SIZE
+            with open_db(XP_DB) as conn:
+                rows = conn.execute(
+                    "SELECT user_id, xp, level, prestige FROM user_xp "
+                    "ORDER BY xp DESC, user_id ASC LIMIT ? OFFSET ?",
+                    (LEADERBOARD_PAGE_SIZE, offset),
+                ).fetchall()
+
+            medals = ["🥇", "🥈", "🥉"]
+            lines = []
+            for local_idx, (user_id, xp, level, prestige) in enumerate(rows):
+                rank = offset + local_idx + 1
+                # Cache-first, API-on-miss, but only for this page's rows.
+                member = ctx.guild.get_member(user_id) if ctx.guild else None
+                if member is not None:
+                    display_name = member.display_name
+                else:
+                    display_name = "Unknown user"
+                    fetch_user = getattr(self.bot, "fetch_user", None)
+                    if callable(fetch_user):
+                        try:
+                            user = await fetch_user(user_id)
+                            display_name = user.display_name
+                        except (discord.NotFound, discord.HTTPException):
+                            display_name = "Unknown user"
+                title = get_title_for_level(level)
+                flair = get_prestige_flair(prestige)
+                prestige_title = get_prestige_title(prestige)
+                bold_prestige_title = (
+                    f"{flair}***{prestige_title}*** " if prestige_title else ""
+                )
+                medal = medals[rank - 1] if rank <= 3 else "🎖️"
+                share = (xp / total_xp * 100) if total_xp else 0.0
+                lines.append(
+                    f"{medal} **{rank}. {display_name}** — Level {level} "
+                    f"({bold_prestige_title}{title}{flair}) — {xp} XP "
+                    f"({share:.1f}% of server XP)"
+                )
+
+            embed = discord.Embed(
+                title="🏆 Server Leaderboard",
+                description="\n".join(lines),
+                color=discord.Color.blue(),
+            )
+            embed.set_footer(
+                text=(
+                    "Top adventurers based on total XP! "
+                    f"• Page {index + 1}/{total_pages}"
+                )
+            )
+            return embed
+
+        view = PaginatedView(
+            ctx,
+            render_page=render,
+            total_pages=total_pages,
+            initial_page=page - 1,
+            timeout=120,
+        )
+        await view.send(ctx)
 
     @commands.command(name="prestige")
     @commands.guild_only()

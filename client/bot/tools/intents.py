@@ -105,6 +105,25 @@ _REMINDER_PATTERNS = [
     r"\breminders?\b",
 ]
 
+# Personal notes (add_note / list_notes / search_notes / delete_note tools)
+_NOTE_PATTERNS = [
+    r"^\s*(?:note|notes)\b(?!\s+that\b)",
+    r"\b(?:add|save|create|write|make|new|update|edit|delete|remove|show|list"
+    r"|search|find|view|open|read|get)\b.*\bnotes?\b",
+    r"\b(?:my|the|a|an|new)\s+notes?\b",
+    r"\bnotes?\s+(?:list|add|show|search|delete|remove|about|on|for)\b",
+]
+
+# Checklists / to-do lists (create_checklist / add_checklist_item / ... tools)
+_CHECKLIST_PATTERNS = [
+    r"\bchecklists?\b",
+    r"^\s*lists?\s*$",
+    r"\bto-?do\s+list\b",
+    r"\btask\s+list\b",
+    r"\b(?:shopping|grocery)\s+list\b",
+    r"\b(?:my|the)\s+(?:shopping|grocery|to-?do|task)\s+list\b",
+]
+
 _COMPILED = (
     [re.compile(p, re.IGNORECASE) for p in _SERVICE_PATTERNS]
     + [re.compile(p, re.IGNORECASE) for p in _DATETIME_PATTERNS]
@@ -118,6 +137,8 @@ _COMPILED = (
     + [re.compile(p, re.IGNORECASE) for p in _FAILED_PATTERNS]
     + [re.compile(p, re.IGNORECASE) for p in _HEALTH_PATTERNS]
     + [re.compile(p, re.IGNORECASE) for p in _REMINDER_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _NOTE_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _CHECKLIST_PATTERNS]
 )
 
 

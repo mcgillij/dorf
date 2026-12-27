@@ -5,11 +5,13 @@ from discord.ext import commands
 
 from bot.db import open_db
 from bot.migrations import QUOTES_MIGRATIONS, apply_migrations
+from bot.ui import ConfirmView, PaginatedView, send_confirmation
 from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
 QUOTE_DB = "quotes.db"
 QUOTES_PER_PAGE = 5
+SEARCH_PER_PAGE = 10
 MAX_SEARCH_RESULTS = 100
 
 
@@ -26,56 +28,28 @@ def _format_quote(quote_id, author, text, *, source=None, pinned=False):
     return line
 
 
-class DeleteQuoteConfirmView(discord.ui.View):
+class DeleteQuoteConfirmView(ConfirmView):
     """Two-button confirmation prompt for deletequote."""
 
     def __init__(self, cog, ctx, quote_id):
-        super().__init__(timeout=60)
         self.cog = cog
         self.ctx = ctx
         self.quote_id = quote_id
-        self.message = None
 
-    async def interaction_check(self, interaction):
-        theirs = getattr(getattr(interaction, "user", None), "id", None)
-        mine = getattr(getattr(self.ctx, "author", None), "id", None)
-        if theirs is not None and mine is not None and theirs != mine:
-            await interaction.response.send_message(
-                "Only the person who requested this can confirm deletion.",
-                ephemeral=True,
+        def delete(_interaction):
+            deleted = cog._delete_quote(ctx, quote_id)
+            return (
+                f"Quote #{quote_id} deleted! 🗑️"
+                if deleted
+                else "Quote not found!"
             )
-            return False
-        return True
 
-    def _disable_buttons(self):
-        for child in self.children:
-            child.disabled = True
-
-    async def on_timeout(self):
-        self._disable_buttons()
-        if self.message is not None:
-            try:
-                await self.message.edit(view=self)
-            except discord.HTTPException:
-                pass
-
-    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger)
-    async def confirm(self, interaction, button):
-        deleted = self.cog._delete_quote(self.ctx, self.quote_id)
-        self._disable_buttons()
-        content = (
-            f"Quote #{self.quote_id} deleted! 🗑️" if deleted else "Quote not found!"
+        super().__init__(
+            ctx,
+            on_confirm=delete,
+            cancel_message=f"Deletion of quote #{quote_id} cancelled.",
+            timeout=60,
         )
-        await interaction.response.edit_message(content=content, view=self)
-        self.stop()
-
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction, button):
-        self._disable_buttons()
-        await interaction.response.edit_message(
-            content=f"Deletion of quote #{self.quote_id} cancelled.", view=self
-        )
-        self.stop()
 
 
 class QuoteCog(commands.Cog):
@@ -222,23 +196,33 @@ class QuoteCog(commands.Cog):
                 f"No quotes found on that page. (Page {page_number} of {total_pages})"
             )
             return
-        quotes = self.db.execute(
-            f"""SELECT id, author, quote_text, pinned FROM quotes
-                WHERE {where} ORDER BY id LIMIT ? OFFSET ?""",
-            (*params, QUOTES_PER_PAGE, (page_number - 1) * QUOTES_PER_PAGE),
-        ).fetchall()
-        if not quotes:
-            await ctx.send("No quotes found on that page.")
-            return
-        text = "\n".join(
-            _format_quote(quote_id, author, quote_text, pinned=bool(pinned))
-            for quote_id, author, quote_text, pinned in quotes
+
+        def render_list(index):
+            current = index + 1
+            quotes = self.db.execute(
+                f"""SELECT id, author, quote_text, pinned FROM quotes
+                    WHERE {where} ORDER BY id LIMIT ? OFFSET ?""",
+                (*params, QUOTES_PER_PAGE, (current - 1) * QUOTES_PER_PAGE),
+            ).fetchall()
+            if not quotes:
+                return "No quotes found on that page."
+            text = "\n".join(
+                _format_quote(quote_id, author, quote_text, pinned=bool(pinned))
+                for quote_id, author, quote_text, pinned in quotes
+            )
+            header = f"**Quotes (Page {current}/{total_pages})** - {total} total"
+            if pinned_only:
+                header += " [pinned only]"
+            return f"{header}\n{text}"
+
+        view = PaginatedView(
+            ctx,
+            render_page=render_list,
+            total_pages=total_pages,
+            initial_page=page_number - 1,
+            timeout=120,
         )
-        header = f"**Quotes (Page {page_number}/{total_pages})** - {total} total"
-        if pinned_only:
-            header += " [pinned only]"
-        for chunk in split_message(f"{header}\n{text}"):
-            await ctx.send(chunk)
+        await view.send(ctx)
 
     def _delete_quote(self, ctx, quote_id):
         with self.db:
@@ -260,10 +244,9 @@ class QuoteCog(commands.Cog):
             await ctx.send("Quote not found!")
             return
         view = DeleteQuoteConfirmView(self, ctx, id)
-        message = await ctx.send(
-            f"Delete quote #{id}? This cannot be undone.", view=view
+        await send_confirmation(
+            ctx, f"Delete quote #{id}? This cannot be undone.", view
         )
-        view.message = message
 
     @commands.command(name="pinquote", aliases=["pin"])
     @commands.has_permissions(manage_messages=True)
@@ -304,21 +287,39 @@ class QuoteCog(commands.Cog):
         if not total:
             await ctx.send("No quotes matching that keyword.")
             return
-        results = self.db.execute(
-            f"""SELECT id, author, quote_text, pinned FROM quotes
-                WHERE {where} ORDER BY id LIMIT ?""",
-            (*params, MAX_SEARCH_RESULTS),
-        ).fetchall()
-        text = "\n".join(
-            _format_quote(quote_id, author, quote_text, pinned=bool(pinned))
-            for quote_id, author, quote_text, pinned in results
+        limited = min(total, MAX_SEARCH_RESULTS)
+        total_pages = max(1, (limited + SEARCH_PER_PAGE - 1) // SEARCH_PER_PAGE)
+
+        def render_search(index):
+            page_no = index + 1
+            offset = index * SEARCH_PER_PAGE
+            limit = min(SEARCH_PER_PAGE, limited - offset)
+            results = self.db.execute(
+                f"""SELECT id, author, quote_text, pinned FROM quotes
+                    WHERE {where} ORDER BY id LIMIT ? OFFSET ?""",
+                (*params, limit, offset),
+            ).fetchall()
+            text = "\n".join(
+                _format_quote(quote_id, author, quote_text, pinned=bool(pinned))
+                for quote_id, author, quote_text, pinned in results
+            )
+            if total > limited:
+                footer = f"Showing {limited} of {total} matching quotes."
+            else:
+                footer = f"{total} matching quote(s)."
+            header = "**Search Results:**"
+            if total_pages > 1:
+                header = f"**Search Results (Page {page_no}/{total_pages}):**"
+                footer = f"{footer} Page {page_no}/{total_pages}"
+            return f"{header}\n{text}\n{footer}"
+
+        view = PaginatedView(
+            ctx,
+            render_page=render_search,
+            total_pages=total_pages,
+            timeout=120,
         )
-        if total > len(results):
-            footer = f"Showing {len(results)} of {total} matching quotes."
-        else:
-            footer = f"{total} matching quote(s)."
-        for chunk in split_message(f"**Search Results:**\n{text}\n{footer}"):
-            await ctx.send(chunk)
+        await view.send(ctx)
 
 
 async def setup(bot):

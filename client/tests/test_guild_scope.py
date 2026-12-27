@@ -136,10 +136,32 @@ def test_macro_ownership_survives_rename_and_preserves_legacy_rows(tmp_path, mon
     for name in ("old", "hi"):
         asyncio.run(cog.delmacro.callback(cog, ctx, name))
         assert "only delete" in ctx.send.await_args.args[0]
-    ctx.author = Author(42, "Sam")
-    asyncio.run(cog.delmacro.callback(cog, ctx, "hi"))
-    ctx.author = Author(44, "Mod", mod=True)
-    asyncio.run(cog.delmacro.callback(cog, ctx, "old"))
+    for author, name in (
+        (Author(42, "Sam"), "hi"),
+        (Author(44, "Mod", mod=True), "old"),
+    ):
+        ctx.author = author
+        ctx.send.reset_mock()
+        asyncio.run(cog.delmacro.callback(cog, ctx, name))
+        prompt = ctx.send.await_args
+        view = prompt.kwargs["view"]
+        assert name in prompt.args[0]
+        assert "cannot be undone" in prompt.args[0]
+        assert (
+            cog.db.execute(
+                "SELECT COUNT(*) FROM macros WHERE guild_id = 1 AND name = ?",
+                (name,),
+            ).fetchone()[0]
+            == 1
+        )
+        interaction = SimpleNamespace(
+            user=author,
+            response=SimpleNamespace(
+                edit_message=AsyncMock(), send_message=AsyncMock()
+            ),
+        )
+        confirm = next(child for child in view.children if child.label == "Confirm")
+        asyncio.run(confirm.callback(interaction))
     assert cog.db.execute("SELECT guild_id, name FROM macros").fetchall() == [(2, "hi")]
     cog.cog_unload()
 

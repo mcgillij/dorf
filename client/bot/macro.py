@@ -9,6 +9,7 @@ from discord.ext import commands
 from bot.constants import MACRO_DB
 from bot.db import open_db
 from bot.migrations import MACROS_MIGRATIONS, apply_migrations
+from bot.ui import ConfirmView, PaginatedView, send_confirmation
 from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
@@ -18,6 +19,7 @@ RESPONSE_MAX = 2000
 DESCRIPTION_MAX = 200
 ALIAS_MAX = 100
 USAGE_MAX = 300
+MACROS_PER_PAGE = 10
 
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _EDITABLE_FIELDS = ("response", "description", "alias", "usage")
@@ -206,12 +208,33 @@ class MacroCog(commands.Cog):
                 "You can only delete macros you created (or have Manage Messages)."
             )
             return
-        with self.db:
-            self.db.execute(
-                "DELETE FROM macros WHERE guild_id = ? AND name = ?",
-                (ctx.guild.id, row[1]),
-            )
-        await ctx.send(f"Macro `{row[1]}` deleted.")
+        macro_name = row[1]
+
+        def delete(_interaction):
+            fresh = self._fetch_by_name(ctx.guild.id, macro_name)
+            if not fresh:
+                return "No such macro found."
+            if not self._can_manage(ctx, fresh):
+                return (
+                    "You can only delete macros you created "
+                    "(or have Manage Messages)."
+                )
+            with self.db:
+                self.db.execute(
+                    "DELETE FROM macros WHERE guild_id = ? AND id = ?",
+                    (ctx.guild.id, fresh[0]),
+                )
+            return f"Macro `{fresh[1]}` deleted."
+
+        view = ConfirmView(
+            ctx,
+            on_confirm=delete,
+            cancel_message=f"Deletion of macro `{macro_name}` cancelled.",
+            timeout=60,
+        )
+        await send_confirmation(
+            ctx, f"Delete macro `{macro_name}`? This cannot be undone.", view
+        )
 
     @commands.command()
     async def showmacro(self, ctx, name: str):
@@ -350,33 +373,58 @@ class MacroCog(commands.Cog):
             await ctx.send(f"Updated `{field_name}` for macro `{row[1]}`.")
 
     @commands.command()
-    async def listmacros(self, ctx):
-        """Show a concise list of macros in this server."""
+    async def listmacros(self, ctx, page: int = 1):
+        """Show a concise, paginated list of macros in this server."""
         if ctx.guild is None:
             await ctx.send("This command can only be used in a server.")
             return
-        cur = self.db.execute(
-            "SELECT name, description, alias FROM macros WHERE guild_id = ? "
-            "ORDER BY name",
+        total = self.db.execute(
+            "SELECT COUNT(*) FROM macros WHERE guild_id = ?",
             (ctx.guild.id,),
-        )
-        rows = cur.fetchall()
-        if not rows:
+        ).fetchone()[0]
+        if not total:
             await ctx.send("No macros set up in this server.")
             return
-        lines = []
-        for name, description, alias in rows:
-            entry = f"`{name}`"
-            if description:
-                short = " ".join(description.split())
-                if len(short) > 60:
-                    short = short[:57] + "..."
-                entry += f" — {short}"
-            aliases = _stored_aliases(alias)
-            if aliases:
-                entry += " (aliases: " + ", ".join(f"`{a}`" for a in aliases) + ")"
-            lines.append(entry)
-        await self._send_text(ctx, "Available macros:\n" + "\n".join(lines))
+        total_pages = max(1, (total + MACROS_PER_PAGE - 1) // MACROS_PER_PAGE)
+        page = max(1, min(int(page), total_pages))
+
+        def render(index):
+            current = index + 1
+            rows = self.db.execute(
+                "SELECT name, description, alias FROM macros WHERE guild_id = ? "
+                "ORDER BY name LIMIT ? OFFSET ?",
+                (ctx.guild.id, MACROS_PER_PAGE, index * MACROS_PER_PAGE),
+            ).fetchall()
+            lines = []
+            for name, description, alias in rows:
+                entry = f"`{name}`"
+                if description:
+                    short = " ".join(description.split())
+                    if len(short) > 60:
+                        short = short[:57] + "..."
+                    entry += f" — {short}"
+                aliases = _stored_aliases(alias)
+                if aliases:
+                    entry += (
+                        " (aliases: " + ", ".join(f"`{a}`" for a in aliases) + ")"
+                    )
+                lines.append(entry)
+            header = (
+                f"Available macros: (Page {current}/{total_pages}) - {total} total"
+            )
+            return {
+                "content": header + "\n" + "\n".join(lines),
+                "allowed_mentions": discord.AllowedMentions.none(),
+            }
+
+        view = PaginatedView(
+            ctx,
+            render_page=render,
+            total_pages=total_pages,
+            initial_page=page - 1,
+            timeout=120,
+        )
+        await view.send(ctx)
 
     @commands.Cog.listener()
     async def on_message(self, message):

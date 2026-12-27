@@ -21,6 +21,17 @@ from bot.tools.docker_status import get_docker_status
 from bot.tools.failed_services import get_failed_services
 from bot.tools.gpu_status import get_gpu_status
 from bot.tools.memory_load import get_memory_and_load
+from bot.tools.notes import (
+    add_checklist_item,
+    add_note,
+    complete_checklist_item,
+    create_checklist,
+    delete_checklist,
+    delete_note,
+    list_checklist,
+    list_notes,
+    search_notes,
+)
 from bot.tools.reminders import cancel_reminder, create_reminder, list_reminders
 from bot.tools.service_health import get_service_health
 from bot.tools.ssl_expiry import get_ssl_expiry
@@ -34,6 +45,15 @@ PUBLIC_TOOLS = [
     create_reminder,
     list_reminders,
     cancel_reminder,
+    add_note,
+    list_notes,
+    search_notes,
+    delete_note,
+    create_checklist,
+    add_checklist_item,
+    list_checklist,
+    complete_checklist_item,
+    delete_checklist,
 ]
 
 DIAGNOSTIC_TOOLS = [

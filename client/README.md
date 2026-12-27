@@ -319,3 +319,30 @@ run, delivery status, and optional target channels; legacy/foreign tasks stay
 inert. News topics deduplicate case-insensitively (topic + source), cap at 10
 per user, and support `remove_topic <topic|number> [source]` and
 `clear_topics [confirm]`.
+
+## Notes, lists, polls, and moderation
+
+Both bots load `bot.notes_cog`, storing personal notes/checklists in `notes.db`
+(`NOTES_DB` overrides). Commands: `notes`/`note` (`add`, `list [page]`,
+`show <id>`, `search <query>`, `delete <id>`) and `lists` (`create`, `list`,
+`show <name> [page]`, `add`, `done`, `undo`, `remove`, `delete`). Notes and
+lists are scoped by user and guild/DM, bounded/paginated, and delete actions
+require confirmation by the requester. Model tools expose the same CRUD via
+`bot/tools/notes.py`, backed by validated adapter metadata in
+`bot/tools/adapters.py` for future calendar/music/home adapters.
+
+`poll`/`p` supports legacy Yes/No usage (`poll <question>`) and quoted
+multi-option polls (`poll "<question>" "<option 1>" "<option 2>" [duration]`)
+with 2–10 options, 30s–24h durations, editable votes, live counts/percentages,
+and creator/Manage Server early close; closed polls disable voting and show
+final results. Deleting a macro now uses the shared confirmation view.
+
+Derf loads `bot.moderation`, storing warnings in `moderation.db`
+(`MODERATION_DB` overrides). Commands: `warn`, `warnings`/`warns`,
+`delwarn`/`unwarn`, `clearwarnings`/`clearwarns`, `timeout`, `kick`,
+`purge`, and confirmed `ban`. Commands enforce guild scope, Discord
+permissions, role hierarchy/self/bot/owner guards, bounded reason/count/
+duration inputs, DM target where possible, and post mention-safe audit embeds.
+Leaderboards and info commands for leveling, emoji, factions, quotes, and
+macros now share Prev/Next pagination from `bot/ui.py`, show total pages, and
+calculate shares against full totals; only visible pages resolve members.

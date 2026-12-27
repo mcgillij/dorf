@@ -1,11 +1,14 @@
 import asyncio
+import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 import logging
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from bot import config
+from bot import notes
 from bot import preferences
 from bot import reminders
 from bot.config import CHAT_HISTORY_DB
@@ -57,6 +60,9 @@ SQLITE_FILES = (
     "quotes.db",
     preferences.resolve_db_path(),
     reminders.resolve_db_path(),
+    notes.resolve_db_path(),
+    os.getenv("MODERATION_DB", "").strip()
+    or str(Path(__file__).resolve().parents[1] / "moderation.db"),
     CHAT_HISTORY_DB_PATH,
 )
 
@@ -129,6 +135,9 @@ def sweep_voice_responses(path: str = "voice_responses.db", max_age_days: int = 
 
 def startup_database_specs() -> tuple[DatabaseSpec, ...]:
     """Every known bot SQLite database and its ordered migrations."""
+    # Imported locally: moderation imports utilities/history, which import db.
+    from bot import moderation as moderation_module
+
     return (
         DatabaseSpec(
             "voice_responses.db", "voice_responses.db", VOICE_RESPONSES_MIGRATIONS
@@ -156,6 +165,16 @@ def startup_database_specs() -> tuple[DatabaseSpec, ...]:
             "reminders.db",
             reminders.resolve_db_path(),
             reminders.REMINDERS_MIGRATIONS,
+        ),
+        DatabaseSpec(
+            "notes.db",
+            notes.resolve_db_path(),
+            notes.NOTES_MIGRATIONS,
+        ),
+        DatabaseSpec(
+            "moderation.db",
+            moderation_module.resolve_db_path(),
+            moderation_module.MODERATION_MIGRATIONS,
         ),
     )
 

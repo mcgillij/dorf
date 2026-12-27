@@ -12,9 +12,11 @@ from bot.migrations import FACTION_MIGRATIONS, migrate_database
 from bot.guild_scope import GuildCog, configured_channel, in_configured_guild
 from bot.emoji import extract_emojis
 from bot.redis_client import redis_client
+from bot.ui import PaginatedView
 
 logger = logging.getLogger(__name__)
 _writer = EventWriter("faction")
+FACTION_MEMBER_PAGE_SIZE = 20
 
 
 class FactionCog(GuildCog):
@@ -238,8 +240,8 @@ class FactionCog(GuildCog):
         await _writer.run(self._score, user_id, emojis, message.created_at)
 
     @commands.command(name="factioninfo", aliases=["fi"])
-    async def factioninfo(self, ctx):
-        """Gives the faction information for the user."""
+    async def factioninfo(self, ctx, page: int = 1):
+        """Gives the faction information for the user, paginating its members."""
         user_id = ctx.author.id
         faction_id = await _writer.run(self._score, user_id, [])
 
@@ -268,28 +270,31 @@ class FactionCog(GuildCog):
                 else None
             )
 
-            # Faction members (fetch all user_ids instead of just count)
+            # Faction members (all ids; only one page is resolved per render)
             c.execute(
-                "SELECT user_id FROM user_factions WHERE faction_id = ?", (faction_id,)
+                "SELECT user_id FROM user_factions WHERE faction_id = ? "
+                "ORDER BY user_id",
+                (faction_id,),
             )
             user_ids = [row[0] for row in c.fetchall()]
 
-            # Faction score
-            c.execute(
-                "SELECT SUM(usage_count) FROM faction_scores WHERE faction_id = ?",
+            # Faction score and full-table total for the share denominator
+            score = c.execute(
+                "SELECT COALESCE(SUM(usage_count), 0) FROM faction_scores "
+                "WHERE faction_id = ?",
                 (faction_id,),
-            )
-            score = c.fetchone()[0] or 0
+            ).fetchone()[0]
+            total_score = c.execute(
+                "SELECT COALESCE(SUM(usage_count), 0) FROM faction_scores"
+            ).fetchone()[0]
 
-        # Fetch usernames
-        members = []
-        for uid in user_ids:
-            member = ctx.guild.get_member(uid)
-            if member:
-                members.append(member.display_name)
-            else:
-                # fallback if user isn't in guild anymore
-                members.append(f"User ID {uid}")
+        total_pages = max(
+            1,
+            (len(user_ids) + FACTION_MEMBER_PAGE_SIZE - 1)
+            // FACTION_MEMBER_PAGE_SIZE,
+        )
+        page = max(1, min(int(page), total_pages))
+        share = (score / total_score * 100) if total_score else 0.0
 
         # Optional: Custom flavor/lore for each faction
         faction_flavor = {
@@ -298,38 +303,70 @@ class FactionCog(GuildCog):
             "Booms": "✨ From the void they rise, elusive and fierce.",
         }
 
-        embed = discord.Embed(
-            title=f"{symbol} Welcome to **{name}**!",
-            description=faction_flavor.get(name, ""),
-            color=int(color.replace("#", "0x"), 16),
+        def render(index):
+            current = index + 1
+            start = index * FACTION_MEMBER_PAGE_SIZE
+            page_ids = user_ids[start : start + FACTION_MEMBER_PAGE_SIZE]
+            members = []
+            for uid in page_ids:
+                member = ctx.guild.get_member(uid) if ctx.guild else None
+                if member:
+                    members.append(member.display_name)
+                else:
+                    members.append(f"User ID {uid}")
+
+            embed = discord.Embed(
+                title=f"{symbol} Welcome to **{name}**!",
+                description=faction_flavor.get(name, ""),
+                color=int(color.replace("#", "0x"), 16),
+            )
+            embed.add_field(
+                name="📅 Joined",
+                value=joined_at.strftime("%Y-%m-%d") if joined_at else "Unknown",
+                inline=True,
+            )
+            embed.add_field(
+                name="🧑‍🤝‍🧑 Members", value=str(len(user_ids)), inline=True
+            )
+            embed.add_field(name="💥 Faction Score", value=str(score), inline=True)
+            embed.add_field(
+                name="📊 Share of Total",
+                value=f"{share:.1f}%",
+                inline=True,
+            )
+
+            field_name = "👥 Member List"
+            if total_pages > 1:
+                field_name = f"👥 Member List (Page {current}/{total_pages})"
+            member_list = ", ".join(members) if members else "No members on this page"
+            if len(member_list) > 1024:
+                member_list = member_list[:1020] + "..."
+            embed.add_field(name=field_name, value=member_list, inline=False)
+
+            embed.set_thumbnail(
+                url="https://cdn-icons-png.flaticon.com/512/616/616408.png"
+            )
+            embed.set_footer(
+                text=(
+                    "Fight for your faction with emoji power! "
+                    f"• Page {current}/{total_pages}"
+                )
+            )
+            return embed
+
+        view = PaginatedView(
+            ctx,
+            render_page=render,
+            total_pages=total_pages,
+            initial_page=page - 1,
+            timeout=120,
         )
-        embed.add_field(
-            name="📅 Joined",
-            value=joined_at.strftime("%Y-%m-%d") if joined_at else "Unknown",
-            inline=True,
-        )
-        embed.add_field(name="🧑‍🤝‍🧑 Members", value=str(len(user_ids)), inline=True)
-        embed.add_field(name="💥 Faction Score", value=str(score), inline=True)
-
-        # New: add a field listing the members
-        member_list = ", ".join(members)
-        if len(member_list) > 1024:
-            member_list = member_list[:1020] + "..."  # Discord field limit
-
-        embed.add_field(name="👥 Member List", value=member_list, inline=False)
-
-        embed.set_thumbnail(
-            url="https://cdn-icons-png.flaticon.com/512/616/616408.png"
-        )  # placeholder icon
-        embed.set_footer(text="Fight for your faction with emoji power!")
-
-        await ctx.send(embed=embed)
+        await view.send(ctx)
 
     @commands.command(name="factionleaderboard", aliases=["fl"])
     async def factionleaderboard(self, ctx, page: int = 1):
         """Show standings and a page of up to 20 members per faction."""
-        page = max(1, page)
-        page_size = 20
+        page_size = FACTION_MEMBER_PAGE_SIZE
         with open_db(FACTION_DB) as conn:
             c = conn.cursor()
 
@@ -356,59 +393,106 @@ class FactionCog(GuildCog):
             member_counts = dict(c.execute(
                 "SELECT faction_id, COUNT(*) FROM user_factions GROUP BY faction_id"
             ))
-            member_map = {}
-            for faction_id, *_ in rows:
-                member_map[faction_id] = [
-                    row[0] for row in c.execute(
-                        """SELECT user_id FROM user_factions WHERE faction_id = ?
-                           ORDER BY user_id LIMIT ? OFFSET ?""",
-                        (faction_id, page_size, (page - 1) * page_size),
-                    )
-                ]
 
         if not rows:
             await ctx.send("No faction scores yet!")
             return
 
-        medals = ["🥇", "🥈", "🥉"]
-        embed_color = int(rows[0][3].replace("#", "0x"), 16)
-        embed = discord.Embed(title="🌟 Faction Leaderboard", color=embed_color)
+        total_score = sum((row[4] or 0) for row in rows)
+        max_member_pages = max(
+            (
+                max(1, (count + page_size - 1) // page_size)
+                for count in member_counts.values()
+            ),
+            default=1,
+        )
+        total_pages = max(1, max_member_pages)
+        page = max(1, min(int(page), total_pages))
 
-        for idx, (fid, name, symbol, color, score) in enumerate(rows):
-            medal = medals[idx] if idx < len(medals) else "🏅"
-            member_ids = member_map.get(fid, [])
+        async def render(index):
+            current = index + 1
+            medals = ["🥇", "🥈", "🥉"]
+            embed_color = int(rows[0][3].replace("#", "0x"), 16)
+            embed = discord.Embed(
+                title="🌟 Faction Leaderboard", color=embed_color
+            )
 
-            members = []
-            for member_id in member_ids:
-                member = self.bot.get_user(member_id)
-                if member is None:
-                    # Deleted users raise NotFound; don't let one corpse kill
-                    # the whole leaderboard.
-                    try:
-                        member = await self.bot.fetch_user(member_id)
-                    except (discord.NotFound, discord.HTTPException):
-                        member = None
-                members.append(
-                    member.display_name if member else f"User ID {member_id}"
+            for idx, (fid, name, symbol, color, score) in enumerate(rows):
+                medal = medals[idx] if idx < len(medals) else "🏅"
+                count = member_counts.get(fid, 0)
+                pages = max(1, (count + page_size - 1) // page_size)
+                faction_page = current if current <= pages else pages
+                member_ids = []
+                if current <= pages:
+                    offset = (faction_page - 1) * page_size
+                    with open_db(FACTION_DB) as conn:
+                        member_ids = [
+                            row[0]
+                            for row in conn.execute(
+                                """SELECT user_id FROM user_factions
+                                   WHERE faction_id = ?
+                                   ORDER BY user_id LIMIT ? OFFSET ?""",
+                                (fid, page_size, offset),
+                            )
+                        ]
+
+                members = []
+                for member_id in member_ids:
+                    member = self.bot.get_user(member_id)
+                    if member is None:
+                        # Deleted users raise NotFound; don't let one corpse
+                        # kill the whole leaderboard.
+                        fetch_user = getattr(self.bot, "fetch_user", None)
+                        if callable(fetch_user):
+                            try:
+                                member = await fetch_user(member_id)
+                            except (discord.NotFound, discord.HTTPException):
+                                member = None
+                        else:
+                            member = None
+                    members.append(
+                        member.display_name
+                        if member
+                        else f"User ID {member_id}"
+                    )
+
+                score_value = score or 0
+                share = (
+                    (score_value / total_score * 100) if total_score else 0.0
+                )
+                prefix = (
+                    f"**Score:** `{score_value}` ({share:.1f}% of total)\n"
+                    f"**Members ({count}), page {current}/{pages}:** "
+                )
+                value = prefix + (
+                    ", ".join(members)
+                    if members
+                    else "No members on this page"
+                )
+                embed.add_field(
+                    name=f"{medal} {symbol} {name}",
+                    value=value if len(value) <= 1024 else value[:1021] + "...",
+                    inline=False,
                 )
 
-            count = member_counts.get(fid, 0)
-            pages = max(1, (count + page_size - 1) // page_size)
-            prefix = f"**Score:** `{score or 0}`\n**Members ({count}), page {page}/{pages}:** "
-            value = prefix + (", ".join(members) if members else "No members on this page")
-            embed.add_field(
-                name=f"{medal} {symbol} {name}",
-                value=value if len(value) <= 1024 else value[:1021] + "...",
-                inline=False,
-            )
+            footer = f"Page {current}/{total_pages}"
+            if war_start:
+                footer = (
+                    f"Emoji War started on "
+                    f"{war_start.strftime('%Y-%m-%d')} • {footer}"
+                )
+                embed.timestamp = war_start
+            embed.set_footer(text=footer)
+            return embed
 
-        if war_start:
-            embed.set_footer(
-                text=f"Emoji War started on {war_start.strftime('%Y-%m-%d')}"
-            )
-            embed.timestamp = war_start
-
-        await ctx.send(embed=embed)
+        view = PaginatedView(
+            ctx,
+            render_page=render,
+            total_pages=total_pages,
+            initial_page=page - 1,
+            timeout=120,
+        )
+        await view.send(ctx)
 
     @commands.command(name="warstatus", aliases=["ws", "war_status"])
     async def war_status(self, ctx):

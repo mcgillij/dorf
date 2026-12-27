@@ -35,8 +35,11 @@ def test_poll_releases_view_and_task_on_every_exit(monkeypatch, failure):
                 voter = SimpleNamespace(user=SimpleNamespace(id=42), response=AsyncMock())
                 await view.yes_button.callback(voter)
                 await asyncio.gather(*cog.active_polls, return_exceptions=True)
-                message.edit.assert_awaited_once()
-                assert "Yes: 1" in message.edit.await_args.kwargs["embed"].description
+                # Live updates edit on each vote; the last edit closes the poll.
+                message.edit.assert_awaited()
+                final_embed = message.edit.await_args.kwargs["embed"]
+                assert final_embed.title == "📋 Poll Ended!"
+                assert "Yes: 1" in final_embed.description
         view = ctx.send.await_args.kwargs["view"]
         assert not cog.active_polls
         assert view.is_finished() and all(child.disabled for child in view.children)

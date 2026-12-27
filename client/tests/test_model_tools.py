@@ -84,6 +84,15 @@ def test_worker_gates_actual_model_tools(monkeypatch, fields, allowed):
     assert registry.create_reminder in tools
     assert registry.list_reminders in tools
     assert registry.cancel_reminder in tools
+    assert registry.add_note in tools
+    assert registry.list_notes in tools
+    assert registry.search_notes in tools
+    assert registry.delete_note in tools
+    assert registry.create_checklist in tools
+    assert registry.add_checklist_item in tools
+    assert registry.list_checklist in tools
+    assert registry.complete_checklist_item in tools
+    assert registry.delete_checklist in tools
     if allowed:
         assert registry.get_container_logs in tools
         assert registry.get_service_health in tools
@@ -95,6 +104,15 @@ def test_worker_gates_actual_model_tools(monkeypatch, fields, allowed):
             registry.create_reminder,
             registry.list_reminders,
             registry.cancel_reminder,
+            registry.add_note,
+            registry.list_notes,
+            registry.search_notes,
+            registry.delete_note,
+            registry.create_checklist,
+            registry.add_checklist_item,
+            registry.list_checklist,
+            registry.complete_checklist_item,
+            registry.delete_checklist,
         }
 
 
