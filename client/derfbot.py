@@ -7,7 +7,8 @@ import signal
 from bot.bots import DerfBot, NicBot
 from bot.log_config import setup_logging
 from bot.config import NIC_DISCORD_BOT_TOKEN, DISCORD_BOT_TOKEN
-from bot.db import ensure_sqlite_pragmas
+from bot.db import ensure_sqlite_pragmas, startup_database_specs
+from bot.migrations import migrate_databases
 from bot.redis_client import async_redis_client
 from bot.voice_session import RoomPlayback
 
@@ -17,6 +18,13 @@ logger = logging.getLogger(__name__)
 async def main():
     setup_logging()
     ensure_sqlite_pragmas()
+    migration_report = migrate_databases(startup_database_specs())
+    logger.info("sqlite migration report: %s", migration_report.summary())
+    if migration_report.failures:
+        failed = ", ".join(spec.name for spec, _ in migration_report.failures)
+        raise RuntimeError(
+            f"SQLite schema migrations failed for {failed}; refusing to start."
+        )
     room_playback = RoomPlayback()
     bots = (
         (NicBot(room_playback=room_playback), NIC_DISCORD_BOT_TOKEN),

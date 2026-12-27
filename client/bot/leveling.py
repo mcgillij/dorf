@@ -16,6 +16,7 @@ from bot.constants import (
 )
 from bot.guild_scope import GuildCog, configured_channel, in_configured_guild
 from bot.db import EventWriter, open_db
+from bot.migrations import LEVELING_MIGRATIONS, migrate_database
 
 logger = logging.getLogger(__name__)
 _writer = EventWriter("leveling")
@@ -79,18 +80,7 @@ class Leveling(GuildCog):
 
     def init_db(self):
         logger.info("Initializing XP database")
-        with open_db(XP_DB) as conn:
-            c = conn.cursor()
-            c.execute("""
-                CREATE TABLE IF NOT EXISTS user_xp (
-                    user_id INTEGER PRIMARY KEY,
-                    xp INTEGER DEFAULT 0,
-                    level INTEGER DEFAULT 1,
-                    prestige INTEGER DEFAULT 0,
-                    last_message_ts REAL
-                )
-            """)
-            conn.commit()
+        migrate_database(XP_DB, LEVELING_MIGRATIONS, "xp_users.db")
 
     async def check_and_assign_roles(self, member, new_level):
         target = None

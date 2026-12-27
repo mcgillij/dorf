@@ -1,9 +1,12 @@
+import asyncio
 import logging
 
 from discord.ext import commands
 
+from bot import preferences
 from bot.config import discord_diagnostics_allowed
 from bot.lms import query_with_tools
+from bot.tools.context import from_discord_ctx, use_tool_context
 from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
@@ -28,8 +31,20 @@ class ServicesCog(commands.Cog):
     async def services(self, ctx, *, message: str = ""):
         """Ask about service/container status, e.g. !services how is ymir doing"""
         query = message.strip() or "How are my services doing? Summarize the status of each host."
+        user_preferences = None
         try:
-            results = await query_with_tools(query, allow_diagnostics=True)
+            async with asyncio.timeout(2.0):
+                user_preferences = await asyncio.to_thread(
+                    preferences.get_preferences, ctx.author.id
+                )
+        except Exception as e:
+            logger.warning("services.preferences_failed error=%s", type(e).__name__)
+        tool_context = from_discord_ctx(
+            ctx, getattr(self.bot, "persona", None), user_preferences
+        )
+        try:
+            with use_tool_context(tool_context):
+                results = await query_with_tools(query, allow_diagnostics=True)
         except Exception as e:
             logger.error("services.failed error=%s", type(e).__name__)
             await ctx.send("Service check failed — LM Studio may be down.")

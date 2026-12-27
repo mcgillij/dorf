@@ -1,11 +1,74 @@
 import logging
+import re
 import sqlite3
+from datetime import datetime, timezone
 
+import discord
 from discord.ext import commands
+
 from bot.constants import MACRO_DB
 from bot.db import open_db
+from bot.migrations import MACROS_MIGRATIONS, apply_migrations
+from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
+
+NAME_MAX = 50
+RESPONSE_MAX = 2000
+DESCRIPTION_MAX = 200
+ALIAS_MAX = 100
+USAGE_MAX = 300
+
+_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_EDITABLE_FIELDS = ("response", "description", "alias", "usage")
+_OPTIONAL_FIELDS = {"description", "alias", "usage"}
+
+
+def _validate_name(name):
+    """Return a lowercase macro name or raise ValueError with a friendly reason."""
+    normalized = name.lower()
+    if not normalized:
+        raise ValueError("Macro name cannot be empty.")
+    if len(normalized) > NAME_MAX:
+        raise ValueError(f"Macro name must be at most {NAME_MAX} characters.")
+    if not _NAME_RE.fullmatch(normalized):
+        raise ValueError(
+            "Macro names may only use lowercase letters, numbers, `_` and `-` "
+            "(no spaces or punctuation)."
+        )
+    return normalized
+
+
+def _parse_aliases(raw, macro_name):
+    """Normalize a comma-separated alias string into a list of trigger names."""
+    aliases = []
+    for part in raw.split(","):
+        token = part.strip().lower()
+        if not token:
+            continue
+        if token == macro_name:
+            raise ValueError("An alias cannot be the same as the macro name.")
+        if len(token) > NAME_MAX:
+            raise ValueError(
+                f"Each alias must be at most {NAME_MAX} characters."
+            )
+        if not _NAME_RE.fullmatch(token):
+            raise ValueError(
+                f"Alias `{token}` is invalid: use lowercase letters, numbers, "
+                "`_` and `-` only."
+            )
+        if token not in aliases:
+            aliases.append(token)
+    canonical = ",".join(aliases)
+    if len(canonical) > ALIAS_MAX:
+        raise ValueError(
+            f"Aliases must be at most {ALIAS_MAX} characters in total."
+        )
+    return aliases, canonical or None
+
+
+def _stored_aliases(raw):
+    return [part.strip().lower() for part in (raw or "").split(",") if part.strip()]
 
 
 class MacroCog(commands.Cog):
@@ -15,82 +78,305 @@ class MacroCog(commands.Cog):
         self._create_table()
 
     def _create_table(self):
-        with self.db:
-            self.db.execute("""CREATE TABLE IF NOT EXISTS macros (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    guild_id INTEGER,
-                    name TEXT,
-                    response TEXT,
-                    created_by TEXT,
-                    creator_id INTEGER,
-                    UNIQUE(guild_id, name)
-                )""")
-            if "creator_id" not in {row[1] for row in self.db.execute("PRAGMA table_info(macros)")}:
-                # Names are mutable. Only moderators may manage legacy rows.
-                self.db.execute("ALTER TABLE macros ADD COLUMN creator_id INTEGER")
+        # Names are mutable. Only moderators may manage legacy rows.
+        apply_migrations(
+            self.db,
+            MACROS_MIGRATIONS,
+            "macros.db",
+            path=MACRO_DB,
+        )
 
     def cog_unload(self):
         self.db.close()
 
+    def _is_bot_command(self, name):
+        if self.bot is None:
+            return False
+        get_command = getattr(self.bot, "get_command", None)
+        return callable(get_command) and get_command(name) is not None
+
+    def _is_mod(self, ctx):
+        permissions = getattr(ctx.author, "guild_permissions", None)
+        return bool(permissions and permissions.manage_messages)
+
+    def _can_manage(self, ctx, row):
+        return row[7] == ctx.author.id or self._is_mod(ctx)
+
+    def _fetch_by_name(self, guild_id, name):
+        cur = self.db.execute(
+            "SELECT id, name, response, description, alias, usage, created_by, "
+            "creator_id FROM macros WHERE guild_id = ? AND name = ?",
+            (guild_id, name.lower()),
+        )
+        return cur.fetchone()
+
+    def _fetch_by_alias(self, guild_id, token):
+        """Return matching macro rows for an alias token, deterministically."""
+        cur = self.db.execute(
+            "SELECT id, name, response, description, alias, usage, created_by, "
+            "creator_id FROM macros WHERE guild_id = ? AND alias IS NOT NULL "
+            "ORDER BY name, id",
+            (guild_id,),
+        )
+        matches = []
+        for row in cur.fetchall():
+            if token.lower() in _stored_aliases(row[4]):
+                matches.append(row)
+        return matches
+
+    async def _send_text(self, target, text):
+        for chunk in split_message(text):
+            await target.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+
+    def _format_detail(self, row):
+        description = row[3] or "(none)"
+        aliases = _stored_aliases(row[4])
+        alias_text = ", ".join(f"`{alias}`" for alias in aliases) if aliases else "(none)"
+        usage = row[5] or "(none)"
+        if row[6]:
+            creator = row[6]
+        elif row[7] is not None:
+            creator = f"User {row[7]}"
+        else:
+            creator = "Unknown"
+        response = row[2] if row[2] is not None else ""
+        return (
+            f"**Macro `{row[1]}`**\n"
+            f"Creator: {creator}\n"
+            f"Description: {description}\n"
+            f"Aliases: {alias_text}\n"
+            f"Usage: {usage}\n"
+            f"Response:\n{response}"
+        )
+
     @commands.command()
     async def addmacro(self, ctx, name: str, *, response: str):
-        """Add a macro, format <name>:str <actualmacro>:str"""
+        """Add a macro: addmacro <name> <response>. Response max 2000 chars."""
         if ctx.guild is None:
             await ctx.send("This command can only be used in a server.")
             return
         try:
+            normalized = _validate_name(name)
+        except ValueError as exc:
+            await ctx.send(str(exc))
+            return
+        if self._is_bot_command(normalized):
+            await ctx.send(
+                f"`{normalized}` is a bot command, so it cannot be used as a macro name."
+            )
+            return
+        if not response.strip():
+            await ctx.send("The macro response cannot be empty.")
+            return
+        if len(response) > RESPONSE_MAX:
+            await ctx.send(
+                f"Macro response must be at most {RESPONSE_MAX} characters "
+                f"(got {len(response)})."
+            )
+            return
+        try:
             with self.db:
                 self.db.execute(
-                    "INSERT INTO macros (guild_id, name, response, created_by, creator_id) VALUES (?, ?, ?, ?, ?)",
-                    (ctx.guild.id, name.lower(), response, str(ctx.author), ctx.author.id),
+                    "INSERT INTO macros (guild_id, name, response, created_by, "
+                    "creator_id) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        ctx.guild.id,
+                        normalized,
+                        response,
+                        str(ctx.author),
+                        ctx.author.id,
+                    ),
                 )
-            await ctx.send(f"Macro `{name}` added! ✅")
+            await ctx.send(f"Macro `{normalized}` added! ✅")
         except sqlite3.IntegrityError:
             await ctx.send("A macro with that name already exists.")
 
     @commands.command()
     async def delmacro(self, ctx, name: str):
-        """Delete's a macro, given the name"""
+        """Delete a macro by its exact name."""
         if ctx.guild is None:
             await ctx.send("This command can only be used in a server.")
             return
-        cur = self.db.execute(
-            "SELECT creator_id FROM macros WHERE guild_id = ? AND name = ?",
-            (ctx.guild.id, name.lower()),
-        )
-        row = cur.fetchone()
+        row = self._fetch_by_name(ctx.guild.id, name)
         if not row:
             await ctx.send("No such macro found.")
             return
-        is_creator = row[0] == ctx.author.id
-        is_mod = ctx.author.guild_permissions.manage_messages
-        if not (is_creator or is_mod):
+        if not self._can_manage(ctx, row):
             await ctx.send(
                 "You can only delete macros you created (or have Manage Messages)."
             )
             return
         with self.db:
-            cur = self.db.execute(
+            self.db.execute(
                 "DELETE FROM macros WHERE guild_id = ? AND name = ?",
-                (ctx.guild.id, name.lower()),
+                (ctx.guild.id, row[1]),
             )
-        await ctx.send(f"Macro `{name}` deleted.")
+        await ctx.send(f"Macro `{row[1]}` deleted.")
+
+    @commands.command()
+    async def showmacro(self, ctx, name: str):
+        """Show a macro's response, description, aliases, usage and creator."""
+        if ctx.guild is None:
+            await ctx.send("This command can only be used in a server.")
+            return
+        row = self._fetch_by_name(ctx.guild.id, name)
+        if not row:
+            matches = self._fetch_by_alias(ctx.guild.id, name)
+            if len(matches) > 1:
+                await ctx.send(
+                    f"Alias `{name.lower()}` matches multiple macros; "
+                    "use the exact macro name."
+                )
+                return
+            row = matches[0] if matches else None
+        if not row:
+            await ctx.send("No such macro found.")
+            return
+        await self._send_text(ctx, self._format_detail(row))
+
+    @commands.command()
+    async def editmacro(
+        self,
+        ctx,
+        name: str,
+        field: str | None = None,
+        *,
+        value: str | None = None,
+    ):
+        """Edit a macro field: editmacro <name> <response|description|alias|usage> <value>.
+
+        Response is required (max 2000 chars). Optional fields description
+        (200), alias (100 total, comma-separated trigger names) and usage (300)
+        can be cleared with `-` or an empty value. Only the creator or a member
+        with Manage Messages may edit. Without a field, shows the current macro.
+        """
+        if ctx.guild is None:
+            await ctx.send("This command can only be used in a server.")
+            return
+        row = self._fetch_by_name(ctx.guild.id, name)
+        if not row:
+            await ctx.send("No such macro found.")
+            return
+        if field is None:
+            await self._send_text(ctx, self._format_detail(row))
+            return
+        if not self._can_manage(ctx, row):
+            await ctx.send(
+                "You can only edit macros you created (or have Manage Messages)."
+            )
+            return
+        field_name = field.strip().lower()
+        if field_name not in _EDITABLE_FIELDS:
+            await ctx.send(
+                "Unknown field. Valid fields: response, description, alias, usage."
+            )
+            return
+        if value is None:
+            await ctx.send(
+                f"Missing value. Usage: `editmacro {row[1]} {field_name} <value>`"
+            )
+            return
+
+        if field_name == "response":
+            if not value.strip():
+                await ctx.send("The macro response cannot be empty.")
+                return
+            if len(value) > RESPONSE_MAX:
+                await ctx.send(
+                    f"Macro response must be at most {RESPONSE_MAX} characters "
+                    f"(got {len(value)})."
+                )
+                return
+            stored = value
+        elif field_name in _OPTIONAL_FIELDS and value.strip() in ("", "-"):
+            stored = None
+        elif field_name == "description":
+            if len(value) > DESCRIPTION_MAX:
+                await ctx.send(
+                    f"Description must be at most {DESCRIPTION_MAX} characters "
+                    f"(got {len(value)})."
+                )
+                return
+            stored = value
+        elif field_name == "usage":
+            if len(value) > USAGE_MAX:
+                await ctx.send(
+                    f"Usage must be at most {USAGE_MAX} characters "
+                    f"(got {len(value)})."
+                )
+                return
+            stored = value
+        else:  # alias
+            try:
+                aliases, stored = _parse_aliases(value, row[1])
+            except ValueError as exc:
+                await ctx.send(str(exc))
+                return
+            for alias in aliases:
+                if self._is_bot_command(alias):
+                    await ctx.send(
+                        f"Alias `{alias}` is a bot command, so it cannot be used."
+                    )
+                    return
+            if stored is not None:
+                cur = self.db.execute(
+                    "SELECT id, name, alias FROM macros WHERE guild_id = ? AND id != ?",
+                    (ctx.guild.id, row[0]),
+                )
+                for other_id, other_name, other_alias in cur.fetchall():
+                    for alias in aliases:
+                        if alias == other_name:
+                            await ctx.send(
+                                f"Alias `{alias}` is already the name of macro "
+                                f"`{other_name}`."
+                            )
+                            return
+                        if alias in _stored_aliases(other_alias):
+                            await ctx.send(
+                                f"Alias `{alias}` is already used by macro "
+                                f"`{other_name}`."
+                            )
+                            return
+        updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.db:
+            self.db.execute(
+                f"UPDATE macros SET {field_name} = ?, updated_at = ? "
+                "WHERE guild_id = ? AND id = ?",
+                (stored, updated_at, ctx.guild.id, row[0]),
+            )
+        if stored is None:
+            await ctx.send(f"Cleared `{field_name}` for macro `{row[1]}`.")
+        else:
+            await ctx.send(f"Updated `{field_name}` for macro `{row[1]}`.")
 
     @commands.command()
     async def listmacros(self, ctx):
-        """show the list of macros"""
+        """Show a concise list of macros in this server."""
         if ctx.guild is None:
             await ctx.send("This command can only be used in a server.")
             return
         cur = self.db.execute(
-            "SELECT name FROM macros WHERE guild_id = ? ORDER BY name",
+            "SELECT name, description, alias FROM macros WHERE guild_id = ? "
+            "ORDER BY name",
             (ctx.guild.id,),
         )
-        macros = [row[0] for row in cur.fetchall()]
-        if macros:
-            await ctx.send("Available macros:\n" + ", ".join(f"`{m}`" for m in macros))
-        else:
+        rows = cur.fetchall()
+        if not rows:
             await ctx.send("No macros set up in this server.")
+            return
+        lines = []
+        for name, description, alias in rows:
+            entry = f"`{name}`"
+            if description:
+                short = " ".join(description.split())
+                if len(short) > 60:
+                    short = short[:57] + "..."
+                entry += f" — {short}"
+            aliases = _stored_aliases(alias)
+            if aliases:
+                entry += " (aliases: " + ", ".join(f"`{a}`" for a in aliases) + ")"
+            lines.append(entry)
+        await self._send_text(ctx, "Available macros:\n" + "\n".join(lines))
 
     @commands.Cog.listener()
     async def on_message(self, message):
@@ -108,17 +394,32 @@ class MacroCog(commands.Cog):
         command_name = parts[0].lower()
 
         # Real commands take precedence over macros (prevents double responses)
-        if self.bot.get_command(command_name) is not None:
+        if self._is_bot_command(command_name):
             return
 
+        # Exact macro name wins over any alias.
         cur = self.db.execute(
             "SELECT response FROM macros WHERE guild_id = ? AND name = ?",
             (message.guild.id, command_name),
         )
         result = cur.fetchone()
         if result:
-            await message.channel.send(result[0])
+            if result[0]:
+                await self._send_text(message.channel, result[0])
             return
+
+        # Fall back to guild aliases only when unambiguous.
+        matches = self._fetch_by_alias(message.guild.id, command_name)
+        if len(matches) > 1:
+            logger.warning(
+                "macro.alias.ambiguous guild_id=%s alias=%s macros=%s",
+                message.guild.id,
+                command_name,
+                [row[1] for row in matches],
+            )
+            return
+        if len(matches) == 1 and matches[0][2]:
+            await self._send_text(message.channel, matches[0][2])
 
 
 async def setup(bot):

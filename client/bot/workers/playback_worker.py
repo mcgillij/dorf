@@ -4,6 +4,7 @@ import time
 import discord
 import logging
 from bot.config import AvatarState
+from bot.log_context import raw_request_id, request_id_context
 from bot.statemanager import avatar_activity
 from bot.constants import DERF_PLAYBACK_QUEUE, NIC_PLAYBACK_QUEUE
 from bot.redis_client import async_redis_client
@@ -219,44 +220,49 @@ async def playback_task(bot_instance, queue_name):
             raw, interrupted = await queue.receive()
             if raw is None:
                 continue
-            try:
-                job = PlaybackJob.decode(
-                    raw, room=bot_instance.voice_session.room, persona=bot_instance.persona
-                )
-            except (ValueError, KeyError, TypeError):
-                await queue.dead_letter(raw, "invalid_job")
-                continue
-
-            reason = None
-            try:
-                if interrupted:
-                    raise PlaybackError("playback_interrupted")
-                if not os.path.isfile(job.opus_path):
-                    raise PlaybackError("missing_audio")
-                await _play_item(bot_instance, job)
-            except PlaybackError as error:
-                reason = str(error)
-            except Exception:
-                logger.exception("playback_worker.failed trace_id=%s", job.speech.trace_id)
-                reason = "playback_failed"
-            finally:
-                try:
-                    os.remove(job.opus_path)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    logger.warning(
-                        "playback_worker.opus_cleanup_failed opus_path=%s",
-                        job.opus_path,
-                        exc_info=True,
-                    )
-            if reason is None:
-                await queue.settle(raw)
-            else:
-                await queue.dead_letter(raw, reason, job)
+            with request_id_context(raw_request_id(raw)):
+                await _process_playback_job(queue, raw, interrupted, bot_instance)
         except Exception:
             logger.exception("playback_worker.loop_error queue=%s", queue_name)
             await asyncio.sleep(1)  # Avoid spamming on continuous errors
+
+
+async def _process_playback_job(queue, raw, interrupted, bot_instance):
+    try:
+        job = PlaybackJob.decode(
+            raw, room=bot_instance.voice_session.room, persona=bot_instance.persona
+        )
+    except (ValueError, KeyError, TypeError):
+        await queue.dead_letter(raw, "invalid_job")
+        return
+
+    reason = None
+    try:
+        if interrupted:
+            raise PlaybackError("playback_interrupted")
+        if not os.path.isfile(job.opus_path):
+            raise PlaybackError("missing_audio")
+        await _play_item(bot_instance, job)
+    except PlaybackError as error:
+        reason = str(error)
+    except Exception:
+        logger.exception("playback_worker.failed trace_id=%s", job.speech.trace_id)
+        reason = "playback_failed"
+    finally:
+        try:
+            os.remove(job.opus_path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning(
+                "playback_worker.opus_cleanup_failed opus_path=%s",
+                job.opus_path,
+                exc_info=True,
+            )
+    if reason is None:
+        await queue.settle(raw)
+    else:
+        await queue.dead_letter(raw, reason, job)
 
 
 async def playback_derf_task(bot):

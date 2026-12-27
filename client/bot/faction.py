@@ -8,6 +8,7 @@ import discord
 from discord.ext import commands, tasks
 from bot.constants import FACTION_DB, DEFAULT_FACTIONS
 from bot.db import EventWriter, open_db
+from bot.migrations import FACTION_MIGRATIONS, migrate_database
 from bot.guild_scope import GuildCog, configured_channel, in_configured_guild
 from bot.emoji import extract_emojis
 from bot.redis_client import redis_client
@@ -25,78 +26,9 @@ class FactionCog(GuildCog):
         self.check_war_warnings.start()
 
     def init_db(self):
-        with open_db(FACTION_DB) as conn:
+        migrate_database(FACTION_DB, FACTION_MIGRATIONS, "faction_data.db")
+        with closing(open_db(FACTION_DB)) as conn, conn:
             c = conn.cursor()
-
-            c.execute("""
-            CREATE TABLE IF NOT EXISTS factions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT UNIQUE,
-                symbol TEXT,
-                color TEXT
-            )
-            """)
-
-            c.execute("""
-            CREATE TABLE IF NOT EXISTS user_factions (
-                user_id INTEGER PRIMARY KEY,
-                faction_id INTEGER,
-                joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (faction_id) REFERENCES factions(id)
-            )
-            """)
-
-            c.execute("""
-            CREATE TABLE IF NOT EXISTS faction_scores (
-                faction_id INTEGER,
-                emoji TEXT,
-                usage_count INTEGER DEFAULT 1,
-                last_used TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (faction_id, emoji),
-                FOREIGN KEY (faction_id) REFERENCES factions(id)
-            )
-            """)
-
-            c.execute("""
-            CREATE TABLE IF NOT EXISTS war_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ended_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                faction_id INTEGER,
-                emoji TEXT,
-                usage_count INTEGER,
-                FOREIGN KEY (faction_id) REFERENCES factions(id)
-            )
-            """)
-
-            c.execute("""
-            CREATE TABLE IF NOT EXISTS war_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                started_at TIMESTAMP
-            )
-            """)
-
-            c.execute("""
-                CREATE TABLE IF NOT EXISTS war_announcements (
-                    started_at TEXT PRIMARY KEY,
-                    message TEXT NOT NULL
-                )
-            """)
-
-            # Add warning columns if they don't exist yet (safe even if they already exist)
-            c.execute("PRAGMA table_info(war_state)")
-            columns = [row[1] for row in c.fetchall()]
-            if "warning_24h_sent" not in columns:
-                c.execute(
-                    "ALTER TABLE war_state ADD COLUMN warning_24h_sent INTEGER DEFAULT 0"
-                )
-            if "warning_12h_sent" not in columns:
-                c.execute(
-                    "ALTER TABLE war_state ADD COLUMN warning_12h_sent INTEGER DEFAULT 0"
-                )
-            if "warning_1h_sent" not in columns:
-                c.execute(
-                    "ALTER TABLE war_state ADD COLUMN warning_1h_sent INTEGER DEFAULT 0"
-                )
 
             # Seed factions if empty
             c.execute("SELECT COUNT(*) FROM factions")

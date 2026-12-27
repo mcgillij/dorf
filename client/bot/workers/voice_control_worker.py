@@ -3,6 +3,7 @@ import json
 import logging
 
 from bot.constants import VOICE_CONTROL_DERF_QUEUE, VOICE_CONTROL_NIC_QUEUE
+from bot.log_context import raw_request_id, request_id_context
 from bot.redis_client import async_redis_client
 from bot.voice_jobs import VoiceRoom, voice_time_us
 from bot.workers.speech_queue import SpeechQueue
@@ -87,7 +88,8 @@ async def monitor_voice_control_queue(bot) -> None:
             # Producers LPUSH. Consume the oldest control message first.
             raw, _ = await queue.receive()
             if raw is not None:
-                await _process_control(bot, queue, raw)
+                with request_id_context(raw_request_id(raw)):
+                    await _process_control(bot, queue, raw)
         except Exception:
             logger.exception("voice_control.loop_error queue=%s", queue.name)
             await asyncio.sleep(1)

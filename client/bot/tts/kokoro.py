@@ -69,6 +69,15 @@ def _get_kokoro_pipeline():
 class KokoroProvider(TTSProvider):
     name = "kokoro"
 
+    def warm_up(self) -> None:
+        """Initialize the Kokoro pipeline under the existing synthesis lock."""
+        with _PIPELINE_LOCK:
+            _get_kokoro_pipeline()
+
+    def health(self) -> dict:
+        with _PIPELINE_LOCK:
+            return {"provider": self.name, "ready": _PIPELINE is not None}
+
     def synthesize(self, text: str, voice: str, output_wav: str) -> None:
         """Generate speech and write a 16-bit PCM WAV for Discord or Godot."""
         try:
@@ -82,5 +91,11 @@ class KokoroProvider(TTSProvider):
             full_audio = np.concatenate(audio_segments)
             sf.write(output_wav, full_audio, 24000, subtype="PCM_16")
         except Exception as e:
-            logger.error(f"Kokoro processing failed: {str(e)}")
+            logger.error(
+                "tts.kokoro_failed provider=%s voice=%s error=%s message=%s",
+                self.name,
+                voice,
+                type(e).__name__,
+                str(e)[:200],
+            )
             raise

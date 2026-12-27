@@ -49,7 +49,9 @@ class SpeechQueue:
             keys.append(marker)
         await self.redis.eval(_SETTLE, len(keys), *keys, raw, payload, limit)
 
-    async def dead_letter(self, raw: str, reason: str, job=None) -> None:
+    async def dead_letter(
+        self, raw: str, reason: str, job=None, extra: dict | None = None
+    ) -> None:
         record = {
             "queue": self.name,
             "stage": self.stage,
@@ -62,11 +64,16 @@ class SpeechQueue:
                 trace_id=job.speech.trace_id,
                 attempt=getattr(job, "attempt", 1),
             )
+        if extra:
+            # Callers pass small JSON-safe fields (provider/voice/error_type).
+            record.update(extra)
         await self.settle(raw, VOICE_SPEECH_DEAD_QUEUE, json.dumps(record), limit=_DEAD_LETTER_LIMIT)
         logger.warning(
-            "speech_queue.dead_letter stage=%s queue=%s trace_id=%s reason=%s",
+            "speech_queue.dead_letter stage=%s queue=%s trace_id=%s reason=%s provider=%s voice=%s",
             self.stage,
             self.name,
             record.get("trace_id"),
             reason,
+            record.get("provider"),
+            record.get("voice"),
         )

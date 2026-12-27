@@ -8,6 +8,7 @@ from discord.ext import commands
 from bot.config import AvatarState
 from bot.constants import AVATAR_STATE_DB_PATH
 from bot.db import open_db
+from bot.migrations import AVATAR_STATE_MIGRATIONS, apply_migrations
 from bot.redis_client import redis_client
 
 logger = logging.getLogger(__name__)
@@ -26,14 +27,13 @@ def _initialize_database(db_path=AVATAR_STATE_DB_PATH):
         # Wait instead of failing with "database is locked" when another
         # process holds a write lock on the shared DB file.
         cursor.execute("PRAGMA busy_timeout=5000")
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS avatar_state (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                state TEXT NOT NULL CHECK(state IN ('idle', 'talking', 'thinking', 'drawing')),
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        conn.commit()
+        apply_migrations(
+            conn,
+            AVATAR_STATE_MIGRATIONS,
+            "avatar_state.db",
+            path=db_path,
+        )
+        cursor = conn.cursor()
         # Only seed IDLE when the table is empty; seeding on every cog load
         # appended fake state events that could shadow the real latest state.
         cursor.execute("SELECT COUNT(*) FROM avatar_state")

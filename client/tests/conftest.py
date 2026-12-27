@@ -24,6 +24,11 @@ for _name, _value in {
 _CHAT_HISTORY_DIR = tempfile.mkdtemp(prefix="dorf-chat-history-")
 atexit.register(shutil.rmtree, _CHAT_HISTORY_DIR, ignore_errors=True)
 os.environ["CHAT_HISTORY_DB"] = os.path.join(_CHAT_HISTORY_DIR, "chat_history.db")
+os.environ["PREFERENCES_DB"] = os.path.join(_CHAT_HISTORY_DIR, "preferences.db")
+os.environ["REMINDERS_DB"] = os.path.join(_CHAT_HISTORY_DIR, "reminders.db")
+_MIGRATION_BACKUP_DIR = tempfile.mkdtemp(prefix="dorf-migration-backups-")
+atexit.register(shutil.rmtree, _MIGRATION_BACKUP_DIR, ignore_errors=True)
+os.environ["DORF_MIGRATION_BACKUP_DIR"] = _MIGRATION_BACKUP_DIR
 os.environ["CHAT_HISTORY_MAX_MESSAGES"] = "40"
 os.environ["CHAT_HISTORY_MAX_AGE_DAYS"] = "14"
 os.environ["CHAT_HISTORY_MAX_CHARS"] = "8000"
@@ -116,6 +121,14 @@ class _FakeRedis:
         else:
             self._data[name] = []
         return removed
+
+    def ltrim(self, name, start, end):
+        queue = self._data.get(name, [])
+        if end == -1:
+            self._data[name] = queue[start:]
+        else:
+            self._data[name] = queue[start : end + 1]
+        return True
 
     def lpop(self, name):
         queue = self._data.get(name, [])

@@ -5,7 +5,35 @@ import logging
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
+from bot import config
+from bot import preferences
+from bot import reminders
 from bot.config import CHAT_HISTORY_DB
+from bot.constants import (
+    AVATAR_STATE_DB_PATH,
+    EMOJI_DB,
+    FACTION_DB,
+    INSULT_DB,
+    MACRO_DB,
+    METRICS_DB,
+    NEWS_DB,
+    XP_DB,
+)
+from bot.migrations import (
+    AVATAR_STATE_MIGRATIONS,
+    CHAT_HISTORY_MIGRATIONS,
+    EMOJI_MIGRATIONS,
+    FACTION_MIGRATIONS,
+    INSULT_DB_MIGRATIONS,
+    LEVELING_MIGRATIONS,
+    MACROS_MIGRATIONS,
+    METRICS_MIGRATIONS,
+    NEWS_DB_MIGRATIONS,
+    QUOTES_MIGRATIONS,
+    VOICE_RESPONSES_MIGRATIONS,
+    DatabaseSpec,
+    apply_migrations,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +55,8 @@ SQLITE_FILES = (
     "insult.db",
     "xp_users.db",
     "quotes.db",
+    preferences.resolve_db_path(),
+    reminders.resolve_db_path(),
     CHAT_HISTORY_DB_PATH,
 )
 
@@ -97,6 +127,39 @@ def sweep_voice_responses(path: str = "voice_responses.db", max_age_days: int = 
         return 0
 
 
+def startup_database_specs() -> tuple[DatabaseSpec, ...]:
+    """Every known bot SQLite database and its ordered migrations."""
+    return (
+        DatabaseSpec(
+            "voice_responses.db", "voice_responses.db", VOICE_RESPONSES_MIGRATIONS
+        ),
+        DatabaseSpec(
+            "chat_history.db", config.CHAT_HISTORY_DB, CHAT_HISTORY_MIGRATIONS
+        ),
+        DatabaseSpec("quotes.db", "quotes.db", QUOTES_MIGRATIONS),
+        DatabaseSpec("macros.db", MACRO_DB, MACROS_MIGRATIONS),
+        DatabaseSpec("news_agent.db", NEWS_DB, NEWS_DB_MIGRATIONS),
+        DatabaseSpec("insult.db", INSULT_DB, INSULT_DB_MIGRATIONS),
+        DatabaseSpec(
+            "avatar_state.db", AVATAR_STATE_DB_PATH, AVATAR_STATE_MIGRATIONS
+        ),
+        DatabaseSpec("emojis.db", EMOJI_DB, EMOJI_MIGRATIONS),
+        DatabaseSpec("faction_data.db", FACTION_DB, FACTION_MIGRATIONS),
+        DatabaseSpec("xp_users.db", XP_DB, LEVELING_MIGRATIONS),
+        DatabaseSpec("metrics.db", METRICS_DB, METRICS_MIGRATIONS),
+        DatabaseSpec(
+            "preferences.db",
+            preferences.resolve_db_path(),
+            preferences.PREFERENCES_MIGRATIONS,
+        ),
+        DatabaseSpec(
+            "reminders.db",
+            reminders.resolve_db_path(),
+            reminders.REMINDERS_MIGRATIONS,
+        ),
+    )
+
+
 class SQLiteDB:
     def __init__(self, db_name="voice_responses.db"):
         logger.info("initializing the database")
@@ -105,26 +168,13 @@ class SQLiteDB:
     def create_table(self):
         """Create or migrate the transcript table, preserving legacy rows."""
         logger.info("Creating table")
-        with closing(open_db(self.db_name)) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            cursor = conn.cursor()
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS voice_responses (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id TEXT,
-                    message TEXT,
-                    datetime TEXT,
-                    trace_id TEXT
-                )
-            """)
-            if "trace_id" not in {
-                column[1] for column in conn.execute("PRAGMA table_info(voice_responses)")
-            }:
-                conn.execute("ALTER TABLE voice_responses ADD COLUMN trace_id TEXT")
-            conn.execute("""
-                CREATE UNIQUE INDEX IF NOT EXISTS voice_responses_trace_id
-                ON voice_responses(trace_id)
-            """)
+        with closing(open_db(self.db_name)) as conn:
+            apply_migrations(
+                conn,
+                VOICE_RESPONSES_MIGRATIONS,
+                "voice_responses.db",
+                path=self.db_name,
+            )
 
     def insert_entry(self, user_id: str, message: str, *, trace_id: str | None = None):
         """Store one transcript per trace ID. Legacy callers may omit it."""

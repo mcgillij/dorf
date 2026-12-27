@@ -1,18 +1,37 @@
 import asyncio
 import inspect
-import json
 import logging
+import os
+import platform
 import time
+from urllib.parse import urlparse
 
 import dice
 import discord
+import trafilatura
 from discord.ext import commands
+from bot import config, lms, personas, prompts
+from bot.log_digest import recent_error_digest
+from bot.admin_commands import (
+    DEADLETTER_MAX_ACTION_ITEMS,
+    DeadLetterConfirmView,
+    DeadLetterError,
+    bot_persona,
+    build_deadletter_plan,
+    build_health_embed,
+    clip_text,
+    collect_infra_health,
+    dead_queue_label,
+    execute_deadletter_plan,
+    fetch_deadletter_page,
+    format_deadletter_page,
+    format_uptime,
+    parse_deadletter_args,
+)
 from bot.utilities import get_random_image_path, split_message
 from bot.constants import (
     FRIEREN_DIR,
-    VOICE_RESPONSE_DEAD_QUEUE,
-    VOICE_SPEECH_DEAD_QUEUE,
-    WHISPER_DEAD_QUEUE,
+    TTS_PROVIDER,
 )
 from bot.redis_client import redis_client
 from rapidfuzz import fuzz
@@ -20,6 +39,25 @@ from rapidfuzz import fuzz
 logger = logging.getLogger(__name__)
 
 HELP_PAGE_SIZE = 8
+SUMMARIZE_MAX_CHARS = 20000
+SUMMARIZE_FETCH_TIMEOUT_S = 15.0
+
+
+def _looks_like_url(text):
+    candidate = text.strip()
+    if candidate.startswith("<") and candidate.endswith(">"):
+        candidate = candidate[1:-1].strip()
+    if not candidate or any(ch.isspace() for ch in candidate):
+        return False
+    parsed = urlparse(candidate)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def _fetch_readable_url(url):
+    downloaded = trafilatura.fetch_url(url)
+    if not downloaded:
+        return ""
+    return trafilatura.extract(downloaded) or ""
 
 
 def _command_usage(cmd, prefix):
@@ -59,16 +97,257 @@ def _permission_hints(cmd):
     return hints
 
 
+def _admin_or_owner_check():
+    """Require Manage Messages, or the configured owner Discord user."""
+    perms = {"manage_messages": True}
+
+    async def predicate(ctx):
+        author = getattr(ctx, "author", None)
+        author_id = getattr(author, "id", None)
+        if config.discord_diagnostics_allowed(author_id):
+            return True
+        if perms.get("manage_messages"):
+            guild_permissions = getattr(author, "guild_permissions", None)
+            if getattr(guild_permissions, "manage_messages", False):
+                return True
+        raise commands.MissingPermissions(["manage_messages"])
+
+    return commands.check(predicate)
+
+
 class MiscCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.bot.launch_time = discord.utils.utcnow()
+        # Monotonic process/cog start keeps uptime stable across wall-clock
+        # changes. Existing launch_time stays as a fallback.
+        self._started_monotonic = time.monotonic()
         # channel_id -> last "chup" reply timestamp (per-channel rate limit)
         self._last_chup_reply = {}
         # Replace Discord's built-in help command so `help` can live here with
         # the current prefix, docstrings, categories and permissions.
         if isinstance(getattr(bot, "help_command", None), commands.DefaultHelpCommand):
             bot.help_command = None
+
+    def _prefix(self, ctx):
+        return getattr(ctx, "prefix", None) or "!"
+
+    def _persona(self):
+        return bot_persona(self.bot)
+
+    def _format_persona_lines(self, name, *, active=False, header=True):
+        cfg = personas.get_persona(name)
+        info = prompts.prompt_info(cfg.prompt)
+        lines = []
+        if header:
+            title = f"**Persona `{clip_text(cfg.name, 32)}`**"
+            if active:
+                title += " (active)"
+            lines.append(title)
+        lines.append(
+            f"Prompt: `{clip_text(cfg.prompt, 64)}` v`{info.version}`"
+        )
+        lines.append(f"Voice: `{clip_text(cfg.voice, 64)}`")
+        if cfg.model:
+            lines.append(f"Model: `{clip_text(cfg.model, 128)}`")
+        else:
+            lines.append("Model: `LM Studio default`")
+        lines.append(f"Timeout: `{cfg.timeout_s:g}s`")
+        lines.append(f"Max spoken chars: `{cfg.max_spoken_chars}`")
+        lines.append(f"Session mode: `{clip_text(cfg.session_mode, 24)}`")
+        if cfg.workspace:
+            lines.append(f"Workspace: `{clip_text(cfg.workspace, 128)}`")
+        if cfg.label:
+            lines.append(f"Label: `{clip_text(cfg.label, 64)}`")
+        generation = cfg.generation
+        parts = []
+        if generation.temperature is not None:
+            parts.append(f"temperature={generation.temperature:g}")
+        if generation.max_tokens is not None:
+            parts.append(f"max_tokens={generation.max_tokens}")
+        if parts:
+            lines.append("Generation: " + ", ".join(parts))
+        return lines
+
+    def _persona_config_field(self, cfg, field_name):
+        if field_name == "temperature":
+            return cfg.generation.temperature
+        if field_name == "max_tokens":
+            return cfg.generation.max_tokens
+        return getattr(cfg, field_name, None)
+
+    def _refresh_llm_config(self):
+        llm_client = getattr(self.bot, "llm", None)
+        refresh = getattr(llm_client, "refresh_config", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception as error:
+                logger.warning(
+                    "persona.llm_refresh_failed error=%s", type(error).__name__
+                )
+
+    def _uptime_seconds(self):
+        started = getattr(self, "_started_monotonic", None)
+        if started is not None:
+            try:
+                return max(0.0, time.monotonic() - started)
+            except Exception:
+                pass
+        launch_time = getattr(self.bot, "launch_time", None)
+        if launch_time is not None:
+            try:
+                return max(0.0, (discord.utils.utcnow() - launch_time).total_seconds())
+            except Exception:
+                pass
+        return 0.0
+
+    @staticmethod
+    def _bool_method(obj, name):
+        if obj is None:
+            return None
+        method = getattr(obj, name, None)
+        if not callable(method):
+            return None
+        try:
+            return bool(method())
+        except Exception:
+            return None
+
+    def _voice_status(self, ctx=None):
+        bot = self.bot
+        session = getattr(bot, "voice_session", None)
+        room = getattr(session, "room", None) if session is not None else None
+        try:
+            guild_id = int(getattr(room, "guild_id", None) or config.GUILD_ID or 0)
+        except (TypeError, ValueError):
+            guild_id = 0
+        try:
+            channel_id = int(
+                getattr(room, "channel_id", None) or config.VOICE_CHANNEL_ID or 0
+            )
+        except (TypeError, ValueError):
+            channel_id = 0
+
+        guild = None
+        get_guild = getattr(bot, "get_guild", None)
+        if callable(get_guild) and guild_id:
+            try:
+                guild = get_guild(guild_id)
+            except Exception:
+                guild = None
+        ctx_guild = getattr(ctx, "guild", None) if ctx is not None else None
+        if guild is None and ctx_guild is not None:
+            try:
+                ctx_guild_id = int(getattr(ctx_guild, "id", 0) or 0)
+            except (TypeError, ValueError):
+                ctx_guild_id = 0
+            if not guild_id or ctx_guild_id == guild_id:
+                guild = ctx_guild
+
+        channel = None
+        if guild is not None:
+            get_channel = getattr(guild, "get_channel", None)
+            if callable(get_channel) and channel_id:
+                try:
+                    channel = get_channel(channel_id)
+                except Exception:
+                    channel = None
+        configured_name = getattr(channel, "name", None) if channel is not None else None
+        configured_label = (
+            f"#{configured_name}"
+            if configured_name
+            else (f"channel {channel_id}" if channel_id else "not configured")
+        )
+        guild_name = getattr(guild, "name", None) if guild is not None else None
+        if guild is not None and channel is not None and guild_name:
+            room_label = f"{guild_name} / {configured_label}"
+        elif guild_id or channel_id:
+            room_label = f"guild {guild_id or '?'} / channel {channel_id or '?'}"
+        else:
+            room_label = "not configured"
+
+        client = getattr(guild, "voice_client", None) if guild is not None else None
+        capture_client = getattr(session, "_capture_client", None) if session else None
+        if client is None and capture_client is not None:
+            client = capture_client
+        if client is not None:
+            connected = self._bool_method(client, "is_connected")
+            if connected is None:
+                connected = True
+        else:
+            connected = False
+        client_channel = getattr(client, "channel", None) if client is not None else None
+        channel_label = None
+        if connected and client_channel is not None:
+            name = getattr(client_channel, "name", None)
+            current_id = getattr(client_channel, "id", None)
+            channel_label = f"#{name}" if name else f"channel {current_id}"
+        listening = self._bool_method(client, "is_listening")
+        sink = getattr(session, "_sink", None) if session else None
+        if listening is None:
+            listening = sink is not None
+        playing = self._bool_method(client, "is_playing")
+        captures_audio = bool(getattr(session, "captures_audio", False)) if session else False
+        capture_active = bool(captures_audio and sink is not None)
+        listeners = None
+        if channel is not None:
+            members = getattr(channel, "members", None)
+            if members is not None:
+                try:
+                    listeners = sum(
+                        1 for member in members if not getattr(member, "bot", False)
+                    )
+                except Exception:
+                    listeners = None
+        return {
+            "guild": guild,
+            "channel": channel,
+            "client": client,
+            "room_label": room_label,
+            "configured_channel_label": configured_label,
+            "channel_label": channel_label,
+            "connected": connected,
+            "listening": listening,
+            "playing": playing,
+            "captures_audio": captures_audio,
+            "capture_active": capture_active,
+            "listeners": listeners,
+            "guild_id": guild_id,
+            "channel_id": channel_id,
+        }
+
+    def _discord_status(self, ctx=None):
+        latency = getattr(self.bot, "latency", None)
+        latency_ms = None
+        try:
+            if latency is not None and latency == latency:
+                latency_ms = int(float(latency) * 1000)
+        except (TypeError, ValueError):
+            latency_ms = None
+        connected = None
+        is_closed = getattr(self.bot, "is_closed", None)
+        if callable(is_closed):
+            try:
+                connected = not bool(is_closed())
+            except Exception:
+                connected = None
+        if connected is None:
+            ws = getattr(self.bot, "ws", None)
+            if ws is not None:
+                ws_closed = getattr(ws, "is_closed", None)
+                if callable(ws_closed):
+                    try:
+                        connected = not bool(ws_closed())
+                    except Exception:
+                        connected = None
+                elif hasattr(ws, "open"):
+                    connected = bool(ws.open)
+        return {
+            "latency_ms": latency_ms,
+            "connected": connected,
+            "voice": self._voice_status(ctx),
+        }
 
     def _help_entries(self):
         entries = []
@@ -176,58 +455,530 @@ class MiscCog(commands.Cog):
             return
         await self._send_command_detail(ctx, cmd)
 
+    @commands.command(name="health", aliases=["status"])
+    @commands.has_permissions(manage_messages=True)
+    async def health(self, ctx):
+        """Admin: show Redis, API, Whisper, workers, TTS, queues, dead letters,
+        Discord latency/connection and voice room status."""
+        snapshot = await asyncio.to_thread(
+            collect_infra_health, redis_client, tts_provider=TTS_PROVIDER
+        )
+        discord_info = self._discord_status(ctx)
+        embed = build_health_embed(
+            getattr(self.bot, "name", None) or "bot",
+            snapshot,
+            discord_info,
+            format_uptime(self._uptime_seconds()),
+        )
+        active_persona = self._persona()
+        try:
+            persona_lines = [
+                f"Active: `{clip_text(active_persona, 32)}`",
+                *self._format_persona_lines(active_persona, header=False),
+            ]
+        except Exception as error:
+            persona_lines = [
+                f"Active: `{clip_text(active_persona, 32)}`",
+                f"Config unavailable ({type(error).__name__})",
+            ]
+        embed.add_field(
+            name="Persona",
+            value=clip_text("\n".join(persona_lines), 1024),
+            inline=False,
+        )
+        await ctx.send(embed=embed)
+
+    async def _deadletters_view(self, ctx, queue_keys, page, prefix):
+        try:
+            data = await asyncio.to_thread(
+                fetch_deadletter_page, redis_client, queue_keys, page
+            )
+        except Exception as error:
+            logger.error("deadletters.read_failed error=%s", type(error).__name__)
+            await ctx.send("Could not read the dead-letter queues right now.")
+            return
+        if data["total"] > 0 and page > data["total_pages"]:
+            await ctx.send(
+                f"Page {page} does not exist. There are {data['total_pages']} "
+                f"page(s) ({data['total']} dead letter(s))."
+            )
+            return
+        if data["total"] == 0 and page > 1:
+            await ctx.send("No dead letters found.")
+            return
+        text = format_deadletter_page(data, prefix=prefix)
+        for chunk in split_message(text):
+            await ctx.send(chunk)
+
+    async def _deadletters_action(self, ctx, parsed, prefix):
+        mode = parsed["mode"]
+        queue_keys = parsed["queues"]
+        target = parsed["target"]
+        persona = self._persona()
+        try:
+            plan = await asyncio.to_thread(
+                build_deadletter_plan,
+                redis_client,
+                queue_keys,
+                mode,
+                target,
+                persona,
+            )
+        except DeadLetterError as error:
+            await ctx.send(str(error))
+            return
+        except Exception as error:
+            logger.error(
+                "deadletters.action_prepare_failed error=%s", type(error).__name__
+            )
+            await ctx.send("Could not read the dead-letter queues right now.")
+            return
+        if not plan["entries"]:
+            if plan["skipped"]:
+                skipped = plan["skipped"]
+                reason = clip_text(skipped[0]["reason"], 160)
+                await ctx.send(
+                    f"Refused to {mode} {len(skipped)} dead letter(s): {reason}"
+                )
+            else:
+                await ctx.send("No dead letters selected.")
+            return
+
+        queue_text = ", ".join(dead_queue_label(key) for key in queue_keys)
+        if mode == "requeue":
+            destinations = {}
+            for entry in plan["entries"]:
+                destination = entry["destination"]
+                destinations[destination] = destinations.get(destination, 0) + 1
+            destination_text = ", ".join(
+                f"`{name}` ({count})" for name, count in sorted(destinations.items())
+            )
+            prompt = (
+                f"Requeue {len(plan['entries'])} dead letter(s) from {queue_text} "
+                f"to {destination_text}?"
+            )
+        else:
+            prompt = (
+                f"Purge {len(plan['entries'])} dead letter(s) from {queue_text}? "
+                "This cannot be undone."
+            )
+        if plan["skipped"]:
+            reason = clip_text(plan["skipped"][0]["reason"], 120)
+            prompt += (
+                f" Skipping {len(plan['skipped'])} unmappable entry(ies): {reason}."
+            )
+        if plan["truncated"]:
+            prompt += (
+                f" Selection was capped at {DEADLETTER_MAX_ACTION_ITEMS} entries."
+            )
+
+        async def perform():
+            result = await asyncio.to_thread(
+                execute_deadletter_plan, redis_client, plan
+            )
+            parts = []
+            if mode == "requeue":
+                if result["requeued"]:
+                    moved = ", ".join(
+                        f"`{name}` ({count})"
+                        for name, count in sorted(result["destinations"].items())
+                    )
+                    parts.append(
+                        f"Requeued {result['requeued']} dead letter(s) to {moved}."
+                    )
+                else:
+                    parts.append("No dead letters were requeued.")
+            else:
+                if result["purged"]:
+                    parts.append(f"Purged {result['purged']} dead letter(s).")
+                else:
+                    parts.append("No dead letters were purged.")
+            if result["errors"]:
+                kinds = ", ".join(sorted(set(result["errors"]))[:3])
+                parts.append(f"{len(result['errors'])} failed ({kinds}).")
+            if plan["skipped"]:
+                parts.append(f"Skipped {len(plan['skipped'])} unmappable entry(ies).")
+            return " ".join(parts)
+
+        view = DeadLetterConfirmView(
+            getattr(getattr(ctx, "author", None), "id", None), perform
+        )
+        message = await ctx.send(prompt, view=view)
+        view.message = message
+
     @commands.command(name="deadletters")
     @commands.has_permissions(manage_messages=True)
-    async def deadletters(self, ctx):
-        """Admin: inspect the dead-letter queues (failed STT/voice jobs).
-        They used to be write-only — postmortems meant digging through Redis."""
+    async def deadletters(self, ctx, *args):
+        """Admin: inspect or act on dead-letter queues (failed STT/voice/speech jobs).
+        View: `deadletters [whisper|response|speech|all] [page]` (5 per page).
+        Actions (confirmed): `deadletters requeue <queue> <index|all>` and
+        `deadletters purge <queue> <index|all>`."""
+        prefix = self._prefix(ctx)
+        try:
+            parsed = parse_deadletter_args(args)
+        except DeadLetterError as error:
+            await ctx.send(
+                f"{error} Usage: `{prefix}deadletters [queue] [page]`, "
+                f"`{prefix}deadletters requeue <queue> <index|all>`, or "
+                f"`{prefix}deadletters purge <queue> <index|all>`."
+            )
+            return
+        if parsed["mode"] == "view":
+            await self._deadletters_view(
+                ctx, parsed["queues"], parsed["page"], prefix
+            )
+        else:
+            await self._deadletters_action(ctx, parsed, prefix)
 
-        def _snapshot():
-            out = []
-            for name, queue in (
-                ("whisper (STT)", WHISPER_DEAD_QUEUE),
-                ("responses", VOICE_RESPONSE_DEAD_QUEUE),
-                ("speech (TTS/playback)", VOICE_SPEECH_DEAD_QUEUE),
-            ):
-                depth = redis_client.llen(queue)
-                samples = redis_client.lrange(queue, 0, 4)
-                out.append((name, depth, samples))
-            return out
+    @commands.command()
+    async def ping(self, ctx):
+        """Show Discord gateway latency and command response timing."""
+        started = time.perf_counter()
+        latency = getattr(self.bot, "latency", None)
+        try:
+            gateway = (
+                f"{float(latency) * 1000:.0f}ms"
+                if latency is not None and latency == latency
+                else "n/a"
+            )
+        except (TypeError, ValueError):
+            gateway = "n/a"
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        await ctx.send(
+            f"Pong! Gateway: {gateway} | Response: {elapsed_ms:.1f}ms"
+        )
 
-        lines = []
-        for name, depth, samples in await asyncio.to_thread(_snapshot):
-            lines.append(f"**{name}**: {depth} dead job(s)")
-            for raw in samples:
+    @commands.command(name="persona", aliases=["personas"])
+    @_admin_or_owner_check()
+    async def persona(self, ctx, *args):
+        """Admin: inspect or update per-persona runtime configuration.
+        Usage: `persona` (list all), `persona show [name]`, `persona reload`,
+        `persona set <name> <field> <value>`.
+        Shows prompt version, voice, model, timeout, max spoken chars and
+        session mode. `persona set` applies an in-memory override only; it is
+        not written to disk and `persona reload` or a restart restores the
+        tracked personas.toml defaults."""
+        prefix = self._prefix(ctx)
+        tokens = []
+        for arg in args:
+            if arg is None:
+                continue
+            if isinstance(arg, (list, tuple)):
+                for item in arg:
+                    tokens.extend(str(item).split())
+            else:
+                tokens.extend(str(arg).split())
+        active = self._persona()
+        action = tokens[0].lower() if tokens else "list"
+
+        if action in ("list", "status", "", "personas"):
+            try:
+                blocks = [
+                    "\n".join(
+                        self._format_persona_lines(name, active=(name == active))
+                    )
+                    for name in personas.list_personas()
+                ]
+                text = "\n\n".join(blocks) or "No personas configured."
+            except (personas.PersonaConfigError, personas.PersonaNotFoundError) as error:
+                await ctx.send(f"Persona config error: {clip_text(error, 300)}")
+                return
+            for chunk in split_message(text):
+                await ctx.send(chunk)
+            return
+
+        if action in ("show", "get"):
+            if len(tokens) > 2:
+                await ctx.send(f"Usage: `{prefix}persona show [name]`")
+                return
+            target = tokens[1].lower() if len(tokens) == 2 else active
+            try:
+                lines = self._format_persona_lines(target, active=(target == active))
+            except (personas.PersonaConfigError, personas.PersonaNotFoundError) as error:
+                await ctx.send(f"Persona config error: {clip_text(error, 300)}")
+                return
+            await ctx.send("\n".join(lines))
+            return
+
+        if action == "reload":
+            if len(tokens) > 1:
+                await ctx.send(f"Usage: `{prefix}persona reload`")
+                return
+            try:
+                prompts.reload_prompts()
+                personas.reload_personas()
+                self._refresh_llm_config()
+                lines = ["Persona configuration and prompts reloaded."]
                 try:
-                    job = json.loads(raw)
-                except ValueError:
-                    lines.append(f"> `{str(raw)[:80]}`")
-                    continue
-                lines.append(
-                    f"> `{str(job.get('trace_id') or job.get('unique_id') or '?')[:12]}` "
-                    f"{job.get('stage', '')} "
-                    f"reason={job.get('dead_reason', '?')} "
-                    f"attempts={job.get('attempt', '?')}"
+                    prompt_name = personas.get_persona(active).prompt
+                    info = prompts.prompt_info(prompt_name)
+                    lines.append(
+                        f"Active prompt: `{clip_text(prompt_name, 64)}` v`{info.version}`"
+                    )
+                except (personas.PersonaConfigError, FileNotFoundError, ValueError):
+                    pass
+            except (personas.PersonaConfigError, personas.PersonaNotFoundError, OSError, ValueError) as error:
+                await ctx.send(f"Persona reload failed: {clip_text(error, 300)}")
+                return
+            await ctx.send("\n".join(lines))
+            return
+
+        if action == "set":
+            if len(tokens) < 4:
+                await ctx.send(
+                    f"Usage: `{prefix}persona set <name> <field> <value>`"
                 )
+                return
+            name = tokens[1]
+            field_name = tokens[2]
+            value = " ".join(tokens[3:])
+            try:
+                updated = personas.set_persona_field(name, field_name, value)
+                self._refresh_llm_config()
+            except (personas.PersonaConfigError, personas.PersonaNotFoundError) as error:
+                await ctx.send(f"Could not set persona: {clip_text(error, 300)}")
+                return
+            effective = self._persona_config_field(
+                updated, field_name.strip().lower()
+            )
+            shown = "unset" if effective is None else clip_text(effective, 100)
+            await ctx.send(
+                f"Set `{clip_text(updated.name, 32)}` `{clip_text(field_name, 32)}` "
+                f"to `{shown}` (in-memory only; not saved — `{prefix}persona reload` "
+                "or a restart restores personas.toml defaults)."
+            )
+            return
+
+        await ctx.send(
+            f"Unknown persona action `{clip_text(action, 32)}`. "
+            f"Usage: `{prefix}persona`, `{prefix}persona show [name]`, "
+            f"`{prefix}persona reload`, `{prefix}persona set <name> <field> <value>`."
+        )
+
+    @commands.command(name="about", aliases=["version"])
+    async def about(self, ctx):
+        """Show bot name, persona, prefix, version and runtime information."""
+        bot = self.bot
+        persona = self._persona()
+        version = (
+            os.getenv("BOT_VERSION")
+            or os.getenv("DORF_VERSION")
+            or os.getenv("VERSION")
+            or "0.1.0"
+        ).strip() or "0.1.0"
+        description = {
+            "derf": "Derf, the DORF dwarf bot.",
+            "nic": "Nic, the DORF companion bot.",
+        }.get(persona, "DORF Discord bot.")
+        lines = [
+            f"**{clip_text(getattr(bot, 'name', None) or 'bot', 80)}** — {description}",
+            f"Persona: `{persona}` | Prefix: `{self._prefix(ctx)}`",
+            f"Version: `{clip_text(version, 32)}`",
+            f"Python: `{platform.python_version()}` | "
+            f"discord.py: `{discord.__version__}`",
+            f"Uptime: {format_uptime(self._uptime_seconds())}",
+        ]
         await ctx.send("\n".join(lines))
 
     @commands.command()
     async def uptime(self, ctx):
         """Displays the bot's uptime."""
-        delta_uptime = discord.utils.utcnow() - self.bot.launch_time
-        hours, remainder = divmod(int(delta_uptime.total_seconds()), 3600)
-        minutes, seconds = divmod(remainder, 60)
-        await ctx.send(f"Uptime: {hours}h {minutes}m {seconds}s")
+        await ctx.send(f"Uptime: {format_uptime(self._uptime_seconds())}")
+
+    def _voice_state_text(self, voice):
+        if voice.get("connected"):
+            state = "connected"
+            if voice.get("channel_label"):
+                state += f" in {voice['channel_label']}"
+        else:
+            state = "not connected"
+        parts = [state]
+        if voice.get("listening") is not None:
+            parts.append("listening" if voice["listening"] else "not listening")
+        if voice.get("playing") is not None:
+            parts.append("playing" if voice["playing"] else "not playing")
+        if voice.get("capture_active"):
+            parts.append("capture active")
+        elif voice.get("captures_audio"):
+            parts.append("capture inactive")
+        else:
+            parts.append("capture disabled")
+        return ", ".join(parts)
 
     @commands.command()
     async def check_bots(self, ctx):
-        """Check the bots voicechat connectivity"""
-        if not ctx.author.voice or not ctx.author.voice.channel:
-            return await ctx.send("You must be in a voice channel first.")
-        bots = [m.name for m in ctx.author.voice.channel.members if m.bot]
-        await ctx.send(
-            f"Bots found: {', '.join(bots) if bots else 'No bots detected.'}"
+        """Show the configured/current voice room and each bot's connected,
+        listening, playing and capture status."""
+        voice = self._voice_status(ctx)
+        lines = [
+            "**Voice status**",
+            f"Configured room: {voice['room_label']}",
+        ]
+        if voice["channel"] is not None:
+            listeners = voice.get("listeners")
+            listener_text = (
+                f"{listeners} human listener(s)" if listeners is not None else "listeners n/a"
+            )
+            lines.append(
+                f"Configured channel: {voice['configured_channel_label']} ({listener_text})"
+            )
+        else:
+            lines.append(
+                f"Configured channel: {voice['configured_channel_label']} (not found)"
+            )
+        self_name = clip_text(
+            getattr(self.bot, "name", None)
+            or getattr(getattr(self.bot, "user", None), "name", None)
+            or "this bot",
+            40,
         )
+        lines.append(f"**{self_name}** (this bot): {self._voice_state_text(voice)}")
+
+        channel = voice["channel"]
+        members = getattr(channel, "members", None) if channel is not None else None
+        if members:
+            bot_members = [member for member in members if getattr(member, "bot", False)]
+            self_id = getattr(getattr(self.bot, "user", None), "id", None)
+            shown = 0
+            for member in bot_members:
+                if shown >= 10:
+                    lines.append("… more bots omitted")
+                    break
+                member_id = getattr(member, "id", None)
+                if self_id is not None and member_id == self_id:
+                    continue
+                name = clip_text(
+                    getattr(member, "display_name", None)
+                    or getattr(member, "name", None)
+                    or "bot",
+                    40,
+                )
+                member_voice = getattr(member, "voice", None)
+                member_channel = getattr(member_voice, "channel", None)
+                channel_name = getattr(member_channel, "name", None)
+                location = f"#{channel_name}" if channel_name else "voice"
+                lines.append(
+                    f"**{name}**: in {location} (state unavailable from this bot)"
+                )
+                shown += 1
+            if not bot_members:
+                lines.append("No bots found in the configured voice channel.")
+        else:
+            lines.append("No bots found in the configured voice channel.")
+        for chunk in split_message("\n".join(lines)):
+            await ctx.send(chunk)
+
+    async def _resolve_summarize_input(self, ctx, text):
+        if text is not None and str(text).strip():
+            return str(text).strip()
+        message = getattr(ctx, "message", None)
+        if message is None:
+            return None
+        referenced = getattr(message, "referenced_message", None)
+        if referenced is None:
+            reference = getattr(message, "reference", None)
+            reference_id = getattr(reference, "message_id", None) if reference else None
+            channel = getattr(ctx, "channel", None)
+            fetch_message = getattr(channel, "fetch_message", None)
+            if reference_id and callable(fetch_message):
+                try:
+                    referenced = await fetch_message(reference_id)
+                except Exception as error:
+                    logger.info(
+                        "summarize.reply_fetch_failed error=%s", type(error).__name__
+                    )
+                    return None
+        if referenced is None:
+            return None
+        content = getattr(referenced, "content", None)
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+        return None
+
+    @commands.command(name="summarize", aliases=["summary", "tldr"])
+    async def summarize(self, ctx, *, text: str = None):
+        """Summarize text, a replied-to message, or a URL.
+        Examples: `summarize <text>`, reply to a message with `summarize`,
+        or `summarize https://example.com/article`."""
+        prefix = self._prefix(ctx)
+        source = await self._resolve_summarize_input(ctx, text)
+        if not source:
+            await ctx.send(
+                "Nothing to summarize. Provide text, reply to a message, or give a URL. "
+                f"Usage: `{prefix}summarize <text|url>`"
+            )
+            return
+        candidate = source.strip()
+        if candidate.startswith("<") and candidate.endswith(">"):
+            candidate = candidate[1:-1].strip()
+        if _looks_like_url(candidate):
+            try:
+                fetched = await asyncio.wait_for(
+                    asyncio.to_thread(_fetch_readable_url, candidate),
+                    timeout=SUMMARIZE_FETCH_TIMEOUT_S,
+                )
+            except Exception as error:
+                logger.warning(
+                    "summarize.fetch_failed error=%s", type(error).__name__
+                )
+                await ctx.send("Could not fetch that URL. Check the link and try again.")
+                return
+            content = (fetched or "").strip()
+            if not content:
+                await ctx.send("Could not extract readable text from that URL.")
+                return
+        else:
+            content = candidate
+        if not content:
+            await ctx.send("There is no text to summarize.")
+            return
+        if len(content) > SUMMARIZE_MAX_CHARS:
+            await ctx.send(
+                f"That text is too long to summarize ({len(content)} characters; "
+                f"max {SUMMARIZE_MAX_CHARS}). Try a shorter excerpt or a link."
+            )
+            return
+        try:
+            summary = await lms.summarize(content, None)
+        except Exception as error:
+            logger.error(
+                "summarize.failed chars=%s error=%s",
+                len(content),
+                type(error).__name__,
+            )
+            await ctx.send(
+                "Summarization failed — LM Studio may be down or misconfigured."
+            )
+            return
+        if not isinstance(summary, str) or not summary.strip():
+            await ctx.send("I couldn't produce a summary for that.")
+            return
+        for chunk in split_message(summary.strip()):
+            await ctx.send(chunk)
+
+    @commands.command(name="errors", aliases=["logerrors"])
+    @commands.has_permissions(manage_messages=True)
+    async def errors(self, ctx, limit: int = 10):
+        """Admin: summarize recent ERROR/CRITICAL log events (metadata only).
+        Use `errors <1-20>` to bound the number of event groups shown."""
+        limit = max(1, min(int(limit or 10), 20))
+        digest = await asyncio.to_thread(recent_error_digest, max_groups=limit)
+        if not digest["total_lines"]:
+            await ctx.send("No recent ERROR/CRITICAL log events found.")
+            return
+        lines = [
+            f"**Recent errors** — {digest['total_lines']} matching log line(s), "
+            f"{len(digest['groups'])} event group(s)"
+        ]
+        for group in digest["groups"]:
+            last_seen = group.get("last_seen") or "?"
+            lines.append(
+                f"`{group['count']}x` **{group['event']}** "
+                f"({group['level']}, {group['logger']}, last {last_seen})"
+            )
+        lines.append("Only event tokens are shown; prompts and payloads are omitted.")
+        for chunk in split_message("\n".join(lines)):
+            await ctx.send(chunk)
 
     @commands.command()
     async def frieren(self, ctx):

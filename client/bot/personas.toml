@@ -1,0 +1,46 @@
+# Default per-persona runtime configuration for the DORF bots.
+# Override this file path with DORF_PERSONA_CONFIG, or override individual
+# values with DORF_PERSONA_<NAME>_<FIELD> (e.g. DORF_PERSONA_DERF_MODEL).
+# An override config file is layered on top of these defaults.
+#
+# Fields:
+#   prompt            tracked prompt name under bot/prompts/<name>.txt
+#   voice             TTS voice id
+#   model             LM Studio model key ("" = server default model)
+#   timeout_s         per-persona LLM timeout in seconds
+#   max_spoken_chars  response/spoken text limit in characters
+#   session_mode      auto | stateless | persistent
+#   workspace         optional LM Studio workspace/label shown in admin output
+#   label             optional display label
+#   generation        optional [personas.<name>.generation] table with
+#                     temperature (0.0-2.0) and max_tokens (>0)
+
+[personas.derf]
+prompt = "derf"
+voice = "am_adam"
+model = ""
+timeout_s = 120.0
+max_spoken_chars = 2000
+session_mode = "auto"
+workspace = ""
+label = "Derf"
+
+[personas.nic]
+prompt = "nic"
+voice = "af_nicole"
+model = ""
+timeout_s = 120.0
+max_spoken_chars = 2000
+session_mode = "auto"
+workspace = ""
+label = "Nic"
+
+[personas.summarizer]
+prompt = "summarizer"
+voice = "am_adam"
+model = ""
+timeout_s = 120.0
+max_spoken_chars = 2000
+session_mode = "stateless"
+workspace = ""
+label = "Summarizer"

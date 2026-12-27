@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, call
 import pytest
 from discord.ext import commands
 
-from bot import config, insulter, news, scheduled_base
+from bot import config, insulter, news, preferences, scheduled_base
 
 
 @pytest.fixture
@@ -15,6 +15,7 @@ def schedules(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "GUILD_ID", "1")
     monkeypatch.setattr(config, "CHAT_CHANNEL_ID", 11)
     monkeypatch.setattr(news, "NEWS_DB", tmp_path / "news.db")
+    monkeypatch.setattr(preferences, "PREFERENCES_DB", tmp_path / "preferences.db")
     monkeypatch.setattr(insulter, "INSULT_DB", tmp_path / "insult.db")
     monkeypatch.setattr(scheduled_base.tasks.Loop, "start", Mock())
     monkeypatch.setattr(news, "search_source", AsyncMock(return_value=[]))

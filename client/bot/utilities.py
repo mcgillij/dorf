@@ -5,10 +5,10 @@ from random import choice
 import asyncio
 import logging
 
-from bot import history, lms
+from bot import config, history, lms, personas
 from bot.constants import FILTERED_KEYWORDS
 from bot.lms import LLMRequestError
-from bot.prompts import load_prompt
+from bot.prompts import load_prompt, prompt_info
 from bot.redis_client import redis_client
 
 _RETRY_BACKOFF_S = 0.5
@@ -152,18 +152,99 @@ class LLMClient:
         if not isinstance(persona, str) or not persona.strip():
             raise ValueError("persona must be a non-empty string")
         self.persona = persona
-        if prompt is None:
-            self._system_prompt = load_prompt(persona)
+        if prompt is not None and (not isinstance(prompt, str) or not prompt.strip()):
+            raise ValueError("prompt must be a non-empty string")
+        self._prompt_override = prompt
+        self.refresh_config()
+
+    def _current_config(self):
+        try:
+            return personas.get_persona(self.persona)
+        except personas.PersonaNotFoundError:
+            return None
+
+    def _load_system_prompt(self, persona_config) -> str:
+        if self._prompt_override is not None:
+            return self._prompt_override
+        prompt_name = persona_config.prompt if persona_config else self.persona
+        return load_prompt(prompt_name)
+
+    def refresh_config(self):
+        """Re-read persona config/prompt after a reload or admin override."""
+        persona_config = self._current_config()
+        self.config = persona_config
+        self.prompt_name = persona_config.prompt if persona_config else self.persona
+        self.model = persona_config.model if persona_config else None
+        self.model_key = self.model
+        self.voice = persona_config.voice if persona_config else None
+        self.timeout_s = (
+            persona_config.timeout_s
+            if persona_config
+            else float(config.LLM_TIMEOUT_S)
+        )
+        self.max_spoken_chars = (
+            persona_config.max_spoken_chars if persona_config else None
+        )
+        self.session_mode = persona_config.session_mode if persona_config else "auto"
+        self.workspace = persona_config.workspace if persona_config else None
+        self.label = persona_config.label if persona_config else ""
+        self.generation = (
+            persona_config.generation
+            if persona_config
+            else personas.GenerationOptions()
+        )
+        self.temperature = self.generation.temperature
+        self.max_tokens = self.generation.max_tokens
+        self._system_prompt = self._load_system_prompt(persona_config)
+        if self._prompt_override is None:
+            self.prompt_version = prompt_info(self.prompt_name).version
         else:
-            if not isinstance(prompt, str) or not prompt.strip():
-                raise ValueError("prompt must be a non-empty string")
-            self._system_prompt = prompt
+            self.prompt_version = None
+        return self.config
+
+    def _request_kwargs(self, persona_config) -> dict:
+        if persona_config is None:
+            timeout_s = float(config.LLM_TIMEOUT_S)
+            model_key = None
+            lm_config = None
+        else:
+            timeout_s = persona_config.timeout_s
+            model_key = persona_config.model
+            lm_config = persona_config.generation.as_lmstudio_config()
+        kwargs: dict = {"timeout": timeout_s}
+        if model_key:
+            kwargs["model_key"] = model_key
+        if lm_config:
+            kwargs["config"] = lm_config
+        return kwargs
+
+    @staticmethod
+    def _truncate_response(response: str, max_chars: int | None) -> str:
+        if not max_chars or len(response) <= max_chars:
+            return response
+        truncated = response[:max_chars].rstrip()
+        return truncated or response[:max_chars]
 
     async def get_summarizer_response(self, message: str) -> str:
         try:
-            chat = lms.Chat(load_prompt("summarizer"))
+            try:
+                summarizer_config = personas.get_persona("summarizer")
+            except personas.PersonaNotFoundError:
+                summarizer_config = None
+            prompt_name = (
+                summarizer_config.prompt if summarizer_config else "summarizer"
+            )
+            chat = lms.Chat(load_prompt(prompt_name))
             chat.add_user_message(message)
-            return await lms.respond_chat(chat)
+            raw = await lms.respond_chat(
+                chat, **self._request_kwargs(summarizer_config)
+            )
+            if not isinstance(raw, str):
+                raw = str(raw or "")
+            max_chars = (
+                summarizer_config.max_spoken_chars if summarizer_config else None
+            )
+            return self._truncate_response(raw, max_chars)
         except Exception as e:
             logger.error("summarizer.failed error=%s", type(e).__name__)
             return ""
@@ -185,7 +266,9 @@ class LLMClient:
         Retries once, then raises LLMRequestError so callers can requeue/dead-
         letter the request instead of speaking an error message aloud.
         """
-        use_history = bool(conversation_id)
+        persona_config = self._current_config()
+        session_mode = persona_config.session_mode if persona_config else "auto"
+        use_history = bool(conversation_id) and session_mode != "stateless"
         if use_history and turn_id:
             try:
                 recorded = await asyncio.to_thread(
@@ -200,7 +283,9 @@ class LLMClient:
             if recorded:
                 return recorded
 
-        chat = lms.Chat(self._system_prompt)
+        system_prompt = self._load_system_prompt(persona_config)
+        self._system_prompt = system_prompt
+        chat = lms.Chat(system_prompt)
 
         if use_history:
             try:
@@ -224,12 +309,14 @@ class LLMClient:
         attempts = 2
         last_error: LLMRequestError | None = None
         response = ""
+        max_chars = persona_config.max_spoken_chars if persona_config else None
+        request_kwargs = self._request_kwargs(persona_config)
         for attempt in range(1, attempts + 1):
             try:
-                raw = await lms.respond_chat(chat)
+                raw = await lms.respond_chat(chat, **request_kwargs)
                 if not isinstance(raw, str) or not raw.strip():
                     raise LLMRequestError("empty response")
-                response = raw
+                response = self._truncate_response(raw, max_chars)
                 break
             except lms.LLMConfigError:
                 raise

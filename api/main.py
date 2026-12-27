@@ -1,14 +1,18 @@
 import asyncio
 import json
+import logging
 import os
 import re
 import time
 import uuid
 import wave
+from datetime import datetime, timezone
 from hashlib import sha256
 from http import HTTPStatus
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urljoin
+from urllib.request import urlopen
 
 import redis
 from redis.backoff import NoBackoff
@@ -22,10 +26,15 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, f
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
+from contract import CONTRACT
+from log_config import request_id_context, setup_logging
+
 # Load the api/.env that lives next to this file so the service is not
 # CWD-sensitive (running `uvicorn main:app` from the repo root previously
 # loaded the root .env and missed REDIS_* entirely).
 load_dotenv(Path(__file__).resolve().parent / ".env")
+setup_logging()
+logger = logging.getLogger("dorf.api")
 
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
@@ -37,19 +46,37 @@ REDIS_DB = int(os.getenv("REDIS_DB", "0"))
 DORF_API_TOKEN = os.getenv("DORF_API_TOKEN") or None
 DORF_TAILSCALE_LOGIN = os.getenv("DORF_TAILSCALE_LOGIN", "").strip()
 
-RESPONSE_QUEUE = "response_queue"
-PET_CHECK_QUEUE = "pet_check_queue"
-# Keep in sync with bot.tools.pet_cards.CHECKS. These requests do not need
-# a model and should never wait behind generation.
-PET_CHECKS = {"gpu load", "service health"}
-RESPONSE_KEY_PREFIX = "response"
-PET_RESPONSE_KEY_PREFIX = "pet_response"
-_SUBMISSION_TTL_S = 3600
-_QUEUE_LIMIT = 8  # Keep response_queue in sync with client/bot/processing.py.
-_MAX_PROMPT_CHARS = 4000
-_MAX_QUERY_BODY_BYTES = 128 * 1024
-_IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9_-]{1,128}")
-_QUEUE_IDEMPOTENT_QUERY = """
+_QUEUES = CONTRACT["queues"]
+_KEY_PREFIXES = CONTRACT["key_prefixes"]
+_KEYS = CONTRACT["keys"]
+_PATTERNS = CONTRACT["patterns"]
+_LIMITS = CONTRACT["limits"]
+_QUEUE_LIMITS = CONTRACT["queue_limits"]
+_HEALTH_CONFIG = CONTRACT["health"]
+
+RESPONSE_QUEUE = _QUEUES["response"]
+PET_CHECK_QUEUE = _QUEUES["pet_check"]
+PET_TTS_QUEUE = _QUEUES["pet_tts"]
+# These requests do not need a model and should never wait behind generation.
+PET_CHECKS = {check["id"] for check in CONTRACT["pet_checks"]}
+RESPONSE_KEY_PREFIX = _KEY_PREFIXES["response"]
+PET_RESPONSE_KEY_PREFIX = _KEY_PREFIXES["pet_response"]
+PET_RESULT_KEY_PREFIX = _KEY_PREFIXES["pet_result"]
+PET_STAGE_KEY_PREFIX = _KEY_PREFIXES["pet_stage"]
+PET_TTS_KEY_PREFIX = _KEY_PREFIXES["pet_tts"]
+PET_SUBMISSION_KEY_PREFIX = _KEY_PREFIXES["pet_submission"]
+PET_TTS_REQUESTED_KEY_PREFIX = _KEY_PREFIXES["pet_tts_requested"]
+WORKER_READY_KEY_PREFIX = _KEY_PREFIXES["worker_ready"]
+_SUBMISSION_TTL_S = _LIMITS["submission_ttl_s"]
+_QUEUE_LIMIT = _LIMITS["queue_limit"]
+_MAX_PROMPT_CHARS = _LIMITS["prompt_max_chars"]
+_MAX_QUERY_BODY_BYTES = _LIMITS["query_body_max_bytes"]
+_PET_TTS_TTL_S = _LIMITS["pet_tts_ttl_s"]
+_PET_TTS_RETRY_COOLDOWN_S = _LIMITS["pet_tts_retry_cooldown_s"]
+_RESPONSE_JOB_DEADLINE_S = _LIMITS["response_job_deadline_s"]
+_WORKER_READY_TTL_S = _LIMITS["worker_ready_ttl_s"]
+_IDEMPOTENCY_KEY = re.compile(_PATTERNS["idempotency_key"])
+_QUEUE_IDEMPOTENT_QUERY = f"""
 local previous = ARGV[1] ~= '' and redis.call('GET', KEYS[1])
 if previous then
     local digest = string.sub(previous, 1, 64)
@@ -58,7 +85,7 @@ if previous then
     -- Older requests store the old digest without their client mode. Only
     -- mobile submissions atomically wrote a stage key with the same TTL.
     if digest == ARGV[5] then
-        local mobile = redis.call('EXISTS', 'pet_stage:' .. id, 'pet_result:' .. id) > 0
+        local mobile = redis.call('EXISTS', '{PET_STAGE_KEY_PREFIX}:' .. id, '{PET_RESULT_KEY_PREFIX}:' .. id) > 0
         if mobile == (KEYS[3] ~= '') then return id end
     end
     return ''
@@ -70,10 +97,12 @@ redis.call('LPUSH', KEYS[2], ARGV[2])
 if ARGV[1] ~= '' then redis.call('SET', KEYS[1], ARGV[1] .. ARGV[3], 'EX', ARGV[4]) end
 return ARGV[3]
 """
-AVATAR_STATE_KEY = "avatar_state"
+AVATAR_STATE_KEY = _KEYS["avatar_state"]
 # How long fetch_response waits for the bot's LLM answer. Env-tunable so
 # contract tests can shrink it.
-RESPONSE_MAX_WAIT_S = float(os.getenv("RESPONSE_MAX_WAIT_S", "125"))
+RESPONSE_MAX_WAIT_S = float(
+    os.getenv("RESPONSE_MAX_WAIT_S", str(_LIMITS["api_response_max_wait_s"]))
+)
 
 redis_client = redis.Redis(
     host=REDIS_HOST,
@@ -86,10 +115,64 @@ redis_client = redis.Redis(
     socket_connect_timeout=2,
 )
 
-_MAX_FOLLOWUP_QUESTION_CHARS = 1000
-_MAX_FOLLOWUP_ANSWER_CHARS = 4000
-_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
-_ID_PATTERN = r"^[A-Za-z0-9_-]{1,128}$"
+_MAX_FOLLOWUP_QUESTION_CHARS = _LIMITS["followup_question_max_chars"]
+_MAX_FOLLOWUP_ANSWER_CHARS = _LIMITS["followup_answer_max_chars"]
+_REQUEST_ID = re.compile(_PATTERNS["request_id"])
+_ID_PATTERN = f"^{_PATTERNS['id']}$"
+
+_PROCESS_START_MONOTONIC = time.monotonic()
+_DETECTED_GIT_SHA = None
+
+
+def _detect_git_sha() -> str | None:
+    """Best-effort read of the checkout HEAD without spawning git."""
+    repo_root = Path(__file__).resolve().parent.parent
+    marker = repo_root / ".git"
+    try:
+        if marker.is_file():
+            # Worktree/submodule pointer: "gitdir: <path>".
+            line = marker.read_text(encoding="utf-8").strip()
+            if not line.startswith("gitdir:"):
+                return None
+            git_dir = (repo_root / line.split(":", 1)[1].strip()).resolve()
+        elif marker.is_dir():
+            git_dir = marker
+        else:
+            return None
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        if not head.startswith("ref:"):
+            return head[:40] or None
+        ref = head.split(":", 1)[1].strip()
+        ref_file = git_dir / ref
+        if ref_file.is_file():
+            return ref_file.read_text(encoding="utf-8").strip()[:40] or None
+        packed = git_dir / "packed-refs"
+        if packed.is_file():
+            for line in packed.read_text(encoding="utf-8").splitlines():
+                if line and not line.startswith(("#", "^")):
+                    sha, name = line.split(" ", 1)
+                    if name.strip() == ref:
+                        return sha[:40] or None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+_DETECTED_GIT_SHA = _detect_git_sha()
+
+
+def _runtime_version() -> str:
+    return (
+        os.getenv("DORF_API_VERSION")
+        or os.getenv("DORF_VERSION")
+        or os.getenv("API_VERSION")
+        or os.getenv("APP_VERSION")
+        or app.version
+    )
+
+
+def _runtime_git_sha() -> str | None:
+    return os.getenv("GIT_SHA") or os.getenv("DORF_GIT_SHA") or _DETECTED_GIT_SHA
 
 
 class FollowUpContext(BaseModel):
@@ -217,11 +300,98 @@ class PetStatusResponse(BaseModel):
     status: str
 
 
+class ComponentHealth(BaseModel):
+    """Common availability fields shared by every health component."""
+
+    model_config = ConfigDict(extra="allow")
+
+    status: str
+    ok: bool | None = None
+    detail: str | None = None
+
+
+class RedisComponent(ComponentHealth):
+    latency_ms: float | None = None
+
+
+class WorkerState(BaseModel):
+    ready: bool
+    ttl_seconds: int | None = None
+    age_seconds: float | None = None
+
+
+class WorkersComponent(ComponentHealth):
+    queues: dict[str, WorkerState] = Field(default_factory=dict)
+
+
+class QueueState(BaseModel):
+    depth: int
+    limit: int | None = None
+
+
+class QueuesComponent(ComponentHealth):
+    items: dict[str, QueueState] = Field(default_factory=dict)
+
+
+class DeadLettersComponent(ComponentHealth):
+    counts: dict[str, int] = Field(default_factory=dict)
+    total: int = 0
+
+
+class TtsProviderState(BaseModel):
+    ready: bool | None = None
+    status: str
+    error: str | None = None
+    ttl_seconds: int | None = None
+
+
+class TtsComponent(ComponentHealth):
+    providers: dict[str, TtsProviderState] = Field(default_factory=dict)
+
+
+class WhisperComponent(ComponentHealth):
+    url: str | None = None
+    latency_ms: float | None = None
+
+
+class DiscordBotState(BaseModel):
+    present: bool
+    ttl_seconds: int | None = None
+    age_seconds: float | None = None
+
+
+class DiscordComponent(ComponentHealth):
+    bots: dict[str, DiscordBotState] = Field(default_factory=dict)
+
+
+class ModelComponent(ComponentHealth):
+    url: str | None = None
+    latency_ms: float | None = None
+
+
+class HealthComponents(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    redis: RedisComponent
+    workers: WorkersComponent
+    queues: QueuesComponent
+    dead_letters: DeadLettersComponent
+    tts: TtsComponent
+    whisper_http: WhisperComponent
+    discord: DiscordComponent
+    model: ModelComponent
+
+
 class HealthResponse(BaseModel):
-    """API and Redis health."""
+    """API, dependency, worker, and queue health."""
 
     status: str
     redis: bool
+    version: str
+    git_sha: str | None = None
+    uptime_seconds: float
+    timestamp: str
+    components: HealthComponents
 
 
 class AvatarStateResponse(BaseModel):
@@ -306,7 +476,7 @@ app = FastAPI(
         {"name": "mobile", "description": "Mobile request status and speech scheduling."},
         {"name": "tts", "description": "Synthesized speech download."},
         {"name": "avatar", "description": "Godot avatar state."},
-        {"name": "health", "description": "Service and Redis health."},
+        {"name": "health", "description": "Service, worker, queue, and dependency health."},
     ],
 )
 
@@ -316,9 +486,30 @@ async def request_id_middleware(request: Request, call_next):
     supplied = request.headers.get("x-request-id")
     request_id = supplied if supplied and _REQUEST_ID.fullmatch(supplied) else uuid.uuid4().hex
     request.state.request_id = request_id
-    response = await call_next(request)
-    response.headers["X-Request-ID"] = request_id
-    return response
+    started = time.perf_counter()
+    path = request.url.path
+    level = logging.DEBUG if path in ("/api/health", "/api/status") else logging.INFO
+    with request_id_context(request_id):
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.exception(
+                "http.request_failed method=%s path=%s elapsed_ms=%.1f",
+                request.method, path, (time.perf_counter() - started) * 1000,
+                extra={"request_id": request_id},
+            )
+            raise
+        response.headers["X-Request-ID"] = request_id
+        logger.log(
+            level,
+            "http.request method=%s path=%s status=%s elapsed_ms=%.1f",
+            request.method,
+            path,
+            response.status_code,
+            (time.perf_counter() - started) * 1000,
+            extra={"request_id": request_id},
+        )
+        return response
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -393,18 +584,454 @@ async def avatar_state() -> AvatarStateResponse:
     return {"state": state if state else "idle"}
 
 
+_HEALTH_HTTP_TIMEOUT_S = 0.75
+_HEALTH_REDIS_TIMEOUT_S = 1.5
+
+
+def _unavailable_redis_components(detail: str) -> dict:
+    return {
+        "redis": {
+            "status": "unavailable",
+            "ok": False,
+            "latency_ms": None,
+            "detail": detail,
+        },
+        "workers": {
+            "status": "unavailable",
+            "ok": False,
+            "detail": detail,
+            "queues": {},
+        },
+        "queues": {
+            "status": "unavailable",
+            "ok": False,
+            "detail": detail,
+            "items": {},
+        },
+        "dead_letters": {
+            "status": "unavailable",
+            "ok": False,
+            "detail": detail,
+            "counts": {},
+            "total": 0,
+        },
+        "tts": {
+            "status": "unavailable",
+            "ok": False,
+            "detail": detail,
+            "providers": {},
+        },
+        "discord": {
+            "status": "unavailable",
+            "ok": False,
+            "detail": detail,
+            "bots": {},
+        },
+    }
+
+
+def _unavailable_group(name: str, detail: str) -> dict:
+    if name == "workers":
+        return {"status": "unavailable", "ok": False, "detail": detail, "queues": {}}
+    if name == "queues":
+        return {"status": "unavailable", "ok": False, "detail": detail, "items": {}}
+    if name == "dead_letters":
+        return {"status": "unavailable", "ok": False, "detail": detail, "counts": {}, "total": 0}
+    if name == "tts":
+        return {"status": "unavailable", "ok": False, "detail": detail, "providers": {}}
+    if name == "discord":
+        return {"status": "unavailable", "ok": False, "detail": detail, "bots": {}}
+    raise ValueError(f"Unknown health group: {name}")
+
+
+def _collect_worker_health() -> dict:
+    states = {}
+    for queue in _HEALTH_CONFIG["worker_queues"]:
+        key = f"{WORKER_READY_KEY_PREFIX}:{queue}"
+        ttl = redis_client.ttl(key)
+        if ttl == -2:
+            states[queue] = {"ready": False, "ttl_seconds": None, "age_seconds": None}
+            continue
+        ttl_seconds = ttl if ttl > 0 else None
+        age = round(max(0.0, _WORKER_READY_TTL_S - ttl), 3) if ttl >= 0 else None
+        states[queue] = {"ready": True, "ttl_seconds": ttl_seconds, "age_seconds": age}
+    missing = [
+        queue
+        for queue in _HEALTH_CONFIG["required_workers"]
+        if not states.get(queue, {}).get("ready")
+    ]
+    ok = not missing
+    detail = f"Missing worker heartbeat: {', '.join(missing)}" if missing else None
+    return {
+        "status": "ok" if ok else "degraded",
+        "ok": ok,
+        "detail": detail,
+        "queues": states,
+    }
+
+
+def _collect_queue_health() -> dict:
+    items = {}
+    for queue in _HEALTH_CONFIG["queues"]:
+        items[queue] = {
+            "depth": int(redis_client.llen(queue)),
+            "limit": _QUEUE_LIMITS.get(queue),
+        }
+    full = [
+        queue
+        for queue, state in items.items()
+        if state["limit"] is not None and state["depth"] >= state["limit"]
+    ]
+    ok = not full
+    detail = f"Queue full: {', '.join(full)}" if full else None
+    return {
+        "status": "ok" if ok else "degraded",
+        "ok": ok,
+        "detail": detail,
+        "items": items,
+    }
+
+
+def _collect_dead_letter_health() -> dict:
+    counts = {
+        queue: int(redis_client.llen(queue))
+        for queue in _HEALTH_CONFIG["dead_letter_queues"]
+    }
+    total = sum(counts.values())
+    ok = total == 0
+    detail = f"{total} dead-letter item(s)" if total else None
+    return {
+        "status": "ok" if ok else "degraded",
+        "ok": ok,
+        "detail": detail,
+        "counts": counts,
+        "total": total,
+    }
+
+
+def _scan_prefixed_suffixes(prefix: str) -> list[str]:
+    """Discover optional readiness keys such as tts_ready:<provider>."""
+    marker = f"{prefix}:"
+    suffixes = []
+    try:
+        for key in redis_client.scan_iter(match=f"{marker}*", count=100):
+            if isinstance(key, bytes):
+                key = key.decode("utf-8", "replace")
+            if isinstance(key, str) and key.startswith(marker):
+                suffix = key[len(marker):]
+                if suffix:
+                    suffixes.append(suffix)
+    except Exception:
+        return []
+    return suffixes
+
+
+def _decode_marker(value: object) -> dict:
+    if not isinstance(value, str):
+        return {}
+    try:
+        decoded = json.loads(value)
+    except ValueError:
+        return {}
+    return decoded if isinstance(decoded, dict) else {}
+
+
+def _marker_time(marker: dict, field: str) -> float | None:
+    value = marker.get(field)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _collect_tts_health() -> dict:
+    providers = set(_HEALTH_CONFIG["tts_providers"])
+    configured = (os.getenv("TTS_PROVIDER") or "").strip()
+    if configured:
+        providers.add(configured)
+    for prefix_name in ("tts_ready", "tts_error"):
+        providers.update(_scan_prefixed_suffixes(_KEY_PREFIXES[prefix_name]))
+    states = {}
+    for provider in sorted(providers):
+        ready_key = f"{_KEY_PREFIXES['tts_ready']}:{provider}"
+        error_key = f"{_KEY_PREFIXES['tts_error']}:{provider}"
+        ready_value = redis_client.get(ready_key)
+        error_value = redis_client.get(error_key)
+        ready_marker = _decode_marker(ready_value)
+        error_marker = _decode_marker(error_value)
+        ready_time = _marker_time(ready_marker, "warmed_at")
+        error_time = _marker_time(error_marker, "time")
+        # A ready heartbeat is short-lived; prefer it over an older error
+        # marker left over until its longer TTL expires.
+        prefer_error = error_value is not None and (
+            ready_value is None
+            or error_time is None
+            or ready_time is None
+            or error_time >= ready_time
+        )
+        if prefer_error:
+            ttl = redis_client.ttl(error_key)
+            error_text = (
+                error_marker.get("message")
+                or error_marker.get("error_type")
+                or str(error_value)
+            )
+            states[provider] = {
+                "ready": False,
+                "status": "error",
+                "error": str(error_text),
+                "ttl_seconds": ttl if ttl > 0 else None,
+            }
+        elif ready_value is not None:
+            ttl = redis_client.ttl(ready_key)
+            states[provider] = {
+                "ready": True,
+                "status": "ok",
+                "error": None,
+                "ttl_seconds": ttl if ttl > 0 else None,
+            }
+        else:
+            states[provider] = {
+                "ready": None,
+                "status": "unknown",
+                "error": None,
+                "ttl_seconds": None,
+            }
+    failed = [name for name, state in states.items() if state["status"] == "error"]
+    ready = [name for name, state in states.items() if state["status"] == "ok"]
+    if failed:
+        return {
+            "status": "degraded",
+            "ok": False,
+            "detail": f"TTS provider error: {', '.join(failed)}",
+            "providers": states,
+        }
+    if ready:
+        return {
+            "status": "ok",
+            "ok": True,
+            "detail": None,
+            "providers": states,
+        }
+    return {
+        "status": "unknown",
+        "ok": None,
+        "detail": "No TTS readiness keys reported",
+        "providers": states,
+    }
+
+
+def _collect_discord_health() -> dict:
+    bots = {}
+    names = set(_HEALTH_CONFIG["discord_bots"])
+    names.update(_scan_prefixed_suffixes(_KEY_PREFIXES["discord_heartbeat"]))
+    for bot in sorted(names):
+        key = f"{_KEY_PREFIXES['discord_heartbeat']}:{bot}"
+        value = redis_client.get(key)
+        present = value is not None
+        ttl = redis_client.ttl(key) if present else -2
+        age = None
+        if present:
+            try:
+                timestamp = float(value)
+            except (TypeError, ValueError):
+                timestamp = None
+            if timestamp is not None and timestamp > 1_000_000_000:
+                age = round(max(0.0, time.time() - timestamp), 3)
+        bots[bot] = {
+            "present": present,
+            "ttl_seconds": ttl if present and ttl > 0 else None,
+            "age_seconds": age,
+        }
+    present = [name for name, state in bots.items() if state["present"]]
+    if not present:
+        return {
+            "status": "unknown",
+            "ok": None,
+            "detail": "No Discord heartbeat keys reported",
+            "bots": bots,
+        }
+    missing = [name for name in bots if name not in present]
+    detail = f"No heartbeat from: {', '.join(missing)}" if missing else None
+    return {
+        "status": "ok",
+        "ok": True,
+        "detail": detail,
+        "bots": bots,
+    }
+
+
+def _read_redis_health() -> dict:
+    started = time.perf_counter()
+    try:
+        redis_client.ping()
+    except Exception as exc:
+        return {
+            "redis_ok": False,
+            "components": _unavailable_redis_components(type(exc).__name__),
+        }
+    latency_ms = round((time.perf_counter() - started) * 1000, 3)
+    components = {
+        "redis": {
+            "status": "ok",
+            "ok": True,
+            "latency_ms": latency_ms,
+            "detail": None,
+        }
+    }
+    for name, collector in (
+        ("workers", _collect_worker_health),
+        ("queues", _collect_queue_health),
+        ("dead_letters", _collect_dead_letter_health),
+        ("tts", _collect_tts_health),
+        ("discord", _collect_discord_health),
+    ):
+        try:
+            components[name] = collector()
+        except Exception as exc:
+            components[name] = _unavailable_group(name, type(exc).__name__)
+    return {"redis_ok": True, "components": components}
+
+
+async def _redis_health_snapshot() -> dict:
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_read_redis_health),
+            timeout=_HEALTH_REDIS_TIMEOUT_S,
+        )
+    except Exception as exc:
+        return {
+            "redis_ok": False,
+            "components": _unavailable_redis_components(type(exc).__name__),
+        }
+
+
+def _probe_http(url: str, timeout: float = _HEALTH_HTTP_TIMEOUT_S) -> tuple[bool, str | None, float]:
+    started = time.perf_counter()
+    try:
+        with urlopen(url, timeout=timeout) as response:
+            status_code = getattr(response, "status", 200)
+            ok = 200 <= int(status_code) < 300
+            detail = None if ok else f"HTTP {status_code}"
+    except Exception as exc:
+        ok, detail = False, type(exc).__name__
+    return ok, detail, round((time.perf_counter() - started) * 1000, 3)
+
+
+async def _bounded_http_probe(url: str) -> tuple[bool, str | None, float | None]:
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_probe_http, url),
+            timeout=_HEALTH_HTTP_TIMEOUT_S + 0.75,
+        )
+    except Exception as exc:
+        return False, type(exc).__name__, None
+
+
+async def _whisper_http_health() -> dict:
+    raw = (os.getenv("WHISPER_URL") or "").strip()
+    if not raw:
+        return {
+            "status": "unconfigured",
+            "ok": None,
+            "url": None,
+            "latency_ms": None,
+            "detail": "WHISPER_URL is not set",
+        }
+    try:
+        target = urljoin(raw, ".")
+    except ValueError:
+        target = raw
+    ok, detail, latency_ms = await _bounded_http_probe(target)
+    return {
+        "status": "ok" if ok else "unavailable",
+        "ok": ok,
+        "url": raw,
+        "latency_ms": latency_ms,
+        "detail": detail,
+    }
+
+
+async def _model_health() -> dict:
+    raw = (
+        os.getenv("LMSTUDIO_URL")
+        or os.getenv("LM_STUDIO_URL")
+        or os.getenv("LMSTUDIO_HOST")
+        or os.getenv("LLM_HOST")
+        or ""
+    ).strip()
+    if not raw:
+        return {
+            "status": "unconfigured",
+            "ok": None,
+            "url": None,
+            "latency_ms": None,
+            "detail": "Model endpoint is not configured",
+        }
+    target = raw if raw.startswith(("http://", "https://")) else f"http://{raw}"
+    trimmed = target.rstrip("/")
+    if trimmed.endswith("/v1"):
+        target = f"{trimmed}/models"
+    elif not trimmed.endswith("/v1/models"):
+        target = f"{trimmed}/v1/models"
+    else:
+        target = trimmed
+    ok, detail, latency_ms = await _bounded_http_probe(target)
+    return {
+        "status": "ok" if ok else "unavailable",
+        "ok": ok,
+        "url": raw,
+        "latency_ms": latency_ms,
+        "detail": detail,
+    }
+
+
+async def _collect_health() -> dict:
+    redis_snapshot, whisper_http, model = await asyncio.gather(
+        _redis_health_snapshot(),
+        _whisper_http_health(),
+        _model_health(),
+    )
+    components = {
+        **redis_snapshot["components"],
+        "whisper_http": whisper_http,
+        "model": model,
+    }
+    degraded = not redis_snapshot["redis_ok"] or any(
+        component.get("ok") is False
+        for name, component in components.items()
+        if name != "redis"
+    )
+    return {
+        "status": "degraded" if degraded else "ok",
+        "redis": redis_snapshot["redis_ok"],
+        "version": _runtime_version(),
+        "git_sha": _runtime_git_sha(),
+        "uptime_seconds": round(time.monotonic() - _PROCESS_START_MONOTONIC, 3),
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "components": components,
+    }
+
+
 @app.get(
     "/api/health",
     tags=["health"],
-    summary="Check API and Redis health",
+    summary="Check API, workers, queues, and dependency health",
+    response_model=HealthResponse,
+)
+@app.get(
+    "/api/status",
+    tags=["health"],
+    summary="Check API, workers, queues, and dependency health",
     response_model=HealthResponse,
 )
 async def health() -> HealthResponse:
-    try:
-        redis_ok = bool(await asyncio.to_thread(redis_client.ping))
-    except Exception:
-        redis_ok = False
-    return {"status": "ok", "redis": redis_ok}
+    """Deep health payload.
+
+    ``status`` and ``redis`` are kept for existing readiness probes. The
+    ``components`` map reports Redis, worker heartbeats, queue depths, dead
+    letters, TTS, Whisper HTTP, Discord heartbeats, and model availability.
+    """
+    return await _collect_health()
 
 
 def require_mobile_configuration() -> None:
@@ -426,7 +1053,11 @@ async def require_mobile_access(_: bool = Depends(require_pet_access)) -> None:
 async def pet_status(_: None = Depends(require_mobile_access)) -> PetStatusResponse:
     """Check mobile credentials and queue readiness without submitting work."""
     try:
-        active = await asyncio.to_thread(redis_client.exists, f"worker_ready:{RESPONSE_QUEUE}", f"worker_ready:{PET_CHECK_QUEUE}")
+        active = await asyncio.to_thread(
+            redis_client.exists,
+            f"{WORKER_READY_KEY_PREFIX}:{RESPONSE_QUEUE}",
+            f"{WORKER_READY_KEY_PREFIX}:{PET_CHECK_QUEUE}",
+        )
     except redis.exceptions.RedisError as exc:
         raise HTTPException(status_code=503, detail="The request queue is unavailable") from exc
     if active != 2:
@@ -495,7 +1126,7 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
     if validated.session_id is not None:
         task["session_id"] = validated.session_id
     queued = time.time()
-    task.update(queued_at=queued, deadline=queued + 120)
+    task.update(queued_at=queued, deadline=queued + _RESPONSE_JOB_DEADLINE_S)
     queue = PET_CHECK_QUEUE if mobile and not context and text.strip().casefold() in PET_CHECKS else RESPONSE_QUEUE
     payload = json.dumps(task)
     identity = [text, task["context"]] if context is not None else text
@@ -513,8 +1144,9 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
     try:
         unique_id = await asyncio.to_thread(
             redis_client.eval, _QUEUE_IDEMPOTENT_QUERY, 4,
-            f"pet_submission:{retry_key}" if retry_key is not None else "", queue,
-            f"pet_stage:{unique_id}" if mobile else "", f"worker_ready:{queue}",
+            f"{PET_SUBMISSION_KEY_PREFIX}:{retry_key}" if retry_key is not None else "", queue,
+            f"{PET_STAGE_KEY_PREFIX}:{unique_id}" if mobile else "",
+            f"{WORKER_READY_KEY_PREFIX}:{queue}",
             digest, payload, unique_id, _SUBMISSION_TTL_S, legacy_digest, _QUEUE_LIMIT,
         )
     except redis.exceptions.RedisError as error:
@@ -564,7 +1196,8 @@ async def request_status(
         raise HTTPException(status_code=422, detail="Invalid request ID")
     try:
         result, stage = await asyncio.to_thread(
-            redis_client.mget, [f"pet_result:{request_id}", f"pet_stage:{request_id}"]
+            redis_client.mget,
+            [f"{PET_RESULT_KEY_PREFIX}:{request_id}", f"{PET_STAGE_KEY_PREFIX}:{request_id}"],
         )
     except redis.exceptions.RedisError as exc:
         raise HTTPException(status_code=503, detail="Response store unavailable") from exc
@@ -575,7 +1208,7 @@ async def request_status(
     return {"stage": stage}
 
 
-_REQUEST_SPEECH = """
+_REQUEST_SPEECH = f"""
 local value = redis.call('GET', KEYS[1])
 if not value then return 0 end
 local text = cjson.decode(value).response
@@ -586,11 +1219,11 @@ if cached then
     -- queued a replacement or a worker may have published a fresh WAV.
     local generation = redis.call('GET', KEYS[3]) or ''
     if cached ~= ARGV[3] or generation ~= ARGV[4] then return 1 end
-    if cached == 'failed' and redis.call('TTL', KEYS[2]) > 600 - 15 then return -1 end
+    if cached == 'failed' and redis.call('TTL', KEYS[2]) > {_PET_TTS_TTL_S} - {_PET_TTS_RETRY_COOLDOWN_S} then return -1 end
     redis.call('DEL', KEYS[2], KEYS[3])
 end
-if redis.call('SET', KEYS[3], ARGV[5], 'EX', 600, 'NX') then
-    redis.call('LPUSH', KEYS[4], cjson.encode({unique_id=ARGV[1], response=text, expires_at=tonumber(ARGV[2]), attempt=ARGV[5]}))
+if redis.call('SET', KEYS[3], ARGV[5], 'EX', {_PET_TTS_TTL_S}, 'NX') then
+    redis.call('LPUSH', KEYS[4], cjson.encode({{unique_id=ARGV[1], response=text, expires_at=tonumber(ARGV[2]), attempt=ARGV[5]}}))
 end
 return 1
 """
@@ -628,16 +1261,17 @@ async def request_speech(
 ) -> SpeechRequestResponse:
     if not _IDEMPOTENCY_KEY.fullmatch(request_id):
         raise HTTPException(status_code=422, detail="Invalid request ID")
-    key = f"pet_tts:{request_id}"
+    key = f"{PET_TTS_KEY_PREFIX}:{request_id}"
     try:
-        marker = f"pet_tts_requested:{request_id}"
+        marker = f"{PET_TTS_REQUESTED_KEY_PREFIX}:{request_id}"
         cached, generation = await asyncio.to_thread(redis_client.mget, [key, marker])
         stale = ""
         if cached and (cached == "failed" or not await asyncio.to_thread(_valid_wav, Path(cached))):
             stale = cached
         available = await asyncio.to_thread(
-            redis_client.eval, _REQUEST_SPEECH, 4, f"pet_result:{request_id}", key,
-            marker, "pet_tts_queue", request_id, int(time.time()) + 600, stale, generation or "", uuid.uuid4().hex,
+            redis_client.eval, _REQUEST_SPEECH, 4, f"{PET_RESULT_KEY_PREFIX}:{request_id}", key,
+            marker, PET_TTS_QUEUE, request_id, int(time.time()) + _PET_TTS_TTL_S,
+            stale, generation or "", uuid.uuid4().hex,
         )
     except redis.exceptions.RedisError as exc:
         raise HTTPException(status_code=503, detail="Speech queue unavailable") from exc
@@ -670,7 +1304,7 @@ async def get_tts(
     """Serve the WAV or describe its state in the X-Dorf-TTS-State header."""
     try:
         wav_path = await asyncio.to_thread(
-            redis_client.get, f"pet_tts:{unique_id}"
+            redis_client.get, f"{PET_TTS_KEY_PREFIX}:{unique_id}"
         )
     except redis.exceptions.RedisError as exc:
         raise HTTPException(status_code=503, detail="Speech status unavailable") from exc
@@ -699,7 +1333,11 @@ async def poll_redis_for_key(
     """Read a pet result until its TTL, with a bounded wait for publication."""
     if max_wait_s is None:
         max_wait_s = RESPONSE_MAX_WAIT_S
-    keys = [f"pet_result:{key}", f"{PET_RESPONSE_KEY_PREFIX}:{key}", f"{RESPONSE_KEY_PREFIX}:{key}"]
+    keys = [
+        f"{PET_RESULT_KEY_PREFIX}:{key}",
+        f"{PET_RESPONSE_KEY_PREFIX}:{key}",
+        f"{RESPONSE_KEY_PREFIX}:{key}",
+    ]
     try:
         async with asyncio.timeout(max_wait_s):
             while True:

@@ -19,5 +19,6 @@ docs/
 models/
 logs/
 .stack/
+backups/
 *.db-wal
 *.db-shm

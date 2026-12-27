@@ -12,34 +12,50 @@ from hashlib import sha256
 from pathlib import Path
 from stat import S_ISREG
 
-from bot import history, memory
+from bot import history, memory, preferences
+from bot.log_context import raw_request_id, request_id_context
 from bot.config import discord_diagnostics_allowed
 from bot.constants import (
     DERF_RESPONSE_KEY,
     DERF_RESPONSE_KEY_PREFIX,
     NIC_RESPONSE_KEY,
     NIC_RESPONSE_KEY_PREFIX,
+    PET_CHECK_QUEUE,
+    PET_RESPONSE_KEY_PREFIX,
+    PET_RESULT_KEY_PREFIX,
+    PET_STAGE_KEY_PREFIX,
+    PET_TTS_KEY_PREFIX,
+    PET_TTS_QUEUE,
+    PET_TTS_TTL_S,
+    RESPONSE_TTL_S,
+    TTS_PROVIDER,
     TTS_VOICE,
     VOICE_RESPONSE_DEAD_QUEUE,
+    WORKER_READY_KEY_PREFIX,
+    WORKER_READY_TTL_S,
 )
 from bot.redis_client import async_redis_client
 from bot.lms import query_with_tools
+from bot.tools.context import build_tool_context, use_tool_context
 from bot.tools.intents import uses_tools
 from bot.tools.pet_cards import CHECKS
 from bot.tts import synthesize
+from bot.tts.health import (
+    PET_TTS_ERROR_TTL_S,
+    failure_metadata,
+    pet_tts_error_key,
+    publish_tts_error,
+    start_tts_readiness,
+    stop_tts_readiness,
+)
 from bot.workers.speech_queue import SpeechQueue
 
 logger = logging.getLogger(__name__)
 
-PET_RESPONSE_KEY_PREFIX = "pet_response"
-PET_TTS_KEY_PREFIX = "pet_tts"
-PET_TTS_QUEUE = "pet_tts_queue"
-PET_CHECK_QUEUE = "pet_check_queue"
-PET_TTS_TTL_S = 600
 _PET_AUDIO_SWEEP_INTERVAL_S = 60
 _PET_AUDIO_GRACE_S = 60
-_RESPONSE_TTL_S = 3600
-_WORKER_READY_TTL_S = 15
+_RESPONSE_TTL_S = RESPONSE_TTL_S
+_WORKER_READY_TTL_S = WORKER_READY_TTL_S
 _CLEAR_READINESS = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end
 """
@@ -102,7 +118,7 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         if mobile_id:
             # Retrying a failed settlement must never overwrite a saved answer.
             await queue.redis.set(
-                f"pet_result:{mobile_id}",
+                f"{PET_RESULT_KEY_PREFIX}:{mobile_id}",
                 json.dumps({"response": "", "speech_on_demand": True}),
                 nx=True, ex=_RESPONSE_TTL_S,
             )
@@ -151,6 +167,22 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         )
         has_prior = False
 
+    user_preferences = None
+    if task.get("discord_author_id") is not None:
+        try:
+            pref_timeout = max(0.1, min(2.0, deadline - time.time()))
+            async with asyncio.timeout(pref_timeout):
+                user_preferences = await asyncio.to_thread(
+                    preferences.get_preferences, task.get("discord_author_id")
+                )
+        except Exception as e:
+            logger.warning(
+                "response_worker.preferences_failed queue=%s unique_id=%s error=%s",
+                queue.name, unique_id, type(e).__name__,
+            )
+            user_preferences = None
+    tool_context = build_tool_context(task, persona, user_preferences)
+
     # Only the trusted Discord/API producers set this flag. Older jobs and
     # requests from the unauthenticated desktop mode get public tools only.
     allow_diagnostics = task.get("allow_diagnostics") is True
@@ -158,7 +190,7 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         allow_diagnostics = allow_diagnostics and discord_diagnostics_allowed(task.get("discord_author_id"))
     check = CHECKS.get(message.strip().casefold()) if mobile and allow_diagnostics and not context else None
     if mobile:
-        await queue.redis.set(f"pet_stage:{unique_id}", check[0] if check else "working", ex=_RESPONSE_TTL_S)
+        await queue.redis.set(f"{PET_STAGE_KEY_PREFIX}:{unique_id}", check[0] if check else "working", ex=_RESPONSE_TTL_S)
     question = message
     if context and not has_prior:
         message = (
@@ -202,7 +234,8 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
             raise TimeoutError
         # One budget includes queue wait, tools, fallback, retries and backoff.
         async with asyncio.timeout(remaining):
-            response, card = await answer()
+            with use_tool_context(tool_context):
+                response, card = await answer()
         if not isinstance(response, str) or not response.strip():
             raise ValueError("Expected nonempty model response text")
     except Exception as e:
@@ -243,7 +276,8 @@ async def process_response_queue(queue_name, response_key_prefix, bot):
             try:
                 raw, _ = await queue.receive()
                 if raw is not None:
-                    await _answer_request(queue, raw, response_key_prefix, bot)
+                    with request_id_context(raw_request_id(raw)):
+                        await _answer_request(queue, raw, response_key_prefix, bot)
             except Exception:
                 logger.exception("response_worker.loop_error queue=%s", queue_name)
                 await asyncio.sleep(1)
@@ -253,7 +287,7 @@ async def process_response_queue(queue_name, response_key_prefix, bot):
 
 
 async def _publish_worker_readiness(queue):
-    key = f"worker_ready:{queue.name}"
+    key = f"{WORKER_READY_KEY_PREFIX}:{queue.name}"
     owner = uuid.uuid4().hex
     try:
         while True:
@@ -380,7 +414,33 @@ async def _serve_pet_tts(queue, raw):
             await asyncio.to_thread(os.utime, path, None)
             status = str(path)
         except Exception as e:
-            logger.error("response_worker.pet_tts_failed unique_id=%s error=%s", unique_id, type(e).__name__)
+            metadata = failure_metadata(e, provider=TTS_PROVIDER, voice=TTS_VOICE)
+            logger.error(
+                "response_worker.pet_tts_failed unique_id=%s provider=%s voice=%s error=%s message=%s",
+                unique_id,
+                metadata["provider"],
+                metadata["voice"],
+                metadata["error_type"],
+                str(e)[:200],
+            )
+            await publish_tts_error(
+                queue.redis,
+                provider=TTS_PROVIDER,
+                voice=TTS_VOICE,
+                error=e,
+                source="pet_tts",
+                extra={"unique_id": unique_id},
+            )
+            await publish_tts_error(
+                queue.redis,
+                provider=TTS_PROVIDER,
+                voice=TTS_VOICE,
+                error=e,
+                source="pet_tts",
+                key=pet_tts_error_key(unique_id),
+                ttl=PET_TTS_ERROR_TTL_S,
+                extra={"unique_id": unique_id},
+            )
     published = await queue.redis.eval(
         _PUBLISH_SPEECH, 3, queue.inflight, key, f"pet_tts_requested:{unique_id}",
         raw, status, PET_TTS_TTL_S, attempt,
@@ -391,22 +451,32 @@ async def _serve_pet_tts(queue, raw):
 
 async def pet_tts_task(_bot):
     queue = SpeechQueue(async_redis_client, PET_TTS_QUEUE, "pet_tts")
-    logger.info("response_worker.pet_tts_queue_started queue=%s", queue.name)
+    readiness_task = start_tts_readiness(queue.redis, TTS_PROVIDER, TTS_VOICE)
+    logger.info(
+        "response_worker.pet_tts_queue_started queue=%s provider=%s voice=%s",
+        queue.name,
+        TTS_PROVIDER,
+        TTS_VOICE,
+    )
     next_sweep = 0.0
-    while True:
-        if time.monotonic() >= next_sweep:
-            next_sweep = time.monotonic() + _PET_AUDIO_SWEEP_INTERVAL_S
+    try:
+        while True:
+            if time.monotonic() >= next_sweep:
+                next_sweep = time.monotonic() + _PET_AUDIO_SWEEP_INTERVAL_S
+                try:
+                    await _sweep_pet_audio(queue.redis)
+                except Exception:
+                    logger.exception("response_worker.pet_tts_sweep_failed")
             try:
-                await _sweep_pet_audio(queue.redis)
+                raw, _ = await queue.receive()
+                if raw is not None:
+                    with request_id_context(raw_request_id(raw)):
+                        await _serve_pet_tts(queue, raw)
             except Exception:
-                logger.exception("response_worker.pet_tts_sweep_failed")
-        try:
-            raw, _ = await queue.receive()
-            if raw is not None:
-                await _serve_pet_tts(queue, raw)
-        except Exception:
-            logger.exception("response_worker.pet_tts_queue_error")
-            await asyncio.sleep(1)
+                logger.exception("response_worker.pet_tts_queue_error")
+                await asyncio.sleep(1)
+    finally:
+        await stop_tts_readiness(readiness_task)
 
 
 async def process_pet_check_queue(bot):

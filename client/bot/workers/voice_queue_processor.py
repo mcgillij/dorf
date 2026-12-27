@@ -15,6 +15,7 @@ from bot.constants import (
     VOICE_RESPONSE_DEAD_QUEUE,
 )
 from bot.pipelines.unified import RequestContext, run_unified_response_pipeline
+from bot.log_context import raw_request_id, request_id_context
 from bot.redis_client import async_redis_client
 from bot.statemanager import avatar_activity
 from bot.voice_jobs import VOICE_SPEECH_MAX_AGE_US, SpeechRequest, VoiceRoom
@@ -167,7 +168,8 @@ async def process_response_queue(queue_name, bot_instance, summarizer_queue_name
         try:
             raw, _ = await queue.receive()
             if raw is not None:
-                await _process_response(queue, raw, bot_instance, summarizer_queue_name)
+                with request_id_context(raw_request_id(raw)):
+                    await _process_response(queue, raw, bot_instance, summarizer_queue_name)
         except Exception:
             logger.exception("voice_pipeline.loop_error queue=%s", queue_name)
             await asyncio.sleep(1)

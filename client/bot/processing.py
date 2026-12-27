@@ -26,16 +26,20 @@ from bot.constants import (
     NIC_RESPONSE_KEY,
     DERF_AUDIO_QUEUE,
     NIC_AUDIO_QUEUE,
+    CLIENT_RESPONSE_WAIT_MAX_S,
+    MENTION_MAP_KEY_PREFIX,
+    QUEUE_LIMIT,
+    RESPONSE_TTL_S,
 )
 
 logger = logging.getLogger(__name__)
 
 # How long a text command waits for the response worker before giving up.
-RESPONSE_WAIT_MAX_S = float(os.getenv("RESPONSE_WAIT_MAX_S", "120"))
-_QUEUE_LIMIT = 8  # Keep response_queue in sync with api/main.py.
-_ENQUEUE_RESPONSE = """
+RESPONSE_WAIT_MAX_S = float(os.getenv("RESPONSE_WAIT_MAX_S", str(CLIENT_RESPONSE_WAIT_MAX_S)))
+_QUEUE_LIMIT = QUEUE_LIMIT
+_ENQUEUE_RESPONSE = f"""
 if redis.call('LLEN', KEYS[1]) >= tonumber(ARGV[1]) then return 0 end
-redis.call('SET', KEYS[2], ARGV[2], 'EX', 3600)
+redis.call('SET', KEYS[2], ARGV[2], 'EX', {RESPONSE_TTL_S})
 redis.call('LPUSH', KEYS[1], ARGV[3])
 return 1
 """
@@ -53,7 +57,7 @@ async def queue_message_processing(ctx, message: str, queue_name: str):
     channel = getattr(getattr(ctx, "channel", None), "id", None)
     scope = f"{queue_name}:{guild}:{channel}:{ctx.author.id}"
     session = sha256(scope.encode()).hexdigest() if channel else None
-    mention_map_key = f"mention_map:{unique_id}"
+    mention_map_key = f"{MENTION_MAP_KEY_PREFIX}:{unique_id}"
     queued = time.time()
     admitted = await asyncio.to_thread(
         redis_client.eval, _ENQUEUE_RESPONSE, 2, queue_name, mention_map_key,
@@ -116,7 +120,7 @@ async def process_response(
         await ctx.send("I couldn't come up with a response — try again in a bit.")
         return
     # Postprocess mentions
-    mention_map_key = f"mention_map:{unique_id}"
+    mention_map_key = f"{MENTION_MAP_KEY_PREFIX}:{unique_id}"
     mention_map_raw = await asyncio.to_thread(redis_client.get, mention_map_key)
     if mention_map_raw:
         mention_map = json.loads(mention_map_raw)

@@ -21,12 +21,20 @@ from bot.tools.docker_status import get_docker_status
 from bot.tools.failed_services import get_failed_services
 from bot.tools.gpu_status import get_gpu_status
 from bot.tools.memory_load import get_memory_and_load
+from bot.tools.reminders import cancel_reminder, create_reminder, list_reminders
 from bot.tools.service_health import get_service_health
 from bot.tools.ssl_expiry import get_ssl_expiry
 from bot.tools.tailscale import get_tailscale_status
-from bot.tools.weather import get_current_weather
+from bot.tools.weather import get_current_weather, get_weather_forecast
 
-PUBLIC_TOOLS = [get_current_datetime, get_current_weather]
+PUBLIC_TOOLS = [
+    get_current_datetime,
+    get_current_weather,
+    get_weather_forecast,
+    create_reminder,
+    list_reminders,
+    cancel_reminder,
+]
 
 DIAGNOSTIC_TOOLS = [
     *PUBLIC_TOOLS,

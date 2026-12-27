@@ -31,6 +31,7 @@ def process(monkeypatch):
     monkeypatch.setattr(derfbot, "NicBot", Mock(return_value=nic))
     monkeypatch.setattr(derfbot, "DerfBot", Mock(return_value=derf))
     monkeypatch.setattr(derfbot, "ensure_sqlite_pragmas", Mock())
+    monkeypatch.setattr(derfbot, "startup_database_specs", Mock(return_value=()))
     monkeypatch.setattr(derfbot, "setup_logging", Mock())
     monkeypatch.setattr(derfbot, "async_redis_client", SimpleNamespace(aclose=redis_close))
 

@@ -9,42 +9,9 @@ from dataclasses import dataclass
 
 from bot import config
 from bot.db import open_db
+from bot.migrations import CHAT_HISTORY_MIGRATIONS, apply_migrations
 
 logger = logging.getLogger(__name__)
-
-_SCHEMA = (
-    """
-    CREATE TABLE IF NOT EXISTS chat_messages (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        conversation_id TEXT NOT NULL,
-        persona TEXT NOT NULL,
-        guild_id INTEGER,
-        channel_id INTEGER,
-        user_id INTEGER,
-        author_name TEXT,
-        role TEXT CHECK(role IN ('user','assistant')) NOT NULL,
-        content TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        source TEXT NOT NULL DEFAULT 'text',
-        turn_id TEXT,
-        UNIQUE(turn_id, role)
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_chat_scope ON chat_messages(conversation_id, created_at)",
-    "CREATE INDEX IF NOT EXISTS idx_chat_retention ON chat_messages(created_at)",
-    """
-    CREATE TABLE IF NOT EXISTS memory_settings (
-        guild_id INTEGER NOT NULL,
-        channel_id INTEGER NOT NULL,
-        persona TEXT NOT NULL,
-        scope TEXT NOT NULL CHECK(scope IN ('text','voice','pet')),
-        mode TEXT NOT NULL CHECK(mode IN ('none','user','channel','room','pet')),
-        updated_by INTEGER,
-        updated_at INTEGER NOT NULL,
-        PRIMARY KEY (guild_id, channel_id, persona, scope)
-    )
-    """,
-)
 
 MEMORY_MODES = ("none", "user", "channel", "room", "pet")
 MEMORY_SCOPES = ("text", "voice", "pet")
@@ -78,9 +45,12 @@ def _connect(db_path: str):
             with _init_lock:
                 if cache_key is None or cache_key not in _initialized_paths:
                     conn.execute("PRAGMA journal_mode=WAL")
-                    for statement in _SCHEMA:
-                        conn.execute(statement)
-                    conn.commit()
+                    apply_migrations(
+                        conn,
+                        CHAT_HISTORY_MIGRATIONS,
+                        "chat_history.db",
+                        path=db_path,
+                    )
                     if cache_key is not None:
                         try:
                             os.chmod(db_path, 0o600)

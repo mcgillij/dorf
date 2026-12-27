@@ -19,18 +19,89 @@ def test_api_ready_requires_redis_ping_even_when_http_succeeds(monkeypatch, redi
     assert check_stack.api_ready() is redis_ok
 
 
-@pytest.mark.parametrize("api_healthy,local_pid", [(True, True), (False, True), (True, False)])
-def test_stack_check_reports_every_service_and_returns_failure(
-    monkeypatch, tmp_path, capsys, api_healthy, local_pid
-):
+def _deep_health(**overrides):
+    components = {
+        "redis": {"status": "ok", "ok": True},
+        "workers": {
+            "status": "ok",
+            "ok": True,
+            "queues": {
+                "response_queue": {"ready": True, "ttl_seconds": 15, "age_seconds": 0.0},
+                "pet_check_queue": {"ready": True, "ttl_seconds": 15, "age_seconds": 2.0},
+            },
+        },
+        "queues": {
+            "status": "ok",
+            "ok": True,
+            "items": {
+                "response_queue": {"depth": 0, "limit": 8},
+                "pet_check_queue": {"depth": 0, "limit": 8},
+                "pet_tts_queue": {"depth": 0, "limit": None},
+            },
+        },
+        "dead_letters": {
+            "status": "ok",
+            "ok": True,
+            "counts": {"whisper_dead_queue": 0},
+            "total": 0,
+        },
+        "tts": {
+            "status": "unknown",
+            "ok": None,
+            "providers": {
+                "kokoro": {"ready": None, "status": "unknown", "error": None, "ttl_seconds": None},
+            },
+        },
+        "whisper_http": {"status": "unconfigured", "ok": None},
+        "model": {"status": "unconfigured", "ok": None},
+        "discord": {
+            "status": "unknown",
+            "ok": None,
+            "bots": {
+                "derfbot": {"present": False, "ttl_seconds": None, "age_seconds": None},
+                "nic_bot": {"present": False, "ttl_seconds": None, "age_seconds": None},
+            },
+        },
+    }
+    for component, value in overrides.items():
+        if isinstance(value, dict) and isinstance(components.get(component), dict):
+            components[component] = {**components[component], **value}
+        else:
+            components[component] = value
+    return {
+        "status": "ok",
+        "redis": True,
+        "version": "0.1.0",
+        "git_sha": None,
+        "uptime_seconds": 1.0,
+        "timestamp": "2026-12-27T00:00:00Z",
+        "components": components,
+    }
+
+
+def _stub_stack(monkeypatch, tmp_path, *, apps=None, health=None, api_healthy=True):
     (tmp_path / "models").mkdir()
     (tmp_path / "models/ggml-base.en.bin").write_bytes(b"model")
     monkeypatch.setattr(check_stack, "CLIENT_DIR", tmp_path)
     monkeypatch.setattr(check_stack, "redis_ready", lambda: True)
     monkeypatch.setattr(check_stack, "whisper_ready", lambda: True)
-    apps = {"bot": {1}, "worker": {2}, "api": {3} if local_pid else set()}
+    apps = apps or {"bot": {1}, "worker": {2}, "api": {3}}
     monkeypatch.setattr(check_stack, "checkout_app_pids", lambda _: apps)
     monkeypatch.setattr(check_stack, "api_ready", lambda: api_healthy)
+    monkeypatch.setattr(check_stack, "fetch_api_health", lambda: health)
+
+
+@pytest.mark.parametrize("api_healthy,local_pid", [(True, True), (False, True), (True, False)])
+def test_stack_check_reports_every_service_and_returns_failure(
+    monkeypatch, tmp_path, capsys, api_healthy, local_pid
+):
+    _stub_stack(
+        monkeypatch,
+        tmp_path,
+        apps={"bot": {1}, "worker": {2}, "api": {3} if local_pid else set()},
+        health=None,
+        api_healthy=api_healthy,
+    )
 
     assert check_stack.main() == (0 if api_healthy and local_pid else 1)
 
@@ -38,6 +109,77 @@ def test_stack_check_reports_every_service_and_returns_failure(
     assert len(output) == 7
     assert output[-2].split()[-1] == ("OK" if local_pid else "FAIL")
     assert output[-1].split()[-1] == ("OK" if api_healthy else "FAIL")
+
+
+def test_stack_check_uses_deep_health_and_skips_unconfigured_optional_components(
+    monkeypatch, tmp_path, capsys
+):
+    _stub_stack(monkeypatch, tmp_path, health=_deep_health())
+
+    assert check_stack.main() == 0
+
+    output = "\n".join(capsys.readouterr().out.splitlines())
+    assert "API workers" in output and "OK" in output
+    assert "API queues" in output
+    assert "API dead letters" in output and "(none)" in output
+    assert "API TTS" in output and "SKIP (not reported)" in output
+    assert "API model" in output and "SKIP (not configured)" in output
+    assert "Discord heartbeat" in output and "SKIP (not reported)" in output
+
+
+@pytest.mark.parametrize(
+    "health_update, expected",
+    [
+        (
+            {"workers": {"ok": False, "status": "degraded", "queues": {
+                "response_queue": {"ready": False},
+                "pet_check_queue": {"ready": True},
+            }}},
+            "API workers",
+        ),
+        (
+            {"queues": {"ok": False, "status": "degraded", "items": {
+                "response_queue": {"depth": 8, "limit": 8},
+                "pet_check_queue": {"depth": 0, "limit": 8},
+                "pet_tts_queue": {"depth": 0, "limit": None},
+            }}},
+            "API queues",
+        ),
+        (
+            {"dead_letters": {"ok": False, "status": "degraded",
+                              "counts": {"whisper_dead_queue": 2}, "total": 2}},
+            "API dead letters",
+        ),
+        (
+            {"tts": {"ok": False, "status": "degraded", "providers": {
+                "kokoro": {"ready": False, "status": "error", "error": "boom"},
+            }}},
+            "API TTS",
+        ),
+        (
+            {"discord": {"ok": True, "status": "ok", "bots": {
+                "derfbot": {"present": True},
+                "nic_bot": {"present": False},
+            }}},
+            "Discord heartbeat",
+        ),
+    ],
+)
+def test_stack_check_fails_deep_health_components(
+    monkeypatch, tmp_path, capsys, health_update, expected
+):
+    _stub_stack(monkeypatch, tmp_path, health=_deep_health(**health_update))
+
+    # The Discord heartbeat row is healthy in that case; all other updates fail.
+    expected_status = 0 if expected == "Discord heartbeat" else 1
+    assert check_stack.main() == expected_status
+    output = capsys.readouterr().out.splitlines()
+    matching = [line for line in output if line.startswith(expected)]
+    assert matching
+    if expected_status:
+        assert "FAIL" in matching[0]
+    else:
+        assert "OK" in matching[0]
 
 
 def test_ready_waits_for_redis_and_uses_configured_whisper_url(monkeypatch):

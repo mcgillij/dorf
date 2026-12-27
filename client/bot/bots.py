@@ -35,12 +35,36 @@ from bot.workers.voice_queue_processor import (
 from bot.workers.voice_control_worker import monitor_voice_control_queue
 
 from bot.constants import (
+    DISCORD_HEARTBEAT_KEY_PREFIX,
     FILTERED_RESPONSES,
+    WORKER_READY_TTL_S,
 )
 from bot.config import AvatarState
+from bot.redis_client import async_redis_client
 from bot.statemanager import avatar_activity
 
 logger = logging.getLogger(__name__)
+
+
+async def discord_heartbeat_task(bot):
+    """Publish a short-lived gateway heartbeat for deep health/status."""
+    key = f"{DISCORD_HEARTBEAT_KEY_PREFIX}:{bot.name}"
+    interval = max(1.0, WORKER_READY_TTL_S / 3)
+    try:
+        while True:
+            try:
+                await async_redis_client.set(
+                    key, str(time.time()), ex=WORKER_READY_TTL_S
+                )
+            except Exception:
+                logger.warning("discord.heartbeat_failed bot=%s", bot.name)
+            await asyncio.sleep(interval)
+    finally:
+        try:
+            async with asyncio.timeout(1):
+                await async_redis_client.delete(key)
+        except Exception:
+            pass
 
 
 # Configure bot and intents
@@ -70,6 +94,7 @@ EXTENTIONS = [
     "bot.emoji",
     "bot.poll",
     "bot.misc",
+    "bot.db_cog",
     "bot.search",
     "bot.services",
     "bot.macro",
@@ -81,9 +106,18 @@ EXTENTIONS = [
     "bot.translate",
     "bot.statemanager",
     "bot.memory_cog",
+    "bot.preferences_cog",
+    "bot.reminder_cog",
 ]
 
-NIC_EXTENTIONS = ["bot.insulter", "bot.memory_cog"]
+NIC_EXTENTIONS = [
+    "bot.insulter",
+    "bot.memory_cog",
+    "bot.misc",
+    "bot.db_cog",
+    "bot.preferences_cog",
+    "bot.reminder_cog",
+]
 
 
 class BaseBot(commands.Bot):
@@ -118,6 +152,8 @@ class BaseBot(commands.Bot):
         for worker_name, factory in factories:
             task = self.spawn_supervised(worker_name, factory)
             self._worker_tasks.append(task)
+        task = self.spawn_supervised("discord_heartbeat", discord_heartbeat_task)
+        self._worker_tasks.append(task)
         task = self.spawn_supervised("voice_watchdog", voice_watchdog)
         self._worker_tasks.append(task)
 

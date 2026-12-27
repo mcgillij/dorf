@@ -6,6 +6,7 @@ from http.client import HTTPException
 from urllib.parse import urlsplit
 
 from bot.config import SERVICE_URLS
+from bot.contract import PET_CHECKS as CONTRACT_PET_CHECKS
 from bot.tools import remote
 from bot.tools.gpu_status import gpu_measurements
 from bot.tools.service_health import probe_services
@@ -63,7 +64,11 @@ async def gpu_load():
     return summary, {"kind": "gpu", "checked_at": int(time.time()), "rows": rows}
 
 
+_CHECK_FUNCTIONS = {
+    "service health": service_health,
+    "gpu load": gpu_load,
+}
 CHECKS = {
-    "service health": ("checking_services", service_health),
-    "gpu load": ("checking_gpu", gpu_load),
+    check["id"]: (check["stage"], _CHECK_FUNCTIONS[check["id"]])
+    for check in CONTRACT_PET_CHECKS
 }

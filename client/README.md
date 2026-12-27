@@ -159,6 +159,16 @@ Install the system ROCm PyTorch build and ROCm headers for your GPU. From
 the Poetry environment can import system PyTorch, installs the pinned Kokoro
 dependencies, and runs a synthesis test on the GPU.
 
+TTS workers warm the active provider on startup and publish readiness to
+Redis. `tts_ready:<provider>` is a JSON heartbeat with a 15-second TTL,
+refreshed every 5 seconds while the worker runs and removed on graceful
+shutdown; `tts_error:<provider>` keeps the last bounded warm-up or synthesis
+failure for 300 seconds (JSON with provider, voice, error type, message and
+time). Pet synthesis failures also write `pet_tts_error:<unique_id>` for 600
+seconds without changing the `pet_tts:<id>` result key. Set
+`TTS_FALLBACK_PROVIDER` to one or more comma-separated provider names to try
+after `TTS_PROVIDER` fails; each fallback is imported only when needed.
+
 ## Optional ComfyUI assets
 
 Set `COMFYUI_HOST` to the ComfyUI host and port. Attachment workflows also
@@ -203,3 +213,109 @@ to rejoin an occupied room, subject to the speech expiry. If two consecutive
 stop checks fail, the bot skips that audio. Chat replies remain available.
 The Whisper dead-letter queue keeps its latest 200 failed jobs. Hourly audio
 cleanup skips queued and in-flight recordings.
+
+## Admin and utility commands
+
+Both bots load `bot.misc` (`!` for Derf, `#` for Nic). `health` (alias
+`status`) requires Manage Messages and shows Redis, the pet API
+(`DORF_API_URL`, default `http://127.0.0.1:8100`), Whisper
+(`WHISPER_URL`, default `http://127.0.0.1:9191/inference`), worker readiness,
+TTS ready/error markers, queue depths, dead-letter counts, Discord latency and
+voice status. `deadletters` (Manage Messages) pages five entries at a time for
+`whisper`, `response`, `speech` or `all`; aliases such as `stt` and `tts`
+work too. `deadletters requeue <queue> <index|all>` and
+`deadletters purge <queue> <index|all>` ask for confirmation, restricted to
+the caller. Requeue sends Whisper jobs back to `whisper_queue`. Response dead
+letters return wrapper jobs to their recorded queue, full voice jobs to the
+bot persona's voice response queue, and generic jobs to `response_queue`
+(Derf) or `response_nic_queue` (Nic). Speech dead letters go to the recorded
+audio/playback/control queue when its persona matches, otherwise to the
+persona's queue; unknown personas are refused rather than misrouted.
+
+Public utilities are `ping`, `about`/`version` (version from `BOT_VERSION`,
+`DORF_VERSION` or `VERSION`, default `0.1.0`), `uptime` (monotonic clock),
+`check_bots` (configured voice room and bot voice states, no need to join
+voice), and `summarize`/`summary`/`tldr` (text, replied message, or
+`http(s)` URL extracted with trafilatura; input capped at 20,000 characters).
+
+Other admin commands (Manage Messages): `errors` shows a bounded digest of
+recent ERROR/CRITICAL log event names without prompt or payload text, and
+`dbstatus` reports the SQLite migration ledger, pending migrations and the
+latest pre-migration backup for every bot database. At startup the bot applies
+ordered schema migrations before connecting; existing non-empty databases are
+backed up under `client/backups/pre-migration/`
+(`DORF_MIGRATION_BACKUP_DIR` overrides) before a pending migration runs.
+Set `LOG_FORMAT=json` for one JSON log object per line; both text and JSON logs
+include `request_id=`/`request_id` from API headers or worker job IDs.
+
+## Personas, prompts, and voices
+
+Per-persona runtime settings live in `bot/personas.toml` (prompt file, TTS
+voice, LM Studio model key, timeout, max spoken length, session mode, optional
+workspace/label and generation temperature/max_tokens). Defaults preserve the
+existing Derf/Nic behavior. Layer an extra TOML file with
+`DORF_PERSONA_CONFIG=/path/to/file.toml`, or override fields with env vars like
+`DORF_PERSONA_DERF_MODEL` or `DORF_PERSONA_NIC_VOICE`. `TTS_VOICE` and
+`TTS_VOICE_NICOLE` remain as fallback voices.
+
+System prompts under `bot/prompts/` are loaded through the versioned prompt
+loader (SHA-256 versions are shown in admin output); translation, insult, and
+context-summary prompts now live in tracked files too. Both bots expose a
+`persona`/`personas` admin command (Manage Messages or `OWNER_DISCORD_ID`):
+`persona show [name]`, `persona reload`, and in-memory
+`persona set <name> <field> <value>`. `health`/`status` includes the active
+persona, prompt version, voice, model, timeout, spoken limit, and session mode.
+Audio workers read the configured voice when they start; restart a worker
+after changing a voice.
+
+## Preferences and tool context
+
+Shared per-user preferences live in `preferences.db` under `client/`
+(`PREFERENCES_DB` overrides). Commands on both bots: `timezone [Area/City|auto]`,
+`units [metric|imperial]`, and `prefs`/`preferences`. `update_location` keeps
+writing the legacy news location while also syncing the shared store; weather
+lookups fall back to the legacy location for older rows.
+
+Tool calls receive a read-only `ToolContext` with the requesting user/guild/
+channel, timezone, units, and location. Time questions use the user's timezone,
+weather uses their saved location and units, and a new
+`get_weather_forecast(location, days, units)` public tool provides a 1–3 day
+forecast. Contextvars are propagated into the LM Studio tool worker pool.
+
+## Macros and on-demand burns
+
+Macros support description, comma-separated aliases, and usage metadata:
+`addmacro`, `showmacro <name>`, `editmacro <name> <response|description|alias|usage> <value>`
+(creator or Manage Messages; `-` clears optional fields), and `listmacros`.
+Names are validated and capped (50 chars), responses cap at 2,000 chars, and
+aliases trigger only when unambiguous and never override real commands.
+Nic exposes `#insult [target]` / `#burn [target]` with a per-user cooldown and
+mention-escaped target text.
+
+## Reminders and scheduled tasks
+
+Both bots load `bot.reminder_cog`, storing reminders in `reminders.db` under
+`client/` (`REMINDERS_DB` overrides). Commands use the bot's own prefix:
+`remind <when> <message>` for relative durations (`10m`, `1h30m`, `in 2h`) or
+daily times (`remind daily 09:30 Standup`, `remind 09:30 daily Standup`),
+`reminders`/`remindlist` to list active reminders with the next run in the
+user's timezone, and `unremind <id>`/`remindcancel <id>` to cancel (owner or
+moderators). Daily times use the user's saved `timezone`. Each user can keep
+20 active reminders; messages cap at 500 characters. Reminders survive
+restarts, deliver to the source channel with DM fallback, retry failed one-off
+deliveries up to three times with backoff, and advance daily occurrences to
+the next local time. Both bots claim due reminders atomically so only one
+delivers. Delivery attempts also publish bounded JSON events to the Redis list
+`reminder_events` (latest 1,000) for future API consumers. The model can call
+the public tools `create_reminder`, `list_reminders`, and `cancel_reminder`
+from Discord requests (they require a Discord user/guild/channel context; pet
+and phone requests without identity are refused).
+
+News/QA schedules share management commands in `scheduled_base`:
+`edit_task <id> interval <minutes>`, `edit_task <id> target <#channel|channel-id|here|none>`,
+`pause_task <id>`, `resume_task <id>`, and `run_task <id>` (owner or Manage
+Server). Listings show resolved usernames, active/paused status, next and last
+run, delivery status, and optional target channels; legacy/foreign tasks stay
+inert. News topics deduplicate case-insensitively (topic + source), cap at 10
+per user, and support `remove_topic <topic|number> [source]` and
+`clear_topics [confirm]`.

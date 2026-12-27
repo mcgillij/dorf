@@ -7,6 +7,7 @@ from bot.constants import (
     NIC_SUMMARIZER_QUEUE,
     SUMMARIZER_RESPONSE_KEY,
 )
+from bot.log_context import raw_request_id, request_id_context
 from bot.redis_client import async_redis_client, redis_client
 
 logger = logging.getLogger(__name__)
@@ -39,31 +40,32 @@ async def process_queue(queue_name, response_key_prefix, bot):
             if result is None:
                 continue
             _, task_data = result
-            logger.info(f"{queue_name} item found, processing")
-            # Parse task data
-            task = json.loads(task_data)
-            unique_id = task["unique_id"]
-            message = task["message"]
+            with request_id_context(raw_request_id(task_data)):
+                logger.info(f"{queue_name} item found, processing")
+                # Parse task data
+                task = json.loads(task_data)
+                unique_id = task["unique_id"]
+                message = task["message"]
 
-            response = await _summarize(task, bot)
-            if response is None:
-                continue
-            if not response:
-                logger.error(
-                    "summarizer.empty queue=%s unique_id=%s message_len=%s",
-                    queue_name,
-                    unique_id,
-                    len(message or ""),
+                response = await _summarize(task, bot)
+                if response is None:
+                    continue
+                if not response:
+                    logger.error(
+                        "summarizer.empty queue=%s unique_id=%s message_len=%s",
+                        queue_name,
+                        unique_id,
+                        len(message or ""),
+                    )
+
+                # Store the response in Redis for retrieval. TTL guards against
+                # leaks when the waiter gave up (15s poll) before deleting the key.
+                await asyncio.to_thread(
+                    redis_client.set,
+                    f"{response_key_prefix}:{unique_id}",
+                    response,
+                    ex=3600,
                 )
-
-            # Store the response in Redis for retrieval. TTL guards against
-            # leaks when the waiter gave up (15s poll) before deleting the key.
-            await asyncio.to_thread(
-                redis_client.set,
-                f"{response_key_prefix}:{unique_id}",
-                response,
-                ex=3600,
-            )
         except Exception as e:
             logger.error("summarizer.failed queue=%s error=%s", queue_name, type(e).__name__)
             await asyncio.sleep(1)

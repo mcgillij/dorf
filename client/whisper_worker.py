@@ -11,6 +11,7 @@ import asyncio
 import fnmatch
 import aiohttp
 from bot.db import SQLiteDB, ensure_sqlite_pragmas, sweep_voice_responses
+from bot.log_context import request_id_context
 from bot.redis_client import blocking_redis_client, redis_client
 from bot.config import GUILD_ID, VOICE_CHANNEL_ID
 from bot.voice_jobs import VoiceRoom
@@ -613,7 +614,9 @@ class WhisperWorker:
                         logger.warning("whisper.invalid_job_payload")
                         await self._ack_job(raw_value)
                         continue
-                    await self._process_job(whisper_client, raw_value, path_info)
+                    correlation_id = path_info.get("trace_id") or path_info.get("unique_id")
+                    with request_id_context(str(correlation_id) if correlation_id else None):
+                        await self._process_job(whisper_client, raw_value, path_info)
                 except WorkerLeaseLost:
                     logger.warning(
                         "whisper.singleton_lock_lost; leaving in-flight job for recovery"

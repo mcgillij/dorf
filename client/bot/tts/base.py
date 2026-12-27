@@ -6,7 +6,8 @@ and register themselves; callers go through bot.tts.get_provider() and never
 import a backend directly.
 
 synthesize() is deliberately SYNC (all current engines are blocking); call
-sites own their threading (to_thread / executor).
+sites own their threading (to_thread / executor). The optional warm_up() and
+health() hooks follow the same blocking convention.
 """
 import logging
 from abc import ABC, abstractmethod
@@ -40,3 +41,21 @@ class TTSProvider(ABC):
         Raises on failure.
         """
         raise NotImplementedError
+
+    def warm_up(self) -> None:
+        """Blocking: optionally preload weights/voice packs before first use.
+
+        Workers call this once on startup off the event loop. The default is
+        a no-op so existing providers keep working unchanged. Raise on
+        failure; callers log it and publish an error marker.
+        """
+        return None
+
+    def health(self) -> dict:
+        """Blocking: return a small JSON-safe readiness snapshot.
+
+        `{"ready": False, ...}` after warm_up() is treated as a warm-up
+        failure. Providers without a separate initialization step are ready
+        by default once warmed.
+        """
+        return {"provider": self.name, "ready": True}

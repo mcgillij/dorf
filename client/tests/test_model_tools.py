@@ -80,11 +80,22 @@ def test_worker_gates_actual_model_tools(monkeypatch, fields, allowed):
     tools = set(act.await_args.args[2])
     assert registry.get_current_datetime in tools
     assert registry.get_current_weather in tools
+    assert registry.get_weather_forecast in tools
+    assert registry.create_reminder in tools
+    assert registry.list_reminders in tools
+    assert registry.cancel_reminder in tools
     if allowed:
         assert registry.get_container_logs in tools
         assert registry.get_service_health in tools
     else:
-        assert tools == {registry.get_current_datetime, registry.get_current_weather}
+        assert tools == {
+            registry.get_current_datetime,
+            registry.get_current_weather,
+            registry.get_weather_forecast,
+            registry.create_reminder,
+            registry.list_reminders,
+            registry.cancel_reminder,
+        }
 
 
 def test_unlabelled_mobile_job_cannot_run_card_check(monkeypatch):

@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -47,7 +48,209 @@ def test_health_ok(api):
     c, _ = api
     resp = c.get("/api/health")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok", "redis": True}
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["redis"] is True
+    assert body["version"] == main.app.version
+    assert isinstance(body["uptime_seconds"], float) and body["uptime_seconds"] >= 0
+    assert body["timestamp"].endswith("Z")
+    assert "git_sha" in body
+    components = body["components"]
+    assert set(components) == {
+        "redis", "workers", "queues", "dead_letters", "tts",
+        "whisper_http", "discord", "model",
+    }
+    assert components["redis"]["ok"] is True
+    assert components["redis"]["latency_ms"] >= 0
+    assert components["workers"]["ok"] is True
+    assert components["workers"]["queues"][main.RESPONSE_QUEUE]["ready"] is True
+    assert components["workers"]["queues"][main.PET_CHECK_QUEUE]["ready"] is True
+    assert components["queues"]["items"][main.RESPONSE_QUEUE] == {"depth": 0, "limit": 8}
+    assert components["queues"]["items"][main.PET_TTS_QUEUE] == {"depth": 0, "limit": None}
+    assert components["dead_letters"]["total"] == 0
+    assert components["tts"]["status"] == "unknown"
+    assert components["tts"]["ok"] is None
+    assert components["whisper_http"]["status"] == "unconfigured"
+    assert components["model"]["status"] == "unconfigured"
+    assert components["discord"]["status"] == "unknown"
+
+
+def test_request_id_is_logged_and_echoed(api, caplog):
+    c, _ = api
+    caplog.set_level(logging.INFO, logger="dorf.api")
+    resp = c.get("/api/avatar_state", headers={"X-Request-ID": "trace-abc"})
+    assert resp.status_code == 200
+    assert resp.headers["X-Request-ID"] == "trace-abc"
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "dorf.api" and "http.request" in record.getMessage()
+    ]
+    assert records
+    assert records[-1].request_id == "trace-abc"
+    assert "path=/api/avatar_state" in records[-1].getMessage()
+
+
+def test_health_reports_redis_down_without_hanging(api, monkeypatch):
+    c, fake = api
+    monkeypatch.setattr(fake, "ping", Mock(side_effect=ConnectionError("down")))
+    resp = c.get("/api/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "degraded"
+    assert body["redis"] is False
+    components = body["components"]
+    assert components["redis"]["status"] == "unavailable"
+    assert components["redis"]["ok"] is False
+    assert components["redis"]["detail"] == "ConnectionError"
+    assert components["workers"]["ok"] is False
+    assert components["queues"]["items"] == {}
+    assert components["dead_letters"]["counts"] == {}
+
+
+def test_health_bounds_a_hung_redis_call(api, monkeypatch):
+    import time
+
+    c, fake = api
+
+    def slow_ping():
+        time.sleep(0.3)
+        return True
+
+    monkeypatch.setattr(main, "_HEALTH_REDIS_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(fake, "ping", slow_ping)
+    started = time.monotonic()
+    response = c.get("/api/health")
+    assert response.status_code == 200
+    assert time.monotonic() - started < 0.25
+    assert response.json()["redis"] is False
+    assert response.json()["status"] == "degraded"
+
+
+def test_health_worker_heartbeat_absence_and_ttl_age(api):
+    c, fake = api
+    fake.delete(f"worker_ready:{main.RESPONSE_QUEUE}")
+    fake.set(f"worker_ready:{main.PET_CHECK_QUEUE}", "owner", ex=12)
+    body = c.get("/api/health").json()
+    workers = body["components"]["workers"]
+    assert body["status"] == "degraded"
+    assert workers["ok"] is False
+    response_state = workers["queues"][main.RESPONSE_QUEUE]
+    assert response_state == {"ready": False, "ttl_seconds": None, "age_seconds": None}
+    check_state = workers["queues"][main.PET_CHECK_QUEUE]
+    assert check_state["ready"] is True
+    assert check_state["ttl_seconds"] == 12
+    assert check_state["age_seconds"] == 3.0
+    assert "response_queue" in workers["detail"]
+
+
+def test_health_reports_queue_depths_limits_and_full_queue(api):
+    c, fake = api
+    fake.lpush(main.PET_TTS_QUEUE, "speech")
+    for _ in range(8):
+        fake.lpush(main.RESPONSE_QUEUE, "job")
+    body = c.get("/api/health").json()
+    queues = body["components"]["queues"]
+    assert queues["items"][main.RESPONSE_QUEUE] == {"depth": 8, "limit": 8}
+    assert queues["items"][main.PET_CHECK_QUEUE] == {"depth": 0, "limit": 8}
+    assert queues["items"][main.PET_TTS_QUEUE] == {"depth": 1, "limit": None}
+    assert queues["ok"] is False
+    assert queues["status"] == "degraded"
+    assert body["status"] == "degraded"
+
+
+def test_health_reports_dead_letters(api):
+    c, fake = api
+    fake.lpush("whisper_dead_queue", "bad-a", "bad-b")
+    fake.lpush("voice_speech_dead_queue", "bad-c")
+    body = c.get("/api/health").json()
+    dead = body["components"]["dead_letters"]
+    assert dead["counts"] == {
+        "whisper_dead_queue": 2,
+        "voice_response_dead_queue": 0,
+        "voice_speech_dead_queue": 1,
+    }
+    assert dead["total"] == 3
+    assert dead["ok"] is False
+    assert body["status"] == "degraded"
+
+
+def test_health_reads_optional_tts_readiness_keys(api):
+    c, fake = api
+    fake.set("tts_ready:kokoro", "1", ex=30)
+    body = c.get("/api/health").json()
+    tts = body["components"]["tts"]
+    assert tts["ok"] is True
+    assert tts["providers"]["kokoro"] == {
+        "ready": True, "status": "ok", "error": None, "ttl_seconds": 30,
+    }
+    assert body["status"] == "ok"
+
+    fake.delete("tts_ready:kokoro")
+    fake.set("tts_error:kokoro", "model missing")
+    body = c.get("/api/health").json()
+    tts = body["components"]["tts"]
+    assert tts["ok"] is False
+    assert tts["providers"]["kokoro"]["status"] == "error"
+    assert tts["providers"]["kokoro"]["error"] == "model missing"
+    assert body["status"] == "degraded"
+
+
+def test_health_optional_whisper_and_model_probes(api, monkeypatch):
+    c, _ = api
+    monkeypatch.setenv("WHISPER_URL", "http://whisper.invalid:9191/inference")
+    monkeypatch.setenv("LMSTUDIO_URL", "http://lmstudio.invalid:1234")
+    calls = []
+
+    def probe(url, timeout=main._HEALTH_HTTP_TIMEOUT_S):
+        calls.append((url, timeout))
+        if "whisper.invalid" in url:
+            return False, "URLError", 1.5
+        return True, None, 2.5
+
+    monkeypatch.setattr(main, "_probe_http", probe)
+    body = c.get("/api/health").json()
+    components = body["components"]
+    assert components["whisper_http"]["status"] == "unavailable"
+    assert components["whisper_http"]["ok"] is False
+    assert components["whisper_http"]["detail"] == "URLError"
+    assert components["model"]["status"] == "ok"
+    assert components["model"]["ok"] is True
+    assert body["status"] == "degraded"
+    assert any(url.endswith("/") for url, _ in calls)
+    assert any(url.endswith("/v1/models") for url, _ in calls)
+    assert all(0 < timeout <= 1 for _, timeout in calls)
+
+
+def test_health_reads_optional_discord_heartbeats(api):
+    import time
+
+    c, fake = api
+    fake.set("discord_heartbeat:derfbot", str(time.time() - 2), ex=30)
+    body = c.get("/api/health").json()
+    discord = body["components"]["discord"]
+    assert discord["ok"] is True
+    assert discord["bots"]["derfbot"]["present"] is True
+    assert discord["bots"]["derfbot"]["ttl_seconds"] == 30
+    assert 1 <= discord["bots"]["derfbot"]["age_seconds"] <= 5
+    assert discord["bots"]["nic_bot"]["present"] is False
+    assert body["status"] == "ok"
+
+
+def test_status_alias_and_metadata_overrides(api, monkeypatch):
+    c, _ = api
+    monkeypatch.setenv("DORF_API_VERSION", "9.9.9")
+    monkeypatch.setenv("GIT_SHA", "abc1234")
+    status = c.get("/api/status")
+    assert status.status_code == 200
+    body = status.json()
+    assert body["version"] == "9.9.9"
+    assert body["git_sha"] == "abc1234"
+    assert body["status"] == "ok"
+    assert body["redis"] is True
+    assert "components" in body
+    assert body["uptime_seconds"] >= 0
+    assert body["timestamp"].endswith("Z")
 
 
 def test_pet_status_checks_token_and_queue_without_submitting(api, monkeypatch):
@@ -521,6 +724,7 @@ def test_openapi_documents_paths_schemas_and_constraints(api):
     expected_paths = {
         "/api/avatar_state",
         "/api/health",
+        "/api/status",
         "/api/pet/status",
         "/api/process_query",
         "/api/fetch_response",
@@ -572,6 +776,11 @@ def test_openapi_documents_paths_schemas_and_constraints(api):
     assert "pattern" not in tts_param["schema"]
     health_schema = spec["paths"]["/api/health"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
     assert health_schema == {"$ref": "#/components/schemas/HealthResponse"}
+    status_schema = spec["paths"]["/api/status"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+    assert status_schema == {"$ref": "#/components/schemas/HealthResponse"}
+    assert {
+        "version", "git_sha", "uptime_seconds", "timestamp", "components",
+    } <= set(schemas["HealthResponse"]["properties"])
     for operation in spec["paths"].values():
         for route in operation.values():
             for status, response_doc in route["responses"].items():

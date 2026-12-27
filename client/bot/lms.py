@@ -1,5 +1,6 @@
 import lmstudio as lms
 import asyncio
+import contextvars
 from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore
 from typing import List, Dict
@@ -11,6 +12,7 @@ from bot.tools.registry import DIAGNOSTIC_TOOLS, PUBLIC_TOOLS, TOOL_QUERY_SUFFIX
 from bot.config import LLM_MAX_CONCURRENCY, LLM_TIMEOUT_S
 from bot.constants import MAX_PREDICTION_ROUNDS
 from bot.chroma import RAGContextBuilder, collection
+from bot.prompts import load_prompt
 
 rag_builder = RAGContextBuilder(collection, search_internet, similarity_threshold=0.5)
 logger = logging.getLogger(__name__)
@@ -44,7 +46,10 @@ async def _run_tool_call(call):
     if not _tool_slots.acquire(blocking=False):
         raise RuntimeError("Model tool capacity exhausted")
     try:
-        work = _tool_pool.submit(call)
+        # ThreadPoolExecutor does not copy ContextVars, so capture the
+        # caller's context explicitly. Tool functions read ToolContext from
+        # this context inside model.act() on the worker thread.
+        work = _tool_pool.submit(contextvars.copy_context().run, call)
     except BaseException:
         _tool_slots.release()
         raise
@@ -52,27 +57,77 @@ async def _run_tool_call(call):
     return await asyncio.wrap_future(work)
 
 
+# The default (server-selected) model stays in `_model` for compatibility with
+# existing callers/tests. Named per-persona models live in `_models` keyed by
+# model name so each model handle is loaded once and reused.
 _model = None
+_models: dict[str | None, object] = {}
 _model_lock = asyncio.Lock()
 
 
-async def get_model():
-    """Load the LM Studio model handle once, off the event loop, and reuse it."""
+def _normalize_model_key(model_key: str | None) -> str | None:
+    if model_key is None:
+        return None
+    if not isinstance(model_key, str):
+        raise TypeError("model key must be a string or None")
+    cleaned = model_key.strip()
+    return cleaned or None
+
+
+async def get_model(model_key: str | None = None):
+    """Load an LM Studio model handle once per model name and reuse it."""
     global _model
-    if _model is None:
+    key = _normalize_model_key(model_key)
+    if key is None:
+        if _model is not None:
+            return _model
         async with _model_lock:
             if _model is None:
-                _model = await _run_tool_call(lms.llm)
-    return _model
+                cached = _models.get(None)
+                if cached is not None:
+                    _model = cached
+                else:
+                    _model = await _run_tool_call(lms.llm)
+                    _models[None] = _model
+        return _model
+
+    cached = _models.get(key)
+    if cached is not None:
+        return cached
+    async with _model_lock:
+        cached = _models.get(key)
+        if cached is None:
+            cached = await _run_tool_call(lambda: lms.llm(key))
+            _models[key] = cached
+    return cached
 
 
-async def respond_chat(chat: "lms.Chat", *, timeout: float | None = None) -> str:
-    """Send one chat to the loaded LM Studio model off the event loop."""
+def clear_model_cache() -> None:
+    """Drop cached model handles (test/admin reload helper)."""
+    global _model, _model_lock
+    _model = None
+    _models.clear()
+    _model_lock = asyncio.Lock()
+
+
+async def respond_chat(
+    chat: "lms.Chat",
+    *,
+    timeout: float | None = None,
+    model_key: str | None = None,
+    config: dict | None = None,
+) -> str:
+    """Send one chat to the configured LM Studio model off the event loop."""
     loop = asyncio.get_running_loop()
     effective_timeout = _LLM_CALL_TIMEOUT_S if timeout is None else timeout
+    key = _normalize_model_key(model_key)
 
     async def _run():
-        model = await get_model()
+        model = await (get_model(key) if key is not None else get_model())
+        if config:
+            return await loop.run_in_executor(
+                _chat_pool, lambda: model.respond(chat, config=config)
+            )
         return await loop.run_in_executor(_chat_pool, lambda: model.respond(chat))
 
     try:
@@ -102,120 +157,80 @@ async def respond_chat(chat: "lms.Chat", *, timeout: float | None = None) -> str
     return content if isinstance(content, str) else str(content)
 
 
+async def _respond_with_prompt(
+    model,
+    *,
+    prompt_name: str,
+    stage: str,
+    query: str | None = None,
+) -> str:
+    """Shared prompt-based model call with timeout and config-error handling."""
+    loop = asyncio.get_event_loop()
+    chat = lms.Chat(load_prompt(prompt_name))
+    if query is not None:
+        chat.add_user_message(query)
+    try:
+        result = await asyncio.wait_for(
+            loop.run_in_executor(
+                None,
+                lambda: model.respond(
+                    chat,
+                    on_message=chat.append,
+                ),
+            ),
+            timeout=_LLM_CALL_TIMEOUT_S,
+        )
+        return result  # assuming this is text
+    except Exception as e:
+        logger.error("model.failed stage=%s error=%s", stage, type(e).__name__)
+        if "bosToken" in str(e) or "ValidationError" in str(e):
+            raise LLMConfigError(
+                "Model configuration issue: the LM Studio model's prompt template is missing required fields. Please check your LM Studio model configuration."
+            ) from e
+        raise
+
+
 async def wrap_model_to_indian_translate(
     model, query, on_message=None, callback=None
 ) -> str:
-    """Wrap a synchronous call in an async context if necessary."""
-    loop = asyncio.get_event_loop()
-    chat = lms.Chat(
-        "you translate the text from english to indian marathi language. no preamble / notes",
+    """Translate English text to Indian Marathi using the tracked prompt."""
+    return await _respond_with_prompt(
+        model,
+        prompt_name="translate_to_indian",
+        stage="wrap_model_to_indian_translate",
+        query=query,
     )
-    chat.add_user_message(query)
-    try:
-        result = await asyncio.wait_for(
-            loop.run_in_executor(
-                None,
-                lambda: model.respond(
-                    chat,
-                    on_message=chat.append,
-                ),
-            ),
-            timeout=_LLM_CALL_TIMEOUT_S,
-        )
-        return result  # assuming this is text
-    except Exception as e:
-        logger.error("model.failed stage=wrap_model_to_indian_translate error=%s", type(e).__name__)
-        if "bosToken" in str(e) or "ValidationError" in str(e):
-            raise LLMConfigError(
-                "Model configuration issue: the LM Studio model's prompt template is missing required fields. Please check your LM Studio model configuration."
-            ) from e
-        raise
 
 
 async def wrap_model_qa_insult(model) -> str:
-    """Wrap a synchronous call in an async context if necessary."""
-    loop = asyncio.get_event_loop()
-    chat = lms.Chat(
-        "You come up with 1 sick burn / insult aimed at someone's QA skills (pytest, bdd, selenium, etc). no preamble / notes, just 1 burn",
+    """Generate one QA insult using the tracked prompt."""
+    return await _respond_with_prompt(
+        model,
+        prompt_name="qa_insult",
+        stage="wrap_model_qa_insult",
     )
-    # chat.add_user_message(query)
-    try:
-        result = await asyncio.wait_for(
-            loop.run_in_executor(
-                None,
-                lambda: model.respond(
-                    chat,
-                    on_message=chat.append,
-                ),
-            ),
-            timeout=_LLM_CALL_TIMEOUT_S,
-        )
-        return result  # assuming this is text
-    except Exception as e:
-        logger.error("model.failed stage=wrap_model_qa_insult error=%s", type(e).__name__)
-        if "bosToken" in str(e) or "ValidationError" in str(e):
-            raise LLMConfigError(
-                "Model configuration issue: the LM Studio model's prompt template is missing required fields. Please check your LM Studio model configuration."
-            ) from e
-        raise
 
 
 async def wrap_model_from_indian_translate(
     model, query, on_message=None, callback=None
 ) -> str:
-    """Wrap a synchronous call in an async context if necessary."""
-    loop = asyncio.get_event_loop()
-    chat = lms.Chat(
-        "you translate the text from the indian marathi language to english. no preamble / notes",
+    """Translate Indian Marathi text to English using the tracked prompt."""
+    return await _respond_with_prompt(
+        model,
+        prompt_name="translate_from_indian",
+        stage="wrap_model_from_indian_translate",
+        query=query,
     )
-    chat.add_user_message(query)
-    try:
-        result = await asyncio.wait_for(
-            loop.run_in_executor(
-                None,
-                lambda: model.respond(
-                    chat,
-                    on_message=chat.append,
-                ),
-            ),
-            timeout=_LLM_CALL_TIMEOUT_S,
-        )
-        return result  # assuming this is text
-    except Exception as e:
-        logger.error("model.failed stage=wrap_model_from_indian_translate error=%s", type(e).__name__)
-        if "bosToken" in str(e) or "ValidationError" in str(e):
-            raise LLMConfigError(
-                "Model configuration issue: the LM Studio model's prompt template is missing required fields. Please check your LM Studio model configuration."
-            ) from e
-        raise
 
 
 async def wrap_model(model, query, on_message=None, callback=None) -> str:
-    """Wrap a synchronous call in an async context if necessary."""
-    loop = asyncio.get_event_loop()
-    chat = lms.Chat(
-        "You summarize the most relevant context information based on the query, bullet points are preferred. no preamble / notes",
+    """Summarize context for a query using the tracked prompt."""
+    return await _respond_with_prompt(
+        model,
+        prompt_name="summarize_context",
+        stage="wrap_model",
+        query=query,
     )
-    chat.add_user_message(query)
-    try:
-        result = await asyncio.wait_for(
-            loop.run_in_executor(
-                None,
-                lambda: model.respond(
-                    chat,
-                    on_message=chat.append,
-                ),
-            ),
-            timeout=_LLM_CALL_TIMEOUT_S,
-        )
-        return result  # assuming this is text
-    except Exception as e:
-        logger.error("model.failed stage=wrap_model error=%s", type(e).__name__)
-        if "bosToken" in str(e) or "ValidationError" in str(e):
-            raise LLMConfigError(
-                "Model configuration issue: the model's prompt template is missing required fields (bosToken). Please check your LM Studio model configuration."
-            ) from e
-        raise
 
 
 async def wrap_model_act(model, query, tools, on_message=None, callback=None) -> str:

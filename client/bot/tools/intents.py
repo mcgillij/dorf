@@ -28,12 +28,16 @@ _DATETIME_PATTERNS = [
     r"\bwhat month (is it|are we)\b",
 ]
 
-# Weather (get_current_weather tool)
+# Weather (get_current_weather / get_weather_forecast tools)
 _WEATHER_PATTERNS = [
     r"\bweather\b",
+    r"\bforecast\b",
     r"how (cold|hot|warm) is it",
     r"temperature (outside|today|right now)",
     r"raining",
+    r"(will it|is it going to) (rain|snow)",
+    r"(rain|snow) (tomorrow|this week|next \w+)",
+    r"next \d+ days?",
 ]
 
 # Disk space (get_disk_usage tool)
@@ -93,6 +97,14 @@ _HEALTH_PATTERNS = [
     r"check (the )?(url|link|website|site|endpoint|service)",
 ]
 
+# Reminders (create_reminder / list_reminders / cancel_reminder tools)
+_REMINDER_PATTERNS = [
+    r"\bremind me\b",
+    r"\b(?:set|create|add|make)\s+(?:me\s+)?(?:a\s+|an\s+|my\s+)?reminder\b",
+    r"\b(?:cancel|delete|remove)\s+(?:a\s+|an\s+|my\s+)?reminder\b",
+    r"\breminders?\b",
+]
+
 _COMPILED = (
     [re.compile(p, re.IGNORECASE) for p in _SERVICE_PATTERNS]
     + [re.compile(p, re.IGNORECASE) for p in _DATETIME_PATTERNS]
@@ -105,6 +117,7 @@ _COMPILED = (
     + [re.compile(p, re.IGNORECASE) for p in _GPU_PATTERNS]
     + [re.compile(p, re.IGNORECASE) for p in _FAILED_PATTERNS]
     + [re.compile(p, re.IGNORECASE) for p in _HEALTH_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _REMINDER_PATTERNS]
 )
 
 

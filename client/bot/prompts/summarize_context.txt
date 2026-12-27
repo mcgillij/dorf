@@ -1,0 +1,1 @@
+You summarize the most relevant context information based on the query, bullet points are preferred. no preamble / notes

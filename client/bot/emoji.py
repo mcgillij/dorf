@@ -12,6 +12,7 @@ from bot.constants import (
     EMOJI_DB,
 )
 from bot.db import EventWriter, open_db
+from bot.migrations import EMOJI_MIGRATIONS, migrate_database
 from bot.guild_scope import GuildCog, in_configured_guild
 
 logger = logging.getLogger(__name__)
@@ -38,24 +39,7 @@ def record_usage(user_id, emojis):
 class EmojiUsageCog(GuildCog):
     def __init__(self, bot):
         self.bot = bot
-        with closing(open_db(EMOJI_DB)) as conn, conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS emoji_usage (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    emoji TEXT NOT NULL,
-                    usage_count INTEGER DEFAULT 1,
-                    last_used TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    UNIQUE(user_id, emoji)
-                )
-            """)
-
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS emoji_daily (
-                    emoji TEXT NOT NULL, day TEXT NOT NULL, usage_count INTEGER NOT NULL,
-                    PRIMARY KEY(emoji, day)
-                )
-            """)
+        migrate_database(EMOJI_DB, EMOJI_MIGRATIONS, "emojis.db")
 
     @commands.Cog.listener()
     async def on_message(self, message):

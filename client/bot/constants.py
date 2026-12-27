@@ -1,47 +1,85 @@
 import os
 
-# Define constants for queue names
-DERF_RESPONSE_QUEUE = "voice_response_queue"
-DERF_RESPONSE_KEY_PREFIX = "response_queue"
-DERF_SUMMARIZER_QUEUE = "summarizer_queue"
-DERF_RESPONSE_KEY = "response"
-DERF_AUDIO_QUEUE = "audio_queue"
-DERF_PLAYBACK_QUEUE = "playback_queue"
+from bot.contract import CONTRACT
 
-SUMMARIZER_RESPONSE_KEY = "summarizer"
+_QUEUES = CONTRACT["queues"]
+_KEY_PREFIXES = CONTRACT["key_prefixes"]
+_KEYS = CONTRACT["keys"]
+_LIMITS = CONTRACT["limits"]
 
-NIC_RESPONSE_QUEUE = "voice_nic_response_queue"
-NIC_RESPONSE_KEY_PREFIX = "response_nic_queue"
-NIC_SUMMARIZER_QUEUE = "nic_summarizer_queue"
-NIC_RESPONSE_KEY = "response_nic"
-NIC_AUDIO_QUEUE = "audio_nic_queue"
-NIC_PLAYBACK_QUEUE = "playback_nic_queue"
+# Define constants for queue names. Values come from shared/contract.json so
+# the API and client cannot drift.
+DERF_RESPONSE_QUEUE = _QUEUES["voice_response"]
+DERF_RESPONSE_KEY_PREFIX = _QUEUES["derf_response"]
+DERF_SUMMARIZER_QUEUE = _QUEUES["summarizer"]
+DERF_RESPONSE_KEY = _KEY_PREFIXES["response"]
+DERF_AUDIO_QUEUE = _QUEUES["audio"]
+DERF_PLAYBACK_QUEUE = _QUEUES["playback"]
+
+SUMMARIZER_RESPONSE_KEY = _KEY_PREFIXES["summarizer"]
+
+NIC_RESPONSE_QUEUE = _QUEUES["voice_nic_response"]
+NIC_RESPONSE_KEY_PREFIX = _QUEUES["nic_response"]
+NIC_SUMMARIZER_QUEUE = _QUEUES["nic_summarizer"]
+NIC_RESPONSE_KEY = _KEY_PREFIXES["response_nic"]
+NIC_AUDIO_QUEUE = _QUEUES["nic_audio"]
+NIC_PLAYBACK_QUEUE = _QUEUES["nic_playback"]
 
 # Redis queue names as constants
-WHISPER_QUEUE = "whisper_queue"
-WHISPER_INFLIGHT_QUEUE = "whisper_inflight_queue"
-WHISPER_DEAD_QUEUE = "whisper_dead_queue"
-VOICE_RESPONSE_QUEUE = "voice_response_queue"
-VOICE_NIC_RESPONSE_QUEUE = "voice_nic_response_queue"
+WHISPER_QUEUE = _QUEUES["whisper"]
+WHISPER_INFLIGHT_QUEUE = _QUEUES["whisper_inflight"]
+WHISPER_DEAD_QUEUE = _QUEUES["whisper_dead"]
+VOICE_RESPONSE_QUEUE = _QUEUES["voice_response"]
+VOICE_NIC_RESPONSE_QUEUE = _QUEUES["voice_nic_response"]
 # Items that keep failing after retries go here for postmortem instead of
 # vanishing.
-VOICE_RESPONSE_DEAD_QUEUE = "voice_response_dead_queue"
-VOICE_SPEECH_DEAD_QUEUE = "voice_speech_dead_queue"
+VOICE_RESPONSE_DEAD_QUEUE = _QUEUES["voice_response_dead"]
+VOICE_SPEECH_DEAD_QUEUE = _QUEUES["voice_speech_dead"]
 # Per-bot control queues: a shared control queue plus competing BLPOP consumers
 # meant a "stop" could be consumed by the wrong bot and leave the other talking.
-VOICE_CONTROL_DERF_QUEUE = "voice_control_derf_queue"
-VOICE_CONTROL_NIC_QUEUE = "voice_control_nic_queue"
+VOICE_CONTROL_DERF_QUEUE = _QUEUES["voice_control_derf"]
+VOICE_CONTROL_NIC_QUEUE = _QUEUES["voice_control_nic"]
 
 # Per-room and persona watermark for cancelling older speech jobs.
-VOICE_STOP_KEY_PREFIX = "voice_stop_before"
+VOICE_STOP_KEY_PREFIX = _KEY_PREFIXES["voice_stop_before"]
+
+# Shared pet/API queue and Redis key contract values. Worker code can import
+# these instead of maintaining local copies.
+RESPONSE_QUEUE = _QUEUES["response"]
+PET_CHECK_QUEUE = _QUEUES["pet_check"]
+PET_TTS_QUEUE = _QUEUES["pet_tts"]
+PET_RESPONSE_KEY_PREFIX = _KEY_PREFIXES["pet_response"]
+PET_RESULT_KEY_PREFIX = _KEY_PREFIXES["pet_result"]
+PET_STAGE_KEY_PREFIX = _KEY_PREFIXES["pet_stage"]
+PET_TTS_KEY_PREFIX = _KEY_PREFIXES["pet_tts"]
+PET_SUBMISSION_KEY_PREFIX = _KEY_PREFIXES["pet_submission"]
+PET_TTS_REQUESTED_KEY_PREFIX = _KEY_PREFIXES["pet_tts_requested"]
+PET_TTS_ERROR_KEY_PREFIX = _KEY_PREFIXES["pet_tts_error"]
+MENTION_MAP_KEY_PREFIX = _KEY_PREFIXES["mention_map"]
+WORKER_READY_KEY_PREFIX = _KEY_PREFIXES["worker_ready"]
+TTS_READY_KEY_PREFIX = _KEY_PREFIXES["tts_ready"]
+TTS_ERROR_KEY_PREFIX = _KEY_PREFIXES["tts_error"]
+DISCORD_HEARTBEAT_KEY_PREFIX = _KEY_PREFIXES["discord_heartbeat"]
+AVATAR_STATE_KEY = _KEYS["avatar_state"]
+
+RESPONSE_TTL_S = _LIMITS["response_ttl_s"]
+PET_TTS_TTL_S = _LIMITS["pet_tts_ttl_s"]
+PET_TTS_ERROR_TTL_S = _LIMITS["pet_tts_error_ttl_s"]
+TTS_READY_TTL_S = _LIMITS["tts_ready_ttl_s"]
+TTS_ERROR_TTL_S = _LIMITS["tts_error_ttl_s"]
+WORKER_READY_TTL_S = _LIMITS["worker_ready_ttl_s"]
+QUEUE_LIMIT = _LIMITS["queue_limit"]
+PROMPT_MAX_CHARS = _LIMITS["prompt_max_chars"]
+RESPONSE_JOB_DEADLINE_S = _LIMITS["response_job_deadline_s"]
+CLIENT_RESPONSE_WAIT_MAX_S = _LIMITS["client_response_wait_max_s"]
 
 # TTS Voice Settings
 # Backend selection: registry key in bot/tts (PROVIDER_CLASSES). Unknown names
 # fail loudly with the available list when the first consumer calls
 # get_provider().
 TTS_PROVIDER = os.getenv("TTS_PROVIDER", "kokoro")
-TTS_VOICE = "am_adam"
-TTS_VOICE_NICOLE = "af_nicole"
+TTS_VOICE = os.getenv("TTS_VOICE", "am_adam")
+TTS_VOICE_NICOLE = os.getenv("TTS_VOICE_NICOLE", "af_nicole")
 
 # LLM Search assist
 MAX_PREDICTION_ROUNDS = 10

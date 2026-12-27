@@ -26,8 +26,18 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
 - `GET /api/tts/{unique_id}` serves the pet's WAV when synthesis has finished.
   On HTTP 404, `X-Dorf-TTS-State` reports `pending`, `failed`, or `unavailable`.
 - `GET /api/avatar_state` returns `"idle"` if the Redis key is missing, or HTTP 503 if the read fails.
-- `GET /api/health` reports whether the API is running and whether its Redis ping
-  succeeds. `just check` requires `redis: true` in the response.
+- `GET /api/health` (alias `GET /api/status`) keeps `status` and `redis` for
+  simple probes and adds `version`, `git_sha`, `uptime_seconds`, `timestamp`, and
+  a `components` map. Components report Redis ping latency, required worker
+  heartbeat ages (`worker_ready:*`), queue depths and limits, dead-letter counts,
+  TTS readiness (`tts_ready:*`/`tts_error:*` when reported), optional Whisper
+  HTTP (`WHISPER_URL`) and model endpoint (`LMSTUDIO_URL`/`LLM_HOST`) probes,
+  and optional Discord heartbeats (`discord_heartbeat:*`). Optional components
+  are marked `unconfigured`/`unknown` instead of failing basic readiness.
+  `status` becomes `degraded` when Redis, a required worker, a full queue, dead
+  letters, or a configured optional dependency is unhealthy; probes still see
+  HTTP 200 and `redis: true`. `just check` uses these deep checks and skips
+  unconfigured optional components.
 - `GET /api/pet/status` checks access, Redis, and both pet reply workers for Android’s **Test** button. It returns HTTP 503 when authentication is unconfigured or a reply worker is unavailable.
 
 ## API contract
@@ -53,6 +63,11 @@ The API reads this file relative to `main.py`.
 | `REDIS_DB` | no (default `0`) | Must match the client. |
 | `DORF_API_TOKEN` | recommended | Set the same value for Godot, which sends it as `X-Dorf-Token`. Clients with this token can still use the API directly. |
 | `DORF_TAILSCALE_LOGIN` | for Android | Exact login of the allowed Tailscale user. Serve supplies the identity header. |
+| `DORF_API_VERSION` | no | Overrides the API version reported by `/api/health`. |
+| `GIT_SHA` / `DORF_GIT_SHA` | no | Overrides the git SHA reported by `/api/health`; otherwise read best-effort from `.git`. |
+| `WHISPER_URL` | no | Enables the optional Whisper HTTP health component (short timeout). |
+| `LMSTUDIO_URL` / `LM_STUDIO_URL` / `LMSTUDIO_HOST` / `LLM_HOST` | no | Enables the optional model endpoint health component (short timeout). |
+| `TTS_PROVIDER` | no | Adds this provider name to the optional TTS readiness lookup (default `kokoro` from the shared contract). |
 
 Bind the API to loopback when using Serve identity. Other processes on the server are trusted. A user-owned phone signed in to the allowed account can use the private HTTPS route. With this setting enabled, protected routes require that login or a valid desktop token. Leaving both settings empty retains the legacy unauthenticated local mode.
 

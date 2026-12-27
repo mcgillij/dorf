@@ -4,6 +4,7 @@ import discord
 from discord.ext import commands
 
 from bot.db import open_db
+from bot.migrations import QUOTES_MIGRATIONS, apply_migrations
 from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
@@ -82,33 +83,13 @@ class QuoteCog(commands.Cog):
         self.bot = bot
         self.quote_emoji = "🏆"
         self.db = open_db(QUOTE_DB)
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            self.db.execute("""
-                CREATE TABLE IF NOT EXISTS quotes (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    author TEXT,
-                    quote_text TEXT NOT NULL,
-                    added_by TEXT,
-                    added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    source TEXT,
-                    pinned BOOLEAN DEFAULT 0,
-                    guild_id INTEGER,
-                    channel_id INTEGER
-                )
-            """)
-            # Older rows have no trustworthy audience. Preserve them with NULL scope.
-            columns = {row[1] for row in self.db.execute("PRAGMA table_info(quotes)")}
-            if "pinned" not in columns:
-                self.db.execute(
-                    "ALTER TABLE quotes ADD COLUMN pinned BOOLEAN DEFAULT 0"
-                )
-            for column in ("guild_id", "channel_id"):
-                if column not in columns:
-                    self.db.execute(f"ALTER TABLE quotes ADD COLUMN {column} INTEGER")
-            self.db.execute(
-                "CREATE INDEX IF NOT EXISTS quote_audience ON quotes(guild_id, channel_id, id)"
-            )
+        # Older rows have no trustworthy audience. Migrations preserve them with NULL scope.
+        apply_migrations(
+            self.db,
+            QUOTES_MIGRATIONS,
+            "quotes.db",
+            path=QUOTE_DB,
+        )
 
     def cog_unload(self):
         self.db.close()

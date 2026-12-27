@@ -8,13 +8,21 @@ from hashlib import sha256
 from time import perf_counter
 from pydub import AudioSegment
 
+from bot import personas
 from bot.config import AvatarState
+from bot.log_context import raw_request_id, request_id_context
 from bot.redis_client import async_redis_client
 from bot.statemanager import avatar_activity
 from bot.voice_jobs import PlaybackJob, TTSJob
 from bot.workers.speech_queue import SpeechQueue
 from bot.workers.stop_flags import stop_requested
 from bot.tts import synthesize
+from bot.tts.health import (
+    failure_metadata,
+    publish_tts_error,
+    start_tts_readiness,
+    stop_tts_readiness,
+)
 from bot.constants import (
     DERF_AUDIO_QUEUE,
     DERF_PLAYBACK_QUEUE,
@@ -56,6 +64,31 @@ def _synthesize_opus(text, tts_voice, opus_path) -> None:
         os.replace(temporary_opus, opus_path)
 
 
+def resolve_tts_voice(persona: str, fallback: str) -> str:
+    """Return the configured persona voice, falling back to legacy constants."""
+    try:
+        configured = personas.get_persona(persona).voice
+    except Exception as error:
+        logger.warning(
+            "audio_worker.persona_voice_fallback persona=%s error=%s",
+            persona,
+            type(error).__name__,
+        )
+        return fallback
+    return configured or fallback
+
+
+def _spoken_text(text: str, persona: str) -> str:
+    """Bound spoken text with the persona's configured max_spoken_chars."""
+    try:
+        limit = personas.get_persona(persona).max_spoken_chars
+    except Exception:
+        return text
+    if not limit or len(text) <= limit:
+        return text
+    return text[:limit].rstrip() or text[:limit]
+
+
 async def _synthesize_job(job: TTSJob, bot, tts_voice, opus_path) -> bool:
     speech = job.speech
     session = bot.voice_session
@@ -68,8 +101,11 @@ async def _synthesize_job(job: TTSJob, bot, tts_voice, opus_path) -> bool:
     if not os.path.isfile(opus_path):
         started = perf_counter()
         loop = asyncio.get_running_loop()
+        spoken = _spoken_text(job.text, speech.persona)
         async with avatar_activity(bot, AvatarState.THINKING):
-            await loop.run_in_executor(_TTS_EXECUTOR, _synthesize_opus, job.text, tts_voice, opus_path)
+            await loop.run_in_executor(
+                _TTS_EXECUTOR, _synthesize_opus, spoken, tts_voice, opus_path
+            )
         logger.info(
             "audio_worker.synthesis_ready trace_id=%s unique_id=%s elapsed_ms=%d",
             speech.trace_id,
@@ -96,60 +132,96 @@ async def audio_task(queue_name, playback_queue_name, tts_voice, bot_instance):
         TTS_PROVIDER,
         output_dir,
     )
-    while True:
-        try:
-            raw, _ = await queue.receive()
-            if raw is None:
-                continue
+    readiness_task = start_tts_readiness(queue.redis, TTS_PROVIDER, tts_voice)
+    try:
+        while True:
             try:
-                job = TTSJob.decode(
-                    raw, room=bot_instance.voice_session.room, persona=bot_instance.persona
-                )
-            except (ValueError, KeyError, TypeError):
-                await queue.dead_letter(raw, "invalid_job")
-                continue
-
-            # Keep a complete artifact available if Redis loses a reply to the handoff.
-            identity = f"{queue_name}\0{job.speech.trace_id}\0{job.unique_id}\0{job.line_number}"
-            digest = sha256(identity.encode()).hexdigest()
-            marker = f"voice_speech_published:{digest}"
-            if await queue.redis.exists(marker):
-                await queue.settle(raw)
-                continue
-            opus_path = os.path.join(output_dir, f"{digest}.opus")
-            try:
-                ready = await _synthesize_job(job, bot_instance, tts_voice, opus_path)
+                raw, _ = await queue.receive()
+                if raw is None:
+                    continue
+                with request_id_context(raw_request_id(raw)):
+                    await _process_audio_job(
+                        queue, raw, bot_instance, tts_voice, output_dir,
+                        queue_name, playback_queue_name,
+                    )
             except Exception:
-                logger.exception("audio_worker.synthesis_failed trace_id=%s", job.speech.trace_id)
-                _remove_opus(opus_path)
-                if job.attempt == 1 and not job.speech.is_expired():
-                    retry = replace(job, attempt=2)
-                    await queue.settle(raw, queue_name, retry.encode())
-                else:
-                    await queue.dead_letter(raw, "synthesis_failed", job)
-                continue
+                logger.exception("audio_worker.loop_error queue=%s", queue_name)
+                await asyncio.sleep(1)
+    finally:
+        await stop_tts_readiness(readiness_task)
 
-            if not ready:
-                _remove_opus(opus_path)
-                await queue.settle(raw)
-                continue
-            playback = PlaybackJob(job.unique_id, opus_path, job.speech)
-            await queue.settle(raw, playback_queue_name, playback.encode(), marker=marker)
-            logger.info(
-                "audio_worker.enqueued_playback trace_id=%s unique_id=%s",
-                job.speech.trace_id,
-                job.unique_id,
+
+async def _process_audio_job(
+    queue, raw, bot_instance, tts_voice, output_dir, queue_name, playback_queue_name
+):
+    try:
+        job = TTSJob.decode(
+            raw, room=bot_instance.voice_session.room, persona=bot_instance.persona
+        )
+    except (ValueError, KeyError, TypeError):
+        await queue.dead_letter(raw, "invalid_job")
+        return
+
+    # Keep a complete artifact available if Redis loses a reply to the handoff.
+    identity = f"{queue_name}\0{job.speech.trace_id}\0{job.unique_id}\0{job.line_number}"
+    digest = sha256(identity.encode()).hexdigest()
+    marker = f"voice_speech_published:{digest}"
+    if await queue.redis.exists(marker):
+        await queue.settle(raw)
+        return
+    opus_path = os.path.join(output_dir, f"{digest}.opus")
+    try:
+        ready = await _synthesize_job(job, bot_instance, tts_voice, opus_path)
+    except Exception as e:
+        metadata = failure_metadata(
+            e, provider=TTS_PROVIDER, voice=tts_voice
+        )
+        logger.exception(
+            "audio_worker.synthesis_failed trace_id=%s provider=%s voice=%s error=%s",
+            job.speech.trace_id,
+            metadata["provider"],
+            metadata["voice"],
+            metadata["error_type"],
+        )
+        _remove_opus(opus_path)
+        await publish_tts_error(
+            queue.redis,
+            provider=TTS_PROVIDER,
+            voice=tts_voice,
+            error=e,
+            source="audio_worker",
+            extra={
+                "trace_id": job.speech.trace_id,
+                "unique_id": job.unique_id,
+            },
+        )
+        if job.attempt == 1 and not job.speech.is_expired():
+            retry = replace(job, attempt=2)
+            await queue.settle(raw, queue_name, retry.encode())
+        else:
+            await queue.dead_letter(
+                raw, "synthesis_failed", job, extra=metadata
             )
-        except Exception:
-            logger.exception("audio_worker.loop_error queue=%s", queue_name)
-            await asyncio.sleep(1)
+        return
+
+    if not ready:
+        _remove_opus(opus_path)
+        await queue.settle(raw)
+        return
+    playback = PlaybackJob(job.unique_id, opus_path, job.speech)
+    await queue.settle(raw, playback_queue_name, playback.encode(), marker=marker)
+    logger.info(
+        "audio_worker.enqueued_playback trace_id=%s unique_id=%s",
+        job.speech.trace_id,
+        job.unique_id,
+    )
 
 
 async def nic_audio_task(bot):
     await audio_task(
         queue_name=NIC_AUDIO_QUEUE,
         playback_queue_name=NIC_PLAYBACK_QUEUE,
-        tts_voice=TTS_VOICE_NICOLE,
+        tts_voice=resolve_tts_voice("nic", TTS_VOICE_NICOLE),
         bot_instance=bot,
     )
 
@@ -158,6 +230,6 @@ async def derf_audio_task(bot):
     await audio_task(
         queue_name=DERF_AUDIO_QUEUE,
         playback_queue_name=DERF_PLAYBACK_QUEUE,
-        tts_voice=TTS_VOICE,
+        tts_voice=resolve_tts_voice("derf", TTS_VOICE),
         bot_instance=bot,
     )

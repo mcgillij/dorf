@@ -15,6 +15,7 @@ import pandas as pd
 
 from bot.constants import METRICS_DB, EMOJI_DB
 from bot.db import EventWriter, open_db
+from bot.migrations import METRICS_MIGRATIONS, migrate_database
 from bot.guild_scope import GuildCog, in_configured_guild
 
 logger = logging.getLogger(__name__)
@@ -63,36 +64,7 @@ class Metrics(GuildCog):
         self.user_cache = {}
 
     def ensure_tables(self):
-        with closing(open_db(METRICS_DB)) as conn, conn:
-            c = conn.cursor()
-            c.execute("""
-                CREATE TABLE IF NOT EXISTS bot_usage (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    type TEXT,
-                    name TEXT,
-                    user_id INTEGER,
-                    channel_id INTEGER,
-                    guild_id INTEGER,
-                    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-            c.execute("""
-                CREATE TABLE IF NOT EXISTS weekly_metrics (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    week TEXT,
-                    guild_id INTEGER,
-                    type TEXT,
-                    name TEXT,
-                    count INTEGER,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-            if "guild_id" not in {row[1] for row in c.execute("PRAGMA table_info(weekly_metrics)")}:
-                c.execute("ALTER TABLE weekly_metrics ADD COLUMN guild_id INTEGER")
-            c.execute("""
-                CREATE INDEX IF NOT EXISTS weekly_metrics_lookup
-                ON weekly_metrics (week, type, name)
-            """)
+        migrate_database(METRICS_DB, METRICS_MIGRATIONS, "metrics.db")
 
     @staticmethod
     def _record(kind, name, user, channel, guild):

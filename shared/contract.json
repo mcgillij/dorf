@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "queues": {
+    "response": "response_queue",
+    "pet_check": "pet_check_queue",
+    "pet_tts": "pet_tts_queue",
+    "derf_response": "response_queue",
+    "nic_response": "response_nic_queue",
+    "voice_response": "voice_response_queue",
+    "voice_nic_response": "voice_nic_response_queue",
+    "summarizer": "summarizer_queue",
+    "nic_summarizer": "nic_summarizer_queue",
+    "audio": "audio_queue",
+    "nic_audio": "audio_nic_queue",
+    "playback": "playback_queue",
+    "nic_playback": "playback_nic_queue",
+    "whisper": "whisper_queue",
+    "whisper_inflight": "whisper_inflight_queue",
+    "whisper_dead": "whisper_dead_queue",
+    "voice_response_dead": "voice_response_dead_queue",
+    "voice_speech_dead": "voice_speech_dead_queue",
+    "voice_control_derf": "voice_control_derf_queue",
+    "voice_control_nic": "voice_control_nic_queue"
+  },
+  "key_prefixes": {
+    "response": "response",
+    "pet_response": "pet_response",
+    "pet_result": "pet_result",
+    "pet_stage": "pet_stage",
+    "pet_tts": "pet_tts",
+    "pet_submission": "pet_submission",
+    "pet_tts_requested": "pet_tts_requested",
+    "pet_tts_error": "pet_tts_error",
+    "response_nic": "response_nic",
+    "response_nic_queue": "response_nic_queue",
+    "summarizer": "summarizer",
+    "mention_map": "mention_map",
+    "worker_ready": "worker_ready",
+    "tts_ready": "tts_ready",
+    "tts_error": "tts_error",
+    "discord_heartbeat": "discord_heartbeat",
+    "voice_stop_before": "voice_stop_before"
+  },
+  "keys": {
+    "avatar_state": "avatar_state"
+  },
+  "patterns": {
+    "request_id": "[A-Za-z0-9._-]{1,128}",
+    "id": "[A-Za-z0-9_-]{1,128}",
+    "session_id": "[A-Za-z0-9_-]{1,128}",
+    "idempotency_key": "[A-Za-z0-9_-]{1,128}"
+  },
+  "limits": {
+    "queue_limit": 8,
+    "prompt_max_chars": 4000,
+    "query_body_max_bytes": 131072,
+    "followup_question_max_chars": 1000,
+    "followup_answer_max_chars": 4000,
+    "submission_ttl_s": 3600,
+    "response_ttl_s": 3600,
+    "response_job_deadline_s": 120,
+    "client_response_wait_max_s": 120,
+    "api_response_max_wait_s": 125,
+    "pet_tts_ttl_s": 600,
+    "pet_tts_requested_ttl_s": 600,
+    "pet_tts_retry_cooldown_s": 15,
+    "worker_ready_ttl_s": 15,
+    "tts_ready_ttl_s": 15,
+    "tts_error_ttl_s": 300,
+    "pet_tts_error_ttl_s": 600,
+    "dead_letter_limit": 200
+  },
+  "queue_limits": {
+    "response_queue": 8,
+    "pet_check_queue": 8
+  },
+  "pet_checks": [
+    {
+      "id": "service health",
+      "label": "Service health",
+      "stage": "checking_services"
+    },
+    {
+      "id": "gpu load",
+      "label": "GPU load",
+      "stage": "checking_gpu"
+    }
+  ],
+  "payloads": {
+    "process_query": {
+      "required": ["query"],
+      "optional": ["client", "context", "session_id"],
+      "mobile_client": "android",
+      "prompt": {
+        "field": "query",
+        "min_chars": 1,
+        "max_chars": 4000,
+        "not_blank": true
+      },
+      "context": {
+        "requires_client": "android",
+        "fields": {
+          "question": {"type": "string", "max_chars": 1000},
+          "answer": {"type": "string", "max_chars": 4000}
+        }
+      },
+      "session_id": {"type": "string", "pattern": "id"}
+    },
+    "queued_task": {
+      "required": ["unique_id", "message", "source"],
+      "optional": ["context", "session_id", "allow_diagnostics", "queued_at", "deadline"],
+      "sources": ["android", "godot"],
+      "id_pattern": "id",
+      "message_max_chars": 4000,
+      "deadline_seconds": 120,
+      "context_fields": {
+        "question": 1000,
+        "answer": 4000
+      }
+    },
+    "idempotency_key": {
+      "header": "Idempotency-Key",
+      "pattern": "idempotency_key"
+    },
+    "request_id": {
+      "header": "X-Request-ID",
+      "pattern": "request_id"
+    }
+  },
+  "health": {
+    "required_workers": ["response_queue", "pet_check_queue"],
+    "worker_queues": [
+      "response_queue",
+      "pet_check_queue",
+      "pet_tts_queue",
+      "voice_response_queue",
+      "voice_nic_response_queue"
+    ],
+    "queues": [
+      "response_queue",
+      "pet_check_queue",
+      "pet_tts_queue",
+      "voice_response_queue",
+      "voice_nic_response_queue",
+      "audio_queue",
+      "audio_nic_queue",
+      "playback_queue",
+      "playback_nic_queue",
+      "whisper_queue"
+    ],
+    "dead_letter_queues": [
+      "whisper_dead_queue",
+      "voice_response_dead_queue",
+      "voice_speech_dead_queue"
+    ],
+    "tts_providers": ["kokoro"],
+    "discord_bots": ["derfbot", "nic_bot"]
+  }
+}
