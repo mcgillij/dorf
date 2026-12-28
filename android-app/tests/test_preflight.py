@@ -87,8 +87,8 @@ class PreflightTest(unittest.TestCase):
         for status, body, message in (
             (401, b'{}', "Access denied"),
             (503, b'{"detail":"The request queue is unavailable"}', "could not reach Redis"),
-            (503, b'{"detail":"The server has no pet API token configured"}', "no pet token configured"),
             (503, b'{"detail":"Pet authentication is not configured"}', "Configure the allowed Tailscale login"),
+            (503, b'{"detail":"Some other 503 detail"}', "HTTP 503"),
             (502, b'{}', "Serve can reach the pet API"),
             (404, b'{}', "readiness endpoint is missing"),
             (200, b'<html>Wrong target</html>', "unexpected readiness response"),
@@ -124,3 +124,33 @@ class PreflightTest(unittest.TestCase):
         result = self.run_check(token=None)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.server.requests, [("/api/pet/status", None)])
+
+    def test_503_details_match_the_real_api_contract(self):
+        """Every readiness detail preflight maps must exist in api/main.py."""
+        import re
+
+        api_main = Path(__file__).resolve().parents[2] / "api" / "main.py"
+        preflight_details = set(
+            re.findall(r'detail == "([^"]+)"', SCRIPT.read_text(encoding="utf-8"))
+        )
+        api_source = api_main.read_text(encoding="utf-8")
+        self.assertEqual(
+            preflight_details,
+            {
+                "Pet authentication is not configured",
+                "The request queue is unavailable",
+            },
+        )
+        for detail in preflight_details:
+            self.assertIn(f'detail="{detail}"', api_source)
+        self.assertNotIn("The server has no pet API token configured", api_source)
+        self.assertNotIn(
+            "The server has no pet API token configured",
+            SCRIPT.read_text(encoding="utf-8"),
+        )
+
+    def test_unknown_503_falls_back_to_generic_message(self):
+        self.server.reply = (503, b'{"detail":"Unexpected readiness detail"}')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("readiness endpoint returned HTTP 503", result.stderr)

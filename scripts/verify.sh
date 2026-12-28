@@ -18,6 +18,7 @@ Tasks:
   client-redis-test  client disposable Redis integration tests
   api-test           API pytest suite with coverage threshold/XML artifact
   api-redis-test     API disposable Redis integration tests
+  e2e-redis-test     end-to-end API + stub client workers on disposable Redis
   script-test        root scripts unittest suite
   godot              Godot version/import/smoke and desktop pet regression
   android            Android preflight tests, Gradle tests, lint, and APK
@@ -127,6 +128,10 @@ task_api_redis_test() {
   (cd "$repo_root/api" && poetry run bash ../scripts/run-redis-tests.sh)
 }
 
+task_e2e_redis_test() {
+  bash "$repo_root/scripts/run-e2e-redis-tests.sh"
+}
+
 task_script_test() {
   (cd "$repo_root" && python3 -m unittest discover -s tests -p 'test_*.py')
 }
@@ -229,6 +234,7 @@ for task in "$@"; do
     client-redis-test) task_client_redis_test ;;
     api-test) task_api_test ;;
     api-redis-test) task_api_redis_test ;;
+    e2e-redis-test) task_e2e_redis_test ;;
     script-test) task_script_test ;;
     godot) task_godot ;;
     android) task_android ;;

@@ -696,6 +696,120 @@ class MainActivityTest {
     }
 
     @Test
+    fun `worker offline diagnostics include structured category and details`() {
+        MockWebServer().use { api ->
+            val endpoint = Server(api.url("/").toString().trimEnd('/'))
+            val store = PetStore(RuntimeEnvironment.getApplication())
+            store.saveServer(endpoint)
+            store.muted = true
+            api.enqueue(
+                MockResponse().setResponseCode(503).setHeader("Retry-After", "4")
+                    .setBody("""{"detail":"Request worker unavailable","code":"worker_offline"}""")
+            )
+            Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+                val activity = controller.setup().get()
+                shadowOf(Looper.getMainLooper()).idle()
+                ReflectionHelpers.setField(activity, "server", endpoint)
+                activity.findViewById<EditText>(R.id.prompt).setText("Hi")
+                activity.findViewById<Button>(R.id.send).performClick()
+                awaitUi {
+                    activity.findViewById<TextView>(R.id.status).text.toString().contains("reply worker is offline")
+                }
+                activity.findViewById<Button>(R.id.copy_status).performClick()
+                val clipboard = activity.getSystemService(ClipboardManager::class.java)
+                val details = clipboard.primaryClip!!.getItemAt(0).text.toString()
+                assertTrue(details.contains("category=WORKER_OFFLINE"))
+                assertTrue(details.contains("code=worker_offline"))
+                assertTrue(details.contains("http=503"))
+                assertTrue(details.contains("retry_after_s=4"))
+                assertTrue(details.contains("server=${endpoint.url}"))
+            }
+        }
+    }
+
+    @Test
+    fun `about dialog shows local data summary and copies the serve command`() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val store = PetStore(context)
+        val connection = Server.fromInput("https://about.example")
+        store.saveServer(connection)
+        store.saveAnswer(Answer("about-answer", "Saved reply", "Question"))
+        val cached = java.io.File(
+            context.cacheDir,
+            "dorf-${java.util.UUID.nameUUIDFromBytes(connection.url.toByteArray())}-about-answer.wav",
+        )
+        cached.writeText("wav")
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            shadowOf(Looper.getMainLooper()).idle()
+            activity.findViewById<Button>(R.id.about).performClick()
+            val dialog = ShadowAlertDialog.getLatestAlertDialog()
+            val message = shadowOf(dialog).message.toString()
+            val command = activity.getString(R.string.serve_command)
+            assertTrue(message.contains(command))
+            assertTrue(message.contains("1 saved replies"))
+            assertTrue(message.contains("2 pinned questions"))
+            assertTrue(message.contains("1 cached audio files"))
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val clipboard = activity.getSystemService(ClipboardManager::class.java)
+            assertEquals(command, clipboard.primaryClip!!.getItemAt(0).text.toString())
+        }
+    }
+
+    @Test
+    fun `replacing a pin beyond the limit opens the replacement dialog`() {
+        val store = PetStore(RuntimeEnvironment.getApplication())
+        val connection = Server.fromInput("https://pin-limit.example")
+        store.saveServer(connection)
+        store.saveCapabilities(connection.url, ServerCapabilities.FALLBACK)
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            shadowOf(Looper.getMainLooper()).idle()
+            activity.togglePin("When was the backup?")
+            assertEquals(3, store.pinnedIds().size)
+            val replaced = store.pinnedIds()[1]
+            activity.togglePin("Fourth question")
+            val dialog = ShadowAlertDialog.getLatestAlertDialog()
+            assertTrue(dialog.isShowing)
+            assertEquals(activity.getString(R.string.replace_pin), shadowOf(dialog).title)
+            dialog.listView.performItemClick(null, 1, 1)
+            shadowOf(Looper.getMainLooper()).idle()
+            val pins = store.pinnedIds()
+            assertEquals(3, pins.size)
+            assertTrue("Fourth question" in pins)
+            assertTrue(replaced !in pins)
+        }
+    }
+
+    @Test
+    fun `deleting and clearing replies updates the screen and removes cached audio`() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val store = PetStore(context)
+        val connection = Server.fromInput("https://history-delete.example")
+        store.saveServer(connection)
+        store.saveAnswer(Answer("first-id", "First", "One"))
+        store.saveAnswer(Answer("second-id", "Second", "Two"))
+        val prefix = "dorf-${java.util.UUID.nameUUIDFromBytes(connection.url.toByteArray())}-"
+        val firstWav = java.io.File(context.cacheDir, "${prefix}first-id.wav").apply { writeText("wav") }
+        val secondWav = java.io.File(context.cacheDir, "${prefix}second-id.wav").apply { writeText("wav") }
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(activity.deleteReply("second-id"))
+            assertEquals(listOf("first-id"), store.recentReplies().map { it.id })
+            assertEquals("First", activity.findViewById<TextView>(R.id.answer).text.toString())
+            assertTrue(firstWav.exists())
+            assertFalse(secondWav.exists())
+            assertTrue(activity.clearReplyHistory())
+            assertTrue(store.recentReplies().isEmpty())
+            assertEquals(View.GONE, activity.findViewById<View>(R.id.answer_panel).visibility)
+            assertFalse(firstWav.exists())
+            assertFalse(secondWav.exists())
+        }
+    }
+
+    @Test
     fun `unified stage polling updates progress from the request state endpoint`() {
         MockWebServer().use { api ->
             val endpoint = Server(api.url("/").toString().trimEnd('/'))

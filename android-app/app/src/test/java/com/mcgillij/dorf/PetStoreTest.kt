@@ -258,6 +258,26 @@ class PetStoreTest {
     }
 
     @Test
+    fun `delete reply prunes only its cached audio and clear history rotates the session`() {
+        val store = PetStore(context)
+        store.saveServer(connection)
+        store.saveAnswer(Answer("keep", "Keep me", "Question"))
+        store.saveAnswer(Answer("drop", "Drop me", "Question"))
+        val prefix = "dorf-${UUID.nameUUIDFromBytes(connection.url.toByteArray())}-"
+        val keep = File(context.cacheDir, "${prefix}keep.wav").apply { writeText("wav") }
+        val drop = File(context.cacheDir, "${prefix}drop.wav").apply { writeText("wav") }
+        assertTrue(store.deleteReply("drop"))
+        assertTrue(keep.exists())
+        assertFalse(drop.exists())
+        assertEquals(listOf("keep"), store.recentReplies().map { it.id })
+        val session = store.memorySessionId()
+        assertTrue(store.clearHistory())
+        assertTrue(store.recentReplies().isEmpty())
+        assertFalse(keep.exists())
+        assertTrue(store.memorySessionId() != session)
+    }
+
+    @Test
     fun `saved answers keep links and timestamps and trim orphaned audio`() {
         val store = PetStore(context)
         store.saveServer(connection)

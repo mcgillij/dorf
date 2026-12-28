@@ -386,6 +386,129 @@ func _ready() -> void:
 	pet._save_window_state()
 	assert(FileAccess.file_exists(pet.window_path))
 
+	# ---- X15 additional feature coverage ----
+	pet._on_settings_saved(current_base, "test-token", false)
+	await _wait_for(func(): return pet.fastapi_endpoint == current_base and pet._caps_loaded and bool(pet._capabilities.get("request_cancel", false)), 5.0)
+
+	# Settings details list advertised capabilities; empty URLs are rejected.
+	pet._on_settings_requested()
+	await get_tree().process_frame
+	assert(pet._settings_window.visible)
+	assert(pet._settings_window.details_label.text.contains("Capabilities:"))
+	assert(pet._settings_window.details_label.text.contains("on-demand speech"))
+	assert(pet._settings_window.details_label.text.contains("follow-up"))
+	pet._settings_window.close_button.emit_signal("pressed")
+	assert(not pet._settings_window.visible)
+	pet._settings_window.show_settings(current_base, "test-token", pet._settings_details_text(), false, "Dorf Desktop")
+	pet._settings_window.url_edit.text = "   "
+	pet._settings_window.test_button.emit_signal("pressed")
+	assert(pet._settings_window.feedback_label.text.contains("Enter a full server URL"))
+	pet._settings_window.close_button.emit_signal("pressed")
+
+	# A failing health probe surfaces the server detail instead of a bare status.
+	var bad_health_url := current_base + "/badhealth"
+	pet._settings_window.show_settings(bad_health_url, "", pet._settings_details_text(), false, "Dorf Desktop")
+	pet._settings_window.test_button.emit_signal("pressed")
+	await _wait_for(func(): return pet._settings_window.feedback_label.text.contains("HTTP 503"), 5.0)
+	assert(pet._settings_window.feedback_label.text.contains("Redis unreachable"))
+	pet._settings_window.close_button.emit_signal("pressed")
+
+	# Servers without /api/capabilities fall back to /api/version metadata.
+	var version_url := current_base + "/versiononly"
+	pet._on_settings_saved(version_url, "", false)
+	await _wait_for(func(): return pet.fastapi_endpoint == version_url and pet._caps_loaded and bool(pet._capabilities.get("request_cancel", false)), 5.0)
+	assert(bool(pet._capabilities.get("desktop_quick_checks", false)))
+	pet._on_settings_saved(current_base, "test-token", false)
+	await _wait_for(func(): return pet.fastapi_endpoint == current_base and pet._caps_loaded and bool(pet._capabilities.get("request_cancel", false)), 5.0)
+
+	# A real 422 submit response shows the API detail and is not retryable.
+	var history_before_422: int = pet._history.size()
+	pet._on_input_window_send("reject-422")
+	await _wait_for(func(): return pw.status.text == "Query exceeds 4000 characters", 5.0)
+	assert(not pet._request_in_progress)
+	assert(not pw.retry_button.visible)
+	assert(pet._history.size() == history_before_422)
+
+	# Retry after the bounded recovery window expires clears the request.
+	pet._on_input_window_send("retry-503")
+	await _wait_for(func(): return pw.status.text.contains("Try Retry in a moment"), 5.0)
+	assert(pet._request_key != "" and pw.retry_button.visible)
+	pet._retry_deadline_ms = 0
+	pet._on_input_window_retry()
+	await _wait_for(func(): return pw.status.text == "The retry window expired. Choose Ask again.", 3.0)
+	assert(pet._request_key == "")
+	assert(not pw.retry_button.visible)
+	var expired_cfg := ConfigFile.new()
+	if expired_cfg.load(pet.request_path) == OK:
+		var expired_records: Variant = expired_cfg.get_value("requests", "records", {})
+		assert(not (expired_records as Dictionary).has(current_base))
+
+	# Saved history entries can refresh from the server or report expiry.
+	pet._remember_history("recover question", "stale text", "recover-ok", [])
+	pet._on_history_recover(0)
+	await _wait_for(func(): return pet._history[0]["text"].contains("Recovered https://example.com/recovered"), 5.0)
+	assert(pet._history_window.summary_label.text == "Recovered reply from the server.")
+	assert(pet._history[0]["links"].has("https://example.com/recovered"))
+	pet._remember_history("gone question", "stale text", "recover-gone", [])
+	pet._on_history_recover(0)
+	await _wait_for(func(): return pet._history_window.summary_label.text.contains("no longer available"), 5.0)
+
+	# On-demand speech cooldown keeps Replay available for a later retry.
+	pet._set_audio_muted(true)
+	pet._on_input_window_send("speech-429")
+	await _wait_for(func(): return pw.response.text == "quiet cooldown", 5.0)
+	await pet._sleep_s(0.3)
+	assert(pet._speech_needs_request and pet._answer_audio_id == "speech-429")
+	assert(pw.replay_button.disabled)
+	pet._set_audio_muted(false)
+	assert(not pw.replay_button.disabled)
+	pet._replay_answer_audio()
+	await _wait_for(func(): return pw.status.text.contains("cooling down") and pw.status.text.contains("15 seconds"), 5.0)
+	assert(pet._speech_needs_request and not pet._tts_loading)
+	assert(not pw.replay_button.disabled)
+	pet._replay_answer_audio()
+	await _wait_for(func(): return pet._tts_player.playing, 5.0)
+	assert(not pet._speech_needs_request)
+	# Muting while audio is playing stops playback but keeps the loaded stream.
+	pet._set_audio_muted(true)
+	assert(not pet._tts_player.playing)
+	assert(pet._tts_player.stream != null)
+	pet._set_audio_muted(false)
+	pet._stop_answer_audio()
+
+	# New context-menu entries and window-state restore paths.
+	pet._on_pet_menu_id_pressed(pet.MENU_MUTE)
+	assert(pet._audio_muted)
+	pet._on_pet_menu_id_pressed(pet.MENU_MUTE)
+	assert(not pet._audio_muted)
+	pet._on_pet_menu_id_pressed(pet.MENU_SETTINGS)
+	await get_tree().process_frame
+	assert(pet._settings_window.visible)
+	pet._settings_window.close_button.emit_signal("pressed")
+	pet._on_pet_menu_id_pressed(pet.MENU_HISTORY)
+	await get_tree().process_frame
+	assert(pet._history_window.visible)
+	pet._history_window.hide()
+	pet._on_pet_menu_id_pressed(pet.MENU_RESET_POSITION)
+	assert(FileAccess.file_exists(pet.window_path))
+	var saved_on_top: bool = get_window().always_on_top
+	pet._save_window_state()
+	get_window().always_on_top = not saved_on_top
+	pet._load_window_state()
+	assert(get_window().always_on_top == saved_on_top)
+
+	# Invalid saved memory sessions are replaced and persisted.
+	var previous_session: String = pet._memory_session_id
+	var memory_cfg := ConfigFile.new()
+	memory_cfg.set_value("memory", "session_id", "bad session!")
+	memory_cfg.save(pet.memory_path)
+	pet._load_memory_session()
+	assert(pet._memory_session_id != "bad session!" and pet._valid_memory_session(pet._memory_session_id))
+	assert(pet._memory_session_id != previous_session)
+	var reloaded_memory := ConfigFile.new()
+	assert(reloaded_memory.load(pet.memory_path) == OK)
+	assert(reloaded_memory.get_value("memory", "session_id", "") == pet._memory_session_id)
+
 	print("Desktop pet checks passed")
 	get_tree().quit()
 

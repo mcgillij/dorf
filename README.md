@@ -140,10 +140,14 @@ python3 tests/test_desktop_pet.py
 ```
 
 The desktop regression runs a local HTTP stub and takes about 35 seconds.
-For the real Redis script checks, run `poetry run bash ../scripts/run-redis-tests.sh`
-once from `client/` and once from `api/`.
-Each run starts a disposable Docker container on a random loopback port
-and stops it on exit. The ordinary pytest runs skip these checks.
+For the disposable Redis checks, run `just test-e2e` from the repository root
+(or `bash scripts/verify.sh e2e-redis-test` for the cross-component queue test
+alone). `just test-client`, `just test-api`, `just test-godot` and
+`just test-android` select one suite. The Redis checks start a throwaway
+`redis:8-alpine` container on a random loopback port and stop it on exit; the
+end-to-end test runs the FastAPI ASGI app in the API virtualenv and stub
+client workers from the client virtualenv against that Redis. The ordinary
+pytest runs skip these checks.
 
 See the [Android checks](android-app/README.md#checks-without-a-device),
 [contributing guide](CONTRIBUTING.md) (pre-commit, lint/security hooks),
