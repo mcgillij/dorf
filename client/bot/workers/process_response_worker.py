@@ -13,7 +13,7 @@ from hashlib import sha256
 from pathlib import Path
 from stat import S_ISREG
 
-from bot import history, memory, preferences
+from bot import history, language as language_module, memory, preferences, server_config
 from bot.log_context import raw_request_id, request_id_context
 from bot.config import discord_diagnostics_allowed
 from bot.constants import (
@@ -156,6 +156,10 @@ async def _record_stage(
     cancel_reason: str | None = None,
     error: str | None = None,
     tts_status: str | None = None,
+    language: dict | None = None,
+    effective_language: str | None = None,
+    tts_language: dict | None = None,
+    card: dict | None = None,
     create: bool = False,
     allow_terminal: bool = False,
 ) -> bool:
@@ -206,6 +210,20 @@ async def _record_stage(
         existing["tts_status"] = tts_status
         existing["tts_stage"] = tts_status
         existing["tts_updated_at"] = now
+    if language is not None:
+        existing["language"] = language
+    if effective_language is not None:
+        existing["effective_language"] = effective_language
+    if tts_language is not None:
+        current_language = existing.get("language")
+        if not isinstance(current_language, dict):
+            current_language = {}
+        else:
+            current_language = dict(current_language)
+        current_language["tts"] = tts_language
+        existing["language"] = current_language
+    if card is not None:
+        existing["card"] = card
     existing["updated_at"] = now
     return await _write_request_stage(redis, unique_id, existing)
 
@@ -289,16 +307,21 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         message = task["message"]
         if not isinstance(message, str) or not message.strip():
             raise ValueError("Invalid response job")
-        context = task.get("context") if mobile else None
+        context = task.get("context")
         # Mirror the submission limits before advancing the stage. An invalid
         # claim left in flight would be picked up ahead of every subsequent job.
         if context is not None and (
             not isinstance(context, dict) or not all(
-                isinstance(context.get(key), str) and len(context[key]) <= limit
+                isinstance(context.get(key), str)
+                and bool(context[key].strip())
+                and len(context[key]) <= limit
                 for key, limit in (("question", 1000), ("answer", 4000))
             )
         ):
-            raise ValueError("Invalid mobile context")
+            raise ValueError("Invalid follow-up context")
+        requested_language = task.get("language")
+        if requested_language is not None:
+            requested_language = language_module.validate_language(requested_language)
     except (ValueError, TypeError, KeyError, OverflowError):
         if mobile_id:
             # Retrying a failed settlement must never overwrite a saved answer.
@@ -338,7 +361,11 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
     allow_diagnostics = task.get("allow_diagnostics") is True
     if "source" not in task:
         allow_diagnostics = allow_diagnostics and discord_diagnostics_allowed(task.get("discord_author_id"))
-    check = CHECKS.get(message.strip().casefold()) if mobile and allow_diagnostics and not context else None
+    check = (
+        CHECKS.get(message.strip().casefold())
+        if pet_source and allow_diagnostics and not context
+        else None
+    )
     start_stage = check[0] if check else "working"
     if pet_source:
         await _record_stage(
@@ -401,6 +428,40 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
             )
             user_preferences = None
     tool_context = build_tool_context(task, persona, user_preferences)
+
+    user_language = getattr(user_preferences, "language", None) if user_preferences else None
+    guild_language = None
+    if task.get("discord_guild_id") is not None:
+        try:
+            guild_timeout = max(0.1, min(2.0, deadline - time.time()))
+            async with asyncio.timeout(guild_timeout):
+                guild_language = await asyncio.to_thread(
+                    server_config.get_guild_language, task.get("discord_guild_id")
+                )
+        except Exception as e:
+            logger.warning(
+                "response_worker.guild_language_failed queue=%s unique_id=%s error=%s",
+                queue.name,
+                unique_id,
+                type(e).__name__,
+            )
+    language_plan = language_module.plan_language(
+        message,
+        requested=requested_language,
+        user_preference=user_language,
+        guild_default=guild_language,
+    )
+    language_meta = language_plan.metadata()
+    speech_language = language_module.speech_language_for_plan(language_plan)
+    language_meta["speech_language"] = speech_language
+    if pet_source:
+        await _record_stage(
+            queue.redis,
+            unique_id,
+            language=language_meta,
+            effective_language=language_plan.target_language,
+            create=False,
+        )
 
     question = message
     if context and not has_prior:
@@ -502,6 +563,24 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         )
         response, card = "", None
     answer_ok = isinstance(response, str) and bool(response.strip())
+    if answer_ok and check is None:
+        response, translation_meta = await language_module.translate_for_plan(
+            response, language_plan
+        )
+        language_meta["translation"] = translation_meta
+    else:
+        language_meta["translation"] = {
+            "status": "not_needed",
+            "target_language": language_plan.target_language,
+        }
+    if pet_source:
+        await _record_stage(
+            queue.redis,
+            unique_id,
+            language=language_meta,
+            effective_language=language_plan.target_language,
+            create=False,
+        )
     logger.info(
         "response_worker.finished queue=%s unique_id=%s wait_s=%.3f execution_s=%.3f",
         queue.name, unique_id, max(0, started - queued_at), time.time() - started,
@@ -518,15 +597,20 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
     pet_audio = None
     if task.get("source") == "godot":
         response_key_prefix = PET_RESPONSE_KEY_PREFIX
-        pet_audio = json.dumps({
+        pet_audio_payload = {
             "unique_id": unique_id,
             "response": response,
             "expires_at": time.time() + PET_TTS_TTL_S,
-        })
+        }
+        if speech_language is not None:
+            pet_audio_payload["language"] = speech_language
+        pet_audio = json.dumps(pet_audio_payload)
     if mobile:
         result = {"response": response, "speech_on_demand": True}
         if card is not None:
             result["card"] = card
+        if speech_language is not None:
+            result["language"] = speech_language
         links = extract_links(response, collected_tool_links)
         if links:
             result["links"] = links
@@ -549,6 +633,9 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
             stage="ready" if answer_ok else "failed",
             finished_at=time.time(),
             error=None if answer_ok else "empty_response",
+            language=language_meta,
+            effective_language=language_plan.target_language,
+            card=card,
             create=False,
         )
         if pet_audio is not None:
@@ -607,12 +694,15 @@ def _valid_wav(path: Path) -> bool:
         return False
 
 
-def _write_pet_wav(response, path):
+def _write_pet_wav(response, path, *, voice=TTS_VOICE, lang=None):
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory) as scratch:
         pending_path = os.path.join(scratch, "speech.wav")
-        synthesize(response, TTS_VOICE, pending_path)
+        if lang:
+            synthesize(response, voice, pending_path, lang=lang)
+        else:
+            synthesize(response, voice, pending_path)
         if not _valid_wav(Path(pending_path)):
             raise ValueError("Synthesis produced an invalid WAV")
         os.replace(pending_path, path)
@@ -691,6 +781,16 @@ async def _serve_pet_tts(queue, raw):
             raise ValueError("Invalid speech attempt")
         if not _JOB_ID.fullmatch(unique_id) or not isinstance(response, str):
             raise ValueError("Invalid pet audio job")
+        speech_language = task.get("language")
+        if speech_language is not None:
+            if not isinstance(speech_language, str):
+                raise ValueError("Invalid pet audio language")
+            try:
+                speech_language = language_module.validate_language(speech_language)
+            except ValueError:
+                speech_language = None
+            if speech_language == language_module.AUTO_LANGUAGE:
+                speech_language = None
     except (ValueError, TypeError, KeyError, OverflowError):
         await _record_invalid_job(queue, raw)
         return
@@ -700,6 +800,22 @@ async def _serve_pet_tts(queue, raw):
         await _settle_cancelled(queue, raw, unique_id, None, tts=True)
         return
 
+    if speech_language is None:
+        stage_data = await _read_request_stage(queue.redis, unique_id)
+        language_meta = stage_data.get("language") if isinstance(stage_data, dict) else None
+        if isinstance(language_meta, dict):
+            candidate = language_meta.get("speech_language")
+            if candidate is None and language_meta.get("resolved") == "auto":
+                target = language_meta.get("target_language")
+                if isinstance(target, str) and language_module.base_language(target) != "en":
+                    candidate = target
+            if isinstance(candidate, str) and candidate.strip():
+                try:
+                    speech_language = language_module.validate_language(candidate)
+                except ValueError:
+                    speech_language = None
+                if speech_language == language_module.AUTO_LANGUAGE:
+                    speech_language = None
     key = f"{PET_TTS_KEY_PREFIX}:{unique_id}"
     if await queue.redis.exists(key):
         await queue.settle(raw)
@@ -712,14 +828,41 @@ async def _serve_pet_tts(queue, raw):
             return
         await _record_stage(queue.redis, unique_id, tts_status="tts_generating", create=False)
         path = _pet_audio_directory() / f"pet_{unique_id}.wav"
+        tts_plan = await asyncio.to_thread(
+            language_module.plan_tts_language,
+            TTS_PROVIDER,
+            TTS_VOICE,
+            speech_language,
+        )
+        if tts_plan.fallback_reason:
+            logger.info(
+                "response_worker.pet_tts_language_fallback unique_id=%s language=%s reason=%s",
+                unique_id,
+                tts_plan.language or "auto",
+                tts_plan.fallback_reason,
+            )
+        await _record_stage(
+            queue.redis,
+            unique_id,
+            tts_language=tts_plan.metadata(),
+            create=False,
+        )
         try:
             if not await asyncio.to_thread(_valid_wav, path):
-                await asyncio.to_thread(_write_pet_wav, response, path)
+                await asyncio.to_thread(
+                    _write_pet_wav,
+                    response,
+                    path,
+                    voice=tts_plan.voice,
+                    lang=tts_plan.lang,
+                )
             # A recovered WAV gets a full grace period after its new serving window.
             await asyncio.to_thread(os.utime, path, None)
             status = str(path)
         except Exception as e:
-            metadata = failure_metadata(e, provider=TTS_PROVIDER, voice=TTS_VOICE)
+            metadata = failure_metadata(
+                e, provider=TTS_PROVIDER, voice=tts_plan.voice
+            )
             logger.error(
                 "response_worker.pet_tts_failed unique_id=%s provider=%s voice=%s error=%s message=%s",
                 unique_id,
@@ -731,7 +874,7 @@ async def _serve_pet_tts(queue, raw):
             await publish_tts_error(
                 queue.redis,
                 provider=TTS_PROVIDER,
-                voice=TTS_VOICE,
+                voice=tts_plan.voice,
                 error=e,
                 source="pet_tts",
                 extra={"unique_id": unique_id},
@@ -739,7 +882,7 @@ async def _serve_pet_tts(queue, raw):
             await publish_tts_error(
                 queue.redis,
                 provider=TTS_PROVIDER,
-                voice=TTS_VOICE,
+                voice=tts_plan.voice,
                 error=e,
                 source="pet_tts",
                 key=pet_tts_error_key(unique_id),

@@ -1,0 +1,1 @@
+Translate the user's text into the requested target language. Return only the translation with no preamble, notes, or quotes.

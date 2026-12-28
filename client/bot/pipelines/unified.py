@@ -3,13 +3,13 @@ import logging
 import time
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import Awaitable, Callable, Optional
 
 from redis.exceptions import RedisError
 
-from bot import memory, personas
+from bot import language, memory, personas
 from bot.constants import LONG_RESPONSE_THRESHOLD, SUMMARIZER_RESPONSE_KEY
 from bot.redis_client import redis_client
 from bot.utilities import split_message, poll_redis_for_key_with_timeout
@@ -61,6 +61,20 @@ class RequestContext:
     source: str = "unknown"  # voice|text|other
     persona: Optional[str] = None  # derf|nic|...
     speech: SpeechRequest | None = None
+    language: Optional[str] = None
+    user_language: Optional[str] = None
+    guild_language: Optional[str] = None
+
+
+def _speech_for_plan(
+    speech: SpeechRequest | None, plan: language.LanguagePlan
+) -> SpeechRequest | None:
+    if speech is None:
+        return None
+    value = language.speech_language_for_plan(plan)
+    if speech.language == value:
+        return speech
+    return replace(speech, language=value)
 
 
 async def _redis_lpush(key: str, value: str) -> None:
@@ -454,9 +468,17 @@ async def run_unified_response_pipeline(
         for key in (
             "llm_response", "chat_sent", "chat_chunks_sent", "final_for_voice",
             "summary_sent", "summary_chunks_sent", "tts_enqueued",
-            "tts_enqueued_chunks",
+            "tts_enqueued_chunks", "language",
         ):
             progress.pop(key, None)
+
+    language_plan = language.plan_language(
+        prompt_text,
+        requested=ctx.language,
+        user_preference=ctx.user_language,
+        guild_default=ctx.guild_language,
+    )
+    speech = _speech_for_plan(ctx.speech, language_plan)
 
     delivery = dict(
         identity=f"{ctx.channel_id}\0{ctx.persona}\0{unique_id}",
@@ -468,6 +490,12 @@ async def run_unified_response_pipeline(
 
     if "llm_response" in progress:
         response_text = progress["llm_response"]
+        language_metadata = progress.get("language")
+        if not isinstance(language_metadata, dict):
+            language_metadata = {
+                **language_plan.metadata(),
+                "translation": "not_needed",
+            }
         logger.info(
             "pipeline.resume_llm trace_id=%s unique_id=%s len=%s",
             ctx.trace_id,
@@ -508,10 +536,28 @@ async def run_unified_response_pipeline(
             response_text = await bot_instance.llm.get_response(llm_prompt)
         if not isinstance(response_text, str) or not response_text.strip():
             raise EmptyModelResponse("No usable model reply")
+        response_text, translation_metadata = await language.translate_for_plan(
+            response_text, language_plan
+        )
+        language_metadata = {
+            **language_plan.metadata(),
+            "translation": translation_metadata,
+        }
+        progress["language"] = language_metadata
         progress["llm_response"] = response_text
         if save_progress is not None:
             await save_progress()
 
+    logger.info(
+        "pipeline.language trace_id=%s unique_id=%s effective=%s target=%s translation=%s",
+        ctx.trace_id,
+        unique_id,
+        language_metadata.get("resolved", language_plan.effective),
+        language_metadata.get("target_language", language_plan.target_language),
+        (language_metadata.get("translation") or {}).get("status")
+        if isinstance(language_metadata.get("translation"), dict)
+        else language_metadata.get("translation"),
+    )
     await _send_response_stage(send, response_text, "chat", **delivery)
 
     if nic_voice:
@@ -532,7 +578,7 @@ async def run_unified_response_pipeline(
     if final_for_voice != response_text:
         await _send_response_stage(send, final_for_voice, "summary", **delivery)
 
-    if ctx.speech is not None:
+    if speech is not None:
         if progress.get("tts_enqueued"):
             logger.info(
                 "pipeline.resume_skip_tts trace_id=%s unique_id=%s", ctx.trace_id, unique_id
@@ -541,7 +587,7 @@ async def run_unified_response_pipeline(
             audio_queue_name=audio_queue_name,
             unique_id=unique_id,
             text=final_for_voice or response_text,
-            speech=ctx.speech,
+            speech=speech,
             progress=progress,
             save_progress=save_progress,
         ):
@@ -595,11 +641,18 @@ async def deliver_existing_response(
         await send_text(send, final_for_voice)
 
     if ctx.speech is not None:
+        plan = language.plan_language(
+            response_text,
+            requested=ctx.language,
+            user_preference=ctx.user_language,
+            guild_default=ctx.guild_language,
+        )
+        speech = _speech_for_plan(ctx.speech, plan)
         enqueued = await _enqueue_spoken(
             audio_queue_name=audio_queue_name,
             unique_id=unique_id,
             text=final_for_voice or response_text,
-            speech=ctx.speech,
+            speech=speech,
         )
         if not enqueued:
             logger.info(

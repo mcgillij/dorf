@@ -13,7 +13,7 @@ from bot.utilities import (
     preprocess_mentions,
     postprocess_mentions,
 )
-from bot import voice_ops
+from bot import language, voice_ops
 from bot.redis_client import redis_client
 from bot.config import CHAT_CHANNEL_ID, discord_diagnostics_allowed
 from bot.pipelines.unified import RequestContext, deliver_existing_response
@@ -137,7 +137,20 @@ async def process_response(
         and not voice_ops.is_user_relay_suppressed(getattr(ctx.author, "id", None))
         and session.can_relay_text(session.room, ctx.channel.id)
     ):
-        speech = SpeechRequest(session.room, ctx.bot.persona, str(unique_id), started_at_us, text_channel_id=ctx.channel.id)
+        detected_language = language.detect_language(response)
+        speech_language = (
+            detected_language
+            if language.base_language(detected_language) != "en"
+            else None
+        )
+        speech = SpeechRequest(
+            session.room,
+            ctx.bot.persona,
+            str(unique_id),
+            started_at_us,
+            text_channel_id=ctx.channel.id,
+            language=speech_language,
+        )
     await deliver_existing_response(
         send=ctx.send,
         response_text=response,

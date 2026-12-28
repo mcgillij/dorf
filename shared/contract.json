@@ -84,7 +84,11 @@
     "client_rate_window_s": 60,
     "client_queue_limit": 4,
     "admission_retry_after_min_s": 1,
-    "admission_retry_after_max_s": 30
+    "admission_retry_after_max_s": 30,
+    "admin_deadletter_sample_default": 20,
+    "admin_deadletter_sample_max": 100,
+    "admin_deadletter_action_default": 20,
+    "admin_deadletter_action_max": 100
   },
   "queue_limits": {
     "response_queue": 8,
@@ -103,7 +107,11 @@
       "admission_feedback": true,
       "scoped_clients": true,
       "per_client_rate_limit": true,
-      "per_client_queue_limit": true
+      "per_client_queue_limit": true,
+      "language_preferences": true,
+      "translation": true,
+      "desktop_followup_context": true,
+      "desktop_quick_checks": true
     },
     "request_stages": [
       "queued",
@@ -141,58 +149,252 @@
       "kokoro": {
         "label": "Kokoro",
         "description": "Neural English TTS through the Kokoro pipeline.",
-        "languages": ["en-US", "en-GB"],
-        "speeds": {"supported": true, "min": 0.5, "max": 2.0, "default": 1.0},
+        "languages": [
+          "en-US",
+          "en-GB"
+        ],
+        "speeds": {
+          "supported": true,
+          "min": 0.5,
+          "max": 2.0,
+          "default": 1.0
+        },
         "speaker": false,
         "streaming": false,
-        "formats": ["wav"],
+        "formats": [
+          "wav"
+        ],
         "voices": [
-          {"id": "af_heart", "label": "Heart", "language": "en-US", "gender": "female", "description": "Warm American English female voice."},
-          {"id": "af_alloy", "label": "Alloy", "language": "en-US", "gender": "female", "description": "Clear American English female voice."},
-          {"id": "af_aoede", "label": "Aoede", "language": "en-US", "gender": "female", "description": "Bright American English female voice."},
-          {"id": "af_bella", "label": "Bella", "language": "en-US", "gender": "female", "description": "Energetic American English female voice."},
-          {"id": "af_jessica", "label": "Jessica", "language": "en-US", "gender": "female", "description": "Calm American English female voice."},
-          {"id": "af_kore", "label": "Kore", "language": "en-US", "gender": "female", "description": "Youthful American English female voice."},
-          {"id": "af_nicole", "label": "Nicole", "language": "en-US", "gender": "female", "description": "Soft American English female voice."},
-          {"id": "af_nova", "label": "Nova", "language": "en-US", "gender": "female", "description": "Confident American English female voice."},
-          {"id": "af_river", "label": "River", "language": "en-US", "gender": "female", "description": "Gentle American English female voice."},
-          {"id": "af_sarah", "label": "Sarah", "language": "en-US", "gender": "female", "description": "Friendly American English female voice."},
-          {"id": "af_sky", "label": "Sky", "language": "en-US", "gender": "female", "description": "Light American English female voice."},
-          {"id": "am_adam", "label": "Adam", "language": "en-US", "gender": "male", "description": "Steady American English male voice."},
-          {"id": "am_echo", "label": "Echo", "language": "en-US", "gender": "male", "description": "Deep American English male voice."},
-          {"id": "am_eric", "label": "Eric", "language": "en-US", "gender": "male", "description": "Friendly American English male voice."},
-          {"id": "am_fenrir", "label": "Fenrir", "language": "en-US", "gender": "male", "description": "Strong American English male voice."},
-          {"id": "am_liam", "label": "Liam", "language": "en-US", "gender": "male", "description": "Young American English male voice."},
-          {"id": "am_michael", "label": "Michael", "language": "en-US", "gender": "male", "description": "Warm American English male voice."},
-          {"id": "am_onyx", "label": "Onyx", "language": "en-US", "gender": "male", "description": "Deep American English male voice."},
-          {"id": "am_puck", "label": "Puck", "language": "en-US", "gender": "male", "description": "Playful American English male voice."},
-          {"id": "am_santa", "label": "Santa", "language": "en-US", "gender": "male", "description": "Rustic American English male voice."},
-          {"id": "bf_alice", "label": "Alice", "language": "en-GB", "gender": "female", "description": "Clear British English female voice."},
-          {"id": "bf_emma", "label": "Emma", "language": "en-GB", "gender": "female", "description": "Warm British English female voice."},
-          {"id": "bf_isabella", "label": "Isabella", "language": "en-GB", "gender": "female", "description": "Calm British English female voice."},
-          {"id": "bf_lily", "label": "Lily", "language": "en-GB", "gender": "female", "description": "Light British English female voice."},
-          {"id": "bm_daniel", "label": "Daniel", "language": "en-GB", "gender": "male", "description": "Steady British English male voice."},
-          {"id": "bm_fable", "label": "Fable", "language": "en-GB", "gender": "male", "description": "Expressive British English male voice."},
-          {"id": "bm_george", "label": "George", "language": "en-GB", "gender": "male", "description": "Deep British English male voice."},
-          {"id": "bm_lewis", "label": "Lewis", "language": "en-GB", "gender": "male", "description": "Friendly British English male voice."}
+          {
+            "id": "af_heart",
+            "label": "Heart",
+            "language": "en-US",
+            "gender": "female",
+            "description": "Warm American English female voice."
+          },
+          {
+            "id": "af_alloy",
+            "label": "Alloy",
+            "language": "en-US",
+            "gender": "female",
+            "description": "Clear American English female voice."
+          },
+          {
+            "id": "af_aoede",
+            "label": "Aoede",
+            "language": "en-US",
+            "gender": "female",
+            "description": "Bright American English female voice."
+          },
+          {
+            "id": "af_bella",
+            "label": "Bella",
+            "language": "en-US",
+            "gender": "female",
+            "description": "Energetic American English female voice."
+          },
+          {
+            "id": "af_jessica",
+            "label": "Jessica",
+            "language": "en-US",
+            "gender": "female",
+            "description": "Calm American English female voice."
+          },
+          {
+            "id": "af_kore",
+            "label": "Kore",
+            "language": "en-US",
+            "gender": "female",
+            "description": "Youthful American English female voice."
+          },
+          {
+            "id": "af_nicole",
+            "label": "Nicole",
+            "language": "en-US",
+            "gender": "female",
+            "description": "Soft American English female voice."
+          },
+          {
+            "id": "af_nova",
+            "label": "Nova",
+            "language": "en-US",
+            "gender": "female",
+            "description": "Confident American English female voice."
+          },
+          {
+            "id": "af_river",
+            "label": "River",
+            "language": "en-US",
+            "gender": "female",
+            "description": "Gentle American English female voice."
+          },
+          {
+            "id": "af_sarah",
+            "label": "Sarah",
+            "language": "en-US",
+            "gender": "female",
+            "description": "Friendly American English female voice."
+          },
+          {
+            "id": "af_sky",
+            "label": "Sky",
+            "language": "en-US",
+            "gender": "female",
+            "description": "Light American English female voice."
+          },
+          {
+            "id": "am_adam",
+            "label": "Adam",
+            "language": "en-US",
+            "gender": "male",
+            "description": "Steady American English male voice."
+          },
+          {
+            "id": "am_echo",
+            "label": "Echo",
+            "language": "en-US",
+            "gender": "male",
+            "description": "Deep American English male voice."
+          },
+          {
+            "id": "am_eric",
+            "label": "Eric",
+            "language": "en-US",
+            "gender": "male",
+            "description": "Friendly American English male voice."
+          },
+          {
+            "id": "am_fenrir",
+            "label": "Fenrir",
+            "language": "en-US",
+            "gender": "male",
+            "description": "Strong American English male voice."
+          },
+          {
+            "id": "am_liam",
+            "label": "Liam",
+            "language": "en-US",
+            "gender": "male",
+            "description": "Young American English male voice."
+          },
+          {
+            "id": "am_michael",
+            "label": "Michael",
+            "language": "en-US",
+            "gender": "male",
+            "description": "Warm American English male voice."
+          },
+          {
+            "id": "am_onyx",
+            "label": "Onyx",
+            "language": "en-US",
+            "gender": "male",
+            "description": "Deep American English male voice."
+          },
+          {
+            "id": "am_puck",
+            "label": "Puck",
+            "language": "en-US",
+            "gender": "male",
+            "description": "Playful American English male voice."
+          },
+          {
+            "id": "am_santa",
+            "label": "Santa",
+            "language": "en-US",
+            "gender": "male",
+            "description": "Rustic American English male voice."
+          },
+          {
+            "id": "bf_alice",
+            "label": "Alice",
+            "language": "en-GB",
+            "gender": "female",
+            "description": "Clear British English female voice."
+          },
+          {
+            "id": "bf_emma",
+            "label": "Emma",
+            "language": "en-GB",
+            "gender": "female",
+            "description": "Warm British English female voice."
+          },
+          {
+            "id": "bf_isabella",
+            "label": "Isabella",
+            "language": "en-GB",
+            "gender": "female",
+            "description": "Calm British English female voice."
+          },
+          {
+            "id": "bf_lily",
+            "label": "Lily",
+            "language": "en-GB",
+            "gender": "female",
+            "description": "Light British English female voice."
+          },
+          {
+            "id": "bm_daniel",
+            "label": "Daniel",
+            "language": "en-GB",
+            "gender": "male",
+            "description": "Steady British English male voice."
+          },
+          {
+            "id": "bm_fable",
+            "label": "Fable",
+            "language": "en-GB",
+            "gender": "male",
+            "description": "Expressive British English male voice."
+          },
+          {
+            "id": "bm_george",
+            "label": "George",
+            "language": "en-GB",
+            "gender": "male",
+            "description": "Deep British English male voice."
+          },
+          {
+            "id": "bm_lewis",
+            "label": "Lewis",
+            "language": "en-GB",
+            "gender": "male",
+            "description": "Friendly British English male voice."
+          }
         ]
       },
       "piper": {
         "label": "Piper (CPU)",
         "description": "Lightweight CPU TTS through the Piper CLI.",
-        "languages": ["en"],
-        "speeds": {"supported": true, "min": 0.5, "max": 2.0, "default": 1.0},
+        "languages": [
+          "en"
+        ],
+        "speeds": {
+          "supported": true,
+          "min": 0.5,
+          "max": 2.0,
+          "default": 1.0
+        },
         "speaker": true,
         "streaming": false,
-        "formats": ["wav"],
+        "formats": [
+          "wav"
+        ],
         "voices": []
       }
     }
   },
   "payloads": {
     "process_query": {
-      "required": ["query"],
-      "optional": ["client", "context", "session_id"],
+      "required": [
+        "query"
+      ],
+      "optional": [
+        "client",
+        "context",
+        "session_id",
+        "language"
+      ],
       "mobile_client": "android",
       "prompt": {
         "field": "query",
@@ -201,24 +403,59 @@
         "not_blank": true
       },
       "context": {
-        "requires_client": "android",
+        "supported_clients": [
+          "android",
+          "godot"
+        ],
         "fields": {
-          "question": {"type": "string", "max_chars": 1000},
-          "answer": {"type": "string", "max_chars": 4000}
+          "question": {
+            "type": "string",
+            "max_chars": 1000
+          },
+          "answer": {
+            "type": "string",
+            "max_chars": 4000
+          }
         }
       },
-      "session_id": {"type": "string", "pattern": "id"}
+      "session_id": {
+        "type": "string",
+        "pattern": "id"
+      },
+      "language": {
+        "type": "string",
+        "default": "auto",
+        "catalog": "languages"
+      }
     },
     "queued_task": {
-      "required": ["unique_id", "message", "source"],
-      "optional": ["context", "session_id", "allow_diagnostics", "queued_at", "deadline"],
-      "sources": ["android", "godot"],
+      "required": [
+        "unique_id",
+        "message",
+        "source"
+      ],
+      "optional": [
+        "context",
+        "session_id",
+        "allow_diagnostics",
+        "queued_at",
+        "deadline",
+        "language"
+      ],
+      "sources": [
+        "android",
+        "godot"
+      ],
       "id_pattern": "id",
       "message_max_chars": 4000,
       "deadline_seconds": 120,
       "context_fields": {
         "question": 1000,
         "answer": 4000
+      },
+      "language": {
+        "type": "string",
+        "catalog": "languages"
       }
     },
     "idempotency_key": {
@@ -231,7 +468,10 @@
     }
   },
   "health": {
-    "required_workers": ["response_queue", "pet_check_queue"],
+    "required_workers": [
+      "response_queue",
+      "pet_check_queue"
+    ],
     "worker_queues": [
       "response_queue",
       "pet_check_queue",
@@ -256,7 +496,81 @@
       "voice_response_dead_queue",
       "voice_speech_dead_queue"
     ],
-    "tts_providers": ["kokoro"],
-    "discord_bots": ["derfbot", "nic_bot"]
+    "tts_providers": [
+      "kokoro"
+    ],
+    "discord_bots": [
+      "derfbot",
+      "nic_bot"
+    ]
+  },
+  "languages": {
+    "default": "auto",
+    "catalog": [
+      {
+        "code": "auto",
+        "label": "Auto-detect"
+      },
+      {
+        "code": "en",
+        "label": "English"
+      },
+      {
+        "code": "en-US",
+        "label": "English (US)"
+      },
+      {
+        "code": "en-GB",
+        "label": "English (UK)"
+      },
+      {
+        "code": "mr",
+        "label": "Marathi"
+      },
+      {
+        "code": "hi",
+        "label": "Hindi"
+      },
+      {
+        "code": "es",
+        "label": "Spanish"
+      },
+      {
+        "code": "fr",
+        "label": "French"
+      },
+      {
+        "code": "de",
+        "label": "German"
+      },
+      {
+        "code": "pt",
+        "label": "Portuguese"
+      },
+      {
+        "code": "it",
+        "label": "Italian"
+      },
+      {
+        "code": "ja",
+        "label": "Japanese"
+      },
+      {
+        "code": "zh",
+        "label": "Chinese"
+      },
+      {
+        "code": "ko",
+        "label": "Korean"
+      },
+      {
+        "code": "ar",
+        "label": "Arabic"
+      },
+      {
+        "code": "ru",
+        "label": "Russian"
+      }
+    ]
   }
 }

@@ -2,6 +2,7 @@ import asyncio
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -24,11 +25,15 @@ from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Query, R
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
-from contract import CONTRACT
+from contract import (
+    CONTRACT,
+    DEFAULT_LANGUAGE,
+    normalize_language,
+)
 from log_config import request_id_context, setup_logging
 
 # Load the api/.env that lives next to this file so the service is not
@@ -46,6 +51,8 @@ REDIS_DB = int(os.getenv("REDIS_DB", "0"))
 # Optional shared secret: the Godot client sends it as the X-Dorf-Token
 # header. Mobile clients use the identity supplied by Tailscale Serve.
 DORF_API_TOKEN = os.getenv("DORF_API_TOKEN") or None
+_INITIAL_ADMIN_TOKEN_ENV = os.getenv("DORF_ADMIN_TOKEN")
+DORF_ADMIN_TOKEN = _INITIAL_ADMIN_TOKEN_ENV or None
 DORF_TAILSCALE_LOGIN = os.getenv("DORF_TAILSCALE_LOGIN", "").strip()
 _CLIENT_LABEL_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _CALLER_LABELS = ("desktop", "tailscale", "legacy")
@@ -123,6 +130,12 @@ _LIMITS = CONTRACT["limits"]
 _QUEUE_LIMITS = CONTRACT["queue_limits"]
 _HEALTH_CONFIG = CONTRACT["health"]
 _TTS_CONFIG = CONTRACT.get("tts") or {}
+_LANGUAGE_CONFIG = CONTRACT.get("languages") or {}
+_LANGUAGES_DEFAULT = _LANGUAGE_CONFIG.get("default", DEFAULT_LANGUAGE)
+_LANGUAGE_CATALOG = [
+    {"code": str(entry["code"]), "label": str(entry["label"])}
+    for entry in (_LANGUAGE_CONFIG.get("catalog") or [])
+]
 
 RESPONSE_QUEUE = _QUEUES["response"]
 PET_CHECK_QUEUE = _QUEUES["pet_check"]
@@ -186,7 +199,27 @@ _ADMISSION_RETRY_AFTER_MAX_S = max(
     ),
 )
 _WORKER_READY_TTL_S = _LIMITS["worker_ready_ttl_s"]
+_ADMIN_DEADLETTER_SAMPLE_DEFAULT = _LIMITS["admin_deadletter_sample_default"]
+_ADMIN_DEADLETTER_SAMPLE_MAX = _LIMITS["admin_deadletter_sample_max"]
+_ADMIN_DEADLETTER_ACTION_DEFAULT = _LIMITS["admin_deadletter_action_default"]
+_ADMIN_DEADLETTER_ACTION_MAX = _LIMITS["admin_deadletter_action_max"]
 _API_CONFIG = CONTRACT.get("api") or {}
+_DEAD_LETTER_QUEUES = tuple(_HEALTH_CONFIG["dead_letter_queues"])
+_RESPONSE_DEST_QUEUES = frozenset({
+    _QUEUES["derf_response"],
+    _QUEUES["nic_response"],
+    _QUEUES["pet_check"],
+    _QUEUES["voice_response"],
+    _QUEUES["voice_nic_response"],
+})
+_SPEECH_DEST_QUEUES = frozenset({
+    _QUEUES["audio"],
+    _QUEUES["nic_audio"],
+    _QUEUES["playback"],
+    _QUEUES["nic_playback"],
+    _QUEUES["voice_control_derf"],
+    _QUEUES["voice_control_nic"],
+})
 _QUEUE_SCAN_LIMIT = 128
 _IDEMPOTENCY_KEY = re.compile(_PATTERNS["idempotency_key"])
 _QUEUE_IDEMPOTENT_QUERY = f"""
@@ -327,18 +360,33 @@ def _runtime_git_sha() -> str | None:
 
 
 class FollowUpContext(BaseModel):
-    """Previous mobile question and answer included with a follow-up."""
+    """Previous question and answer included with a follow-up."""
 
     model_config = ConfigDict(extra="ignore")
 
     question: Annotated[
         StrictStr,
-        Field(max_length=_MAX_FOLLOWUP_QUESTION_CHARS, description="Previous question text."),
+        Field(
+            min_length=1,
+            max_length=_MAX_FOLLOWUP_QUESTION_CHARS,
+            description="Previous question text.",
+        ),
     ]
     answer: Annotated[
         StrictStr,
-        Field(max_length=_MAX_FOLLOWUP_ANSWER_CHARS, description="Previous answer text."),
+        Field(
+            min_length=1,
+            max_length=_MAX_FOLLOWUP_ANSWER_CHARS,
+            description="Previous answer text.",
+        ),
     ]
+
+    @field_validator("question", "answer")
+    @classmethod
+    def _context_text_must_not_be_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Context text must not be blank")
+        return value
 
 
 class ProcessQueryRequest(BaseModel):
@@ -352,6 +400,7 @@ class ProcessQueryRequest(BaseModel):
                 {
                     "query": "What changed?",
                     "client": "android",
+                    "language": "mr",
                     "context": {"question": "GPU load", "answer": "56 C"},
                 },
             ]
@@ -376,8 +425,15 @@ class ProcessQueryRequest(BaseModel):
     ] = None
     context: FollowUpContext | None = Field(
         default=None,
-        description="Previous question and answer. Requires client='android'.",
+        description="Previous question and answer for a follow-up (Android or desktop).",
     )
+    language: Annotated[
+        StrictStr | None,
+        Field(
+            default=None,
+            description="Optional response language code from the shared catalog; 'auto' detects the input language.",
+        ),
+    ] = None
     session_id: Annotated[
         StrictStr | None,
         Field(
@@ -403,11 +459,15 @@ class ProcessQueryRequest(BaseModel):
             raise ValueError("Query must not be blank")
         return value
 
-    @model_validator(mode="after")
-    def _context_requires_android(self) -> "ProcessQueryRequest":
-        if self.context is not None and self.client != "android":
-            raise ValueError("Follow-up context requires client='android'")
-        return self
+    @field_validator("language")
+    @classmethod
+    def _validate_language(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_language(value)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class FetchResponseRequest(BaseModel):
@@ -467,6 +527,9 @@ class RequestStateResponse(BaseModel):
     tts: dict[str, object] | None = None
     cancelled: bool = False
     error: str | None = None
+    effective_language: str | None = None
+    language: dict[str, object] | None = None
+    card: dict[str, object] | None = None
 
 
 class CancelRequestResponse(BaseModel):
@@ -574,6 +637,13 @@ class CapabilitiesResponse(BaseModel):
     request_history: bool = True
     admission_feedback: bool = True
     scoped_clients: bool = True
+    language_preferences: bool = True
+    translation: bool = True
+    desktop_followup_context: bool = True
+    desktop_quick_checks: bool = True
+    context_clients: list[str] = Field(default_factory=lambda: ["android", "godot"])
+    quick_check_clients: list[str] = Field(default_factory=lambda: ["android", "godot"])
+    languages: dict[str, object] = Field(default_factory=dict)
     max_prompt_chars: int
     queue_limit: int
     queue_limits: dict[str, int] = Field(default_factory=dict)
@@ -748,6 +818,95 @@ class ErrorResponse(BaseModel):
     request_id: str | None = None
 
 
+class AdminQueueItem(BaseModel):
+    """Queue depth, configured limit, and in-flight count for one queue."""
+
+    model_config = ConfigDict(extra="allow")
+
+    depth: int
+    limit: int | None = None
+    inflight: int = 0
+
+
+class AdminQueuesResponse(BaseModel):
+    """Admin queue depth/limit snapshot."""
+
+    model_config = ConfigDict(extra="allow")
+
+    redis_ok: bool = True
+    queues: dict[str, AdminQueueItem] = Field(default_factory=dict)
+    total_depth: int = 0
+    timestamp: str | None = None
+
+
+class AdminDeadLetterQueueSamples(BaseModel):
+    """Bounded, redacted dead-letter samples for one queue."""
+
+    model_config = ConfigDict(extra="allow")
+
+    queue: str
+    count: int
+    returned: int = 0
+    samples: list[dict[str, object]] = Field(default_factory=list)
+
+
+class AdminDeadLettersResponse(BaseModel):
+    """Bounded, redacted dead-letter samples."""
+
+    model_config = ConfigDict(extra="allow")
+
+    queue: str
+    count: int
+    returned: int = 0
+    limit: int
+    samples: list[dict[str, object]] = Field(default_factory=list)
+    queues: dict[str, AdminDeadLetterQueueSamples] = Field(default_factory=dict)
+
+
+class AdminDeadLetterActionRequest(BaseModel):
+    """Optional JSON body with a bounded dead-letter action limit."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    limit: Annotated[
+        int | None,
+        Field(default=None, ge=1, le=_ADMIN_DEADLETTER_ACTION_MAX),
+    ] = None
+
+
+class AdminDeadLetterActionResponse(BaseModel):
+    """Result of a bounded dead-letter requeue or purge."""
+
+    model_config = ConfigDict(extra="allow")
+
+    queue: str
+    status: str
+    limit: int
+    requeued: int | None = None
+    purged: int | None = None
+    remaining: int | None = None
+    destinations: dict[str, int] = Field(default_factory=dict)
+    skipped: list[dict[str, str]] = Field(default_factory=list)
+
+
+class AdminConfigResponse(BaseModel):
+    """Non-secret runtime configuration, capabilities, limits and personas."""
+
+    model_config = ConfigDict(extra="allow")
+
+    api: dict[str, object] = Field(default_factory=dict)
+    capabilities: dict[str, object] = Field(default_factory=dict)
+    limits: dict[str, object] = Field(default_factory=dict)
+    languages: dict[str, object] = Field(default_factory=dict)
+    tts: dict[str, object] = Field(default_factory=dict)
+    personas: dict[str, object] = Field(default_factory=dict)
+    auth: dict[str, object] = Field(default_factory=dict)
+    redis: dict[str, object] = Field(default_factory=dict)
+    request_history: dict[str, object] = Field(default_factory=dict)
+    rate_limits: dict[str, object] = Field(default_factory=dict)
+    ttls: dict[str, object] = Field(default_factory=dict)
+
+
 _ERROR_CODES = {
     400: "bad_request",
     401: "unauthorized",
@@ -871,6 +1030,8 @@ app = FastAPI(
         {"name": "avatar", "description": "Godot avatar state."},
         {"name": "system", "description": "API version and capability discovery."},
         {"name": "health", "description": "Service, worker, queue, and dependency health."},
+        {"name": "metrics", "description": "Optional Prometheus text-exposition metrics."},
+        {"name": "admin", "description": "Token-gated operational admin endpoints."},
     ],
 )
 
@@ -882,7 +1043,11 @@ async def request_id_middleware(request: Request, call_next):
     request.state.request_id = request_id
     started = time.perf_counter()
     path = request.url.path
-    level = logging.DEBUG if path in ("/api/health", "/api/status") else logging.INFO
+    level = (
+        logging.DEBUG
+        if path in ("/api/health", "/api/status", "/metrics")
+        else logging.INFO
+    )
     with request_id_context(request_id):
         try:
             response = await call_next(request)
@@ -1014,6 +1179,94 @@ async def require_pet_access(request: Request) -> bool:
     request.state.caller_label = "legacy"
     request.state.authenticated = False
     return False
+
+
+def _effective_admin_token() -> str | None:
+    raw = os.getenv("DORF_ADMIN_TOKEN")
+    if raw != _INITIAL_ADMIN_TOKEN_ENV:
+        return raw.strip() or None if raw is not None else None
+    return DORF_ADMIN_TOKEN
+
+
+def _admin_token_from_request(request: Request) -> str:
+    authorization = request.headers.get("authorization") or ""
+    if authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+        if token:
+            return token
+    for header in ("x-admin-token", "x-dorf-token"):
+        value = (request.headers.get(header) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _safe_audit_value(value: object, limit: int = 120) -> str:
+    text = " ".join(str(value if value is not None else "").split())
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return text.replace("`", "'")
+
+
+def _audit_admin(
+    action: str,
+    target: object,
+    outcome: str,
+    *,
+    actor: str = "admin",
+    code: str | None = None,
+) -> None:
+    """Structured admin audit line; never accepts or logs payload content."""
+    if code:
+        logger.info(
+            "admin.audit actor=%s action=%s target=%s outcome=%s code=%s",
+            _safe_audit_value(actor, 64),
+            _safe_audit_value(action, 64),
+            _safe_audit_value(target, 160),
+            _safe_audit_value(outcome, 64),
+            _safe_audit_value(code, 64),
+        )
+        return
+    logger.info(
+        "admin.audit actor=%s action=%s target=%s outcome=%s",
+        _safe_audit_value(actor, 64),
+        _safe_audit_value(action, 64),
+        _safe_audit_value(target, 160),
+        _safe_audit_value(outcome, 64),
+    )
+
+
+async def require_admin_access(request: Request) -> str:
+    """Require the dedicated DORF_ADMIN_TOKEN (separate from pet tokens)."""
+    expected = _effective_admin_token()
+    path = request.url.path
+    if not expected:
+        _audit_admin("auth", path, "denied_disabled", code="admin_disabled")
+        raise APIError(
+            503,
+            "Admin API is disabled",
+            code="admin_disabled",
+        )
+    supplied = _admin_token_from_request(request)
+    if supplied and _token_matches(supplied, expected):
+        request.state.caller_label = "admin"
+        request.state.authenticated = True
+        _audit_admin("auth", path, "authorized")
+        return "admin"
+    if supplied and _caller_for_token(supplied) is not None:
+        _audit_admin("auth", path, "denied_forbidden", code="forbidden")
+        raise APIError(403, "Admin token required", code="forbidden")
+    _audit_admin(
+        "auth",
+        path,
+        "denied_unauthorized" if supplied else "denied_missing",
+        code="unauthorized",
+    )
+    raise APIError(
+        401,
+        "Invalid admin token" if supplied else "Admin token required",
+        code="unauthorized",
+    )
 
 
 @app.get(
@@ -1485,6 +1738,1133 @@ async def health() -> HealthResponse:
     return await _collect_health()
 
 
+# ---------------------------------------------------------------------------
+# Optional Prometheus metrics (stdlib text exposition)
+# ---------------------------------------------------------------------------
+
+_METRICS_TRUTHY = {"1", "true", "yes", "on", "enabled"}
+_METRICS_TOKEN_HEADERS = ("x-metrics-token", "x-dorf-token")
+_METRIC_LABEL_SAFE = re.compile(r"[^A-Za-z0-9_.:/-]")
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in _METRICS_TRUTHY
+
+
+def _metrics_enabled() -> bool:
+    return _env_flag("METRICS_ENABLED", default=False)
+
+
+def _metrics_token() -> str | None:
+    raw = os.getenv("METRICS_TOKEN")
+    return raw.strip() if raw and raw.strip() else None
+
+
+def _supplied_metrics_token(request: Request) -> str:
+    authorization = request.headers.get("authorization") or ""
+    if authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+        if token:
+            return token
+    for header in _METRICS_TOKEN_HEADERS:
+        value = (request.headers.get(header) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _prom_escape(value: object) -> str:
+    text = str(value)
+    return (
+        text.replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace('"', '\\"')
+    )
+
+
+def _prom_label_value(value: object, *, limit: int = 64) -> str:
+    text = str(value if value is not None else "")
+    if len(text) > limit:
+        text = text[:limit]
+    if not text:
+        text = "unknown"
+    return text
+
+
+def _prom_number(value: object) -> str:
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, int):
+        return str(value)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "NaN"
+    if math.isnan(number):
+        return "NaN"
+    if math.isinf(number):
+        return "+Inf" if number > 0 else "-Inf"
+    if number == int(number):
+        return str(int(number))
+    return f"{number:.6g}"
+
+
+def _append_metric_family(
+    lines: list[str],
+    name: str,
+    help_text: str,
+    samples: list[tuple[dict[str, object], object]],
+    *,
+    metric_type: str = "gauge",
+) -> None:
+    if not samples:
+        return
+    lines.append(f"# HELP {name} {help_text}")
+    lines.append(f"# TYPE {name} {metric_type}")
+    for labels, value in samples:
+        if labels:
+            label_text = ",".join(
+                f'{key}="{_prom_escape(val)}"'
+                for key, val in sorted(labels.items())
+            )
+            lines.append(f"{name}{{{label_text}}} {_prom_number(value)}")
+        else:
+            lines.append(f"{name} {_prom_number(value)}")
+
+
+def _collect_metrics_extra_sync() -> dict:
+    """Read bounded request-history/avatar/marker aggregates; never raises."""
+    result = {
+        "request_stages": {},
+        "request_results": {},
+        "request_tts": {},
+        "request_count": 0,
+        "duration_count": 0,
+        "duration_sum": 0.0,
+        "avatar_state": None,
+        "tts_error_markers": 0,
+        "voice_stop_markers": 0,
+    }
+    try:
+        result["avatar_state"] = redis_client.get(AVATAR_STATE_KEY)
+    except Exception:
+        pass
+
+    try:
+        ids = redis_client.zrevrange(
+            REQUEST_HISTORY_INDEX_KEY, 0, max(0, _REQUEST_HISTORY_MAX - 1)
+        )
+        if ids:
+            history_keys = [
+                f"{REQUEST_HISTORY_KEY_PREFIX}:{request_id}" for request_id in ids
+            ]
+            stage_keys = [
+                f"{REQUEST_STAGE_KEY_PREFIX}:{request_id}" for request_id in ids
+            ]
+            values = redis_client.mget([*history_keys, *stage_keys])
+            count = len(ids)
+            history_values = values[:count]
+            stage_values = values[count:]
+            for meta_raw, stage_raw in zip(history_values, stage_values):
+                meta = _decode_marker(meta_raw)
+                stage = _decode_marker(stage_raw)
+                if not meta and not stage:
+                    continue
+                result["request_count"] += 1
+                stage_name = str(
+                    stage.get("stage") or meta.get("stage") or "unknown"
+                )
+                stage_name = _METRIC_LABEL_SAFE.sub("_", stage_name)[:32] or "unknown"
+                result["request_stages"][stage_name] = (
+                    result["request_stages"].get(stage_name, 0) + 1
+                )
+                result_status = str(
+                    stage.get("result_status")
+                    or meta.get("result_status")
+                    or "pending"
+                )
+                if stage_name in ("ready", "failed", "cancelled") and result_status == "pending":
+                    result_status = (
+                        "ready" if stage_name == "ready" else stage_name
+                    )
+                result_status = (
+                    _METRIC_LABEL_SAFE.sub("_", result_status)[:32] or "unknown"
+                )
+                result["request_results"][result_status] = (
+                    result["request_results"].get(result_status, 0) + 1
+                )
+                tts_status = (
+                    stage.get("tts_status")
+                    or stage.get("tts_stage")
+                    or meta.get("tts_status")
+                )
+                if isinstance(tts_status, str) and tts_status:
+                    tts_name = _METRIC_LABEL_SAFE.sub("_", tts_status)[:32]
+                    result["request_tts"][tts_name] = (
+                        result["request_tts"].get(tts_name, 0) + 1
+                    )
+                elapsed = stage.get("elapsed_seconds") or meta.get("elapsed_seconds")
+                if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool):
+                    queued = (
+                        stage.get("queued_at")
+                        or meta.get("queued_at")
+                        or meta.get("created_at")
+                    )
+                    finished = stage.get("finished_at") or meta.get("finished_at")
+                    if isinstance(queued, (int, float)) and isinstance(
+                        finished, (int, float)
+                    ):
+                        elapsed = max(0.0, float(finished) - float(queued))
+                if (
+                    isinstance(elapsed, (int, float))
+                    and not isinstance(elapsed, bool)
+                    and math.isfinite(float(elapsed))
+                ):
+                    result["duration_count"] += 1
+                    result["duration_sum"] += max(0.0, float(elapsed))
+    except Exception:
+        pass
+
+    for prefix, key in (
+        (f"{PET_TTS_ERROR_KEY_PREFIX}:", "tts_error_markers"),
+        ("voice_stop_before:", "voice_stop_markers"),
+    ):
+        try:
+            count = 0
+            for _ in redis_client.scan_iter(match=f"{prefix}*", count=100):
+                count += 1
+                if count >= 1000:
+                    break
+            result[key] = count
+        except Exception:
+            pass
+    return result
+
+
+def _build_metrics_text(
+    snapshot: dict, extra: dict, *, started_at: float | None = None
+) -> str:
+    components = snapshot.get("components") or {}
+    redis_ok = bool(snapshot.get("redis_ok"))
+    lines: list[str] = []
+    version = _runtime_version()
+    git_sha = _runtime_git_sha() or "unknown"
+    _append_metric_family(
+        lines,
+        "dorf_api_info",
+        "DORF API build information.",
+        [
+            (
+                {
+                    "version": _prom_label_value(version, limit=64),
+                    "git_sha": _prom_label_value(git_sha, limit=64),
+                },
+                1,
+            )
+        ],
+    )
+    _append_metric_family(
+        lines,
+        "dorf_api_uptime_seconds",
+        "Seconds since the API process started.",
+        [({}, max(0.0, time.monotonic() - _PROCESS_START_MONOTONIC))],
+    )
+    _append_metric_family(
+        lines,
+        "dorf_contract_schema_version",
+        "Shared cross-component contract schema version.",
+        [({}, CONTRACT["schema_version"])],
+    )
+    _append_metric_family(
+        lines,
+        "dorf_metrics_redis_up",
+        "Whether the API can reach Redis (1 = up, 0 = down).",
+        [({}, redis_ok)],
+    )
+    redis_component = components.get("redis") or {}
+    if redis_ok and isinstance(redis_component.get("latency_ms"), (int, float)):
+        _append_metric_family(
+            lines,
+            "dorf_redis_latency_ms",
+            "Last Redis ping latency in milliseconds.",
+            [({}, float(redis_component["latency_ms"]))],
+        )
+
+    queues_component = components.get("queues") or {}
+    queue_items = queues_component.get("items") or {}
+    queue_names = list(_HEALTH_CONFIG["queues"])
+    depth_samples = []
+    limit_samples = []
+    for queue in queue_names:
+        state = queue_items.get(queue) if isinstance(queue_items, dict) else None
+        depth = state.get("depth") if isinstance(state, dict) else None
+        limit = (
+            state.get("limit")
+            if isinstance(state, dict) and state.get("limit") is not None
+            else _QUEUE_LIMITS.get(queue)
+        )
+        depth_samples.append(
+            ({"queue": _prom_label_value(queue)}, depth if depth is not None else "NaN")
+        )
+        limit_samples.append(
+            ({"queue": _prom_label_value(queue)}, limit if limit is not None else "NaN")
+        )
+    _append_metric_family(
+        lines,
+        "dorf_queue_depth",
+        "Current queue depth by contract queue.",
+        depth_samples,
+    )
+    _append_metric_family(
+        lines,
+        "dorf_queue_limit",
+        "Configured queue limit by contract queue (NaN = unbounded).",
+        limit_samples,
+    )
+
+    workers_component = components.get("workers") or {}
+    worker_states = workers_component.get("queues") or {}
+    ready_samples = []
+    age_samples = []
+    for queue in _HEALTH_CONFIG["worker_queues"]:
+        state = worker_states.get(queue) if isinstance(worker_states, dict) else None
+        ready = bool(state.get("ready")) if isinstance(state, dict) else False
+        age = state.get("age_seconds") if isinstance(state, dict) else None
+        ready_samples.append(({"queue": _prom_label_value(queue)}, ready))
+        age_samples.append(
+            (
+                {"queue": _prom_label_value(queue)},
+                age if isinstance(age, (int, float)) else "NaN",
+            )
+        )
+    _append_metric_family(
+        lines,
+        "dorf_worker_ready",
+        "Whether a required/optional queue worker heartbeat is present.",
+        ready_samples,
+    )
+    _append_metric_family(
+        lines,
+        "dorf_worker_heartbeat_age_seconds",
+        "Age of the latest worker heartbeat (NaN when absent).",
+        age_samples,
+    )
+
+    dead_component = components.get("dead_letters") or {}
+    dead_available = dead_component.get("status") != "unavailable"
+    dead_counts = dead_component.get("counts") or {}
+    dead_total = dead_component.get("total") if dead_available else None
+    dead_samples = []
+    for queue in _HEALTH_CONFIG["dead_letter_queues"]:
+        count = (
+            dead_counts.get(queue)
+            if dead_available and isinstance(dead_counts, dict)
+            else None
+        )
+        dead_samples.append(
+            ({"queue": _prom_label_value(queue)}, count if count is not None else "NaN")
+        )
+    _append_metric_family(
+        lines,
+        "dorf_dead_letter_count",
+        "Dead-letter queue lengths by queue.",
+        dead_samples,
+    )
+    _append_metric_family(
+        lines,
+        "dorf_dead_letters_total",
+        "Total items in dead-letter queues.",
+        [({}, dead_total if dead_total is not None else "NaN")],
+    )
+
+    tts_component = components.get("tts") or {}
+    tts_providers = tts_component.get("providers") or {}
+    tts_ready_samples = []
+    tts_error_samples = []
+    if isinstance(tts_providers, dict):
+        for provider, state in sorted(tts_providers.items()):
+            if not isinstance(state, dict):
+                continue
+            status = state.get("status")
+            tts_ready_samples.append(
+                (
+                    {"provider": _prom_label_value(provider)},
+                    1 if status == "ok" else 0,
+                )
+            )
+            tts_error_samples.append(
+                (
+                    {"provider": _prom_label_value(provider)},
+                    1 if status == "error" else 0,
+                )
+            )
+    _append_metric_family(
+        lines,
+        "dorf_tts_provider_ready",
+        "Whether a TTS provider has a fresh ready marker (1/0).",
+        tts_ready_samples,
+    )
+    _append_metric_family(
+        lines,
+        "dorf_tts_provider_error",
+        "Whether a TTS provider is reporting an error marker (1/0).",
+        tts_error_samples,
+    )
+    _append_metric_family(
+        lines,
+        "dorf_tts_error_markers",
+        "Current bounded per-request pet TTS error markers.",
+        [({}, extra.get("tts_error_markers", 0))],
+    )
+
+    _append_metric_family(
+        lines,
+        "dorf_requests_recorded",
+        "Requests currently retained in the bounded request-history window.",
+        [({}, extra.get("request_count", 0))],
+    )
+    _append_metric_family(
+        lines,
+        "dorf_request_stage_count",
+        "Retained request-history entries by stage.",
+        [
+            ({"stage": _prom_label_value(stage, limit=32)}, count)
+            for stage, count in sorted(extra.get("request_stages", {}).items())
+        ],
+    )
+    _append_metric_family(
+        lines,
+        "dorf_request_result_count",
+        "Retained request-history entries by result status.",
+        [
+            ({"result_status": _prom_label_value(status, limit=32)}, count)
+            for status, count in sorted(extra.get("request_results", {}).items())
+        ],
+    )
+    _append_metric_family(
+        lines,
+        "dorf_request_tts_count",
+        "Retained request-history entries by TTS status.",
+        [
+            ({"tts_status": _prom_label_value(status, limit=32)}, count)
+            for status, count in sorted(extra.get("request_tts", {}).items())
+        ],
+    )
+    _append_metric_family(
+        lines,
+        "dorf_request_duration_seconds_count",
+        "Number of retained requests with a recorded duration.",
+        [({}, extra.get("duration_count", 0))],
+    )
+    _append_metric_family(
+        lines,
+        "dorf_request_duration_seconds_sum",
+        "Sum of recorded request durations in seconds.",
+        [({}, extra.get("duration_sum", 0.0))],
+    )
+
+    avatar_state = extra.get("avatar_state")
+    if not isinstance(avatar_state, str) or not avatar_state.strip():
+        avatar_state = "idle"
+    avatar_state = _METRIC_LABEL_SAFE.sub("_", avatar_state.strip())[:32] or "idle"
+    _append_metric_family(
+        lines,
+        "dorf_avatar_state",
+        "Current avatar state marker (1 for the active state).",
+        [({"state": _prom_label_value(avatar_state)}, 1)],
+    )
+    _append_metric_family(
+        lines,
+        "dorf_avatar_active",
+        "Whether the desktop avatar is in a non-idle state.",
+        [({}, 0 if avatar_state == "idle" else 1)],
+    )
+    _append_metric_family(
+        lines,
+        "dorf_voice_stop_markers",
+        "Current voice stop-before watermark markers.",
+        [({}, extra.get("voice_stop_markers", 0))],
+    )
+
+    discord_component = components.get("discord") or {}
+    discord_bots = discord_component.get("bots") or {}
+    discord_present = []
+    discord_age = []
+    if isinstance(discord_bots, dict):
+        for bot, state in sorted(discord_bots.items()):
+            if not isinstance(state, dict):
+                continue
+            present = bool(state.get("present"))
+            age = state.get("age_seconds")
+            discord_present.append(
+                ({"bot": _prom_label_value(bot)}, 1 if present else 0)
+            )
+            discord_age.append(
+                (
+                    {"bot": _prom_label_value(bot)},
+                    age if isinstance(age, (int, float)) else "NaN",
+                )
+            )
+    _append_metric_family(
+        lines,
+        "dorf_discord_heartbeat_present",
+        "Whether a Discord bot heartbeat is present (1/0).",
+        discord_present,
+    )
+    _append_metric_family(
+        lines,
+        "dorf_discord_heartbeat_age_seconds",
+        "Age of the latest Discord heartbeat (NaN when unknown).",
+        discord_age,
+    )
+    return "\n".join(lines) + "\n"
+
+
+@app.get(
+    "/metrics",
+    tags=["metrics"],
+    summary="Prometheus text-exposition metrics (when METRICS_ENABLED=true)",
+    responses={
+        200: {
+            "description": "Prometheus text exposition.",
+            "content": {"text/plain": {"schema": {"type": "string"}}},
+        },
+        **error_responses(401, 404),
+    },
+)
+async def metrics(request: Request) -> Response:
+    """Expose safe operational metrics without prompts, answers, or tokens."""
+    if not _metrics_enabled():
+        raise APIError(404, "Metrics endpoint is disabled", code="not_found")
+    expected = _metrics_token()
+    if expected:
+        supplied = _supplied_metrics_token(request)
+        if not supplied or not _token_matches(supplied, expected):
+            raise APIError(
+                401,
+                "Metrics token required",
+                code="unauthorized",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    snapshot = await _redis_health_snapshot()
+    try:
+        extra = await asyncio.wait_for(
+            asyncio.to_thread(_collect_metrics_extra_sync),
+            timeout=_HEALTH_REDIS_TIMEOUT_S,
+        )
+    except Exception:
+        extra = {}
+    text = _build_metrics_text(snapshot, extra)
+    return Response(
+        content=text,
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Admin API (dedicated DORF_ADMIN_TOKEN)
+# ---------------------------------------------------------------------------
+
+def _decode_deadletter(raw: object) -> dict | None:
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", "replace")
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        return None
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _deadletter_redacted_sample(raw: object) -> dict:
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", "replace")
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        text = ""
+    size = len(text.encode("utf-8", "replace"))
+    record = _decode_deadletter(raw)
+    if record is None:
+        return {"redacted": True, "format": "unparseable", "bytes": size}
+    sample: dict[str, object] = {"redacted": True, "bytes": size}
+    safe_tokens = (
+        "stage",
+        "dead_reason",
+        "error_type",
+        "provider",
+        "voice",
+        "persona",
+        "source",
+    )
+    for key in safe_tokens:
+        value = record.get(key)
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", value):
+            sample[key] = value
+    for key in ("unique_id", "trace_id"):
+        value = record.get(key)
+        if isinstance(value, str) and _IDEMPOTENCY_KEY.fullmatch(value):
+            sample[key] = value
+    if isinstance(record.get("queue"), str) and record["queue"] in _ALL_QUEUE_NAMES:
+        sample["queue"] = record["queue"]
+    attempt = record.get("attempt")
+    if type(attempt) is int and 1 <= attempt <= 1000:
+        sample["attempt"] = attempt
+    timestamp = record.get("time") or record.get("ts")
+    if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
+        sample["time"] = round(float(timestamp), 3)
+    sample["has_payload"] = "raw" in record or any(
+        key in record
+        for key in (
+            "message",
+            "response",
+            "prompt",
+            "question",
+            "answer",
+            "context",
+            "text",
+            "payload",
+        )
+    )
+    safe_keys = {
+        "queue", "stage", "dead_reason", "error_type", "provider", "voice",
+        "persona", "source", "time", "ts", "attempt", "unique_id", "trace_id",
+    }
+    sample["fields_redacted"] = max(0, len(record) - len(safe_keys & set(record)))
+    return sample
+
+
+def _strip_deadletter_fields(record: dict) -> dict:
+    cleaned = dict(record)
+    for key in ("dead_reason", "last_error"):
+        cleaned.pop(key, None)
+    if "attempt" in cleaned:
+        cleaned["attempt"] = 1
+    return cleaned
+
+
+def _persona_for_queue(queue: str, persona: object = None) -> str:
+    value = str(persona or "").strip().lower()
+    if value in ("nic", "derf"):
+        return value
+    if queue in (
+        _QUEUES["nic_audio"],
+        _QUEUES["nic_playback"],
+        _QUEUES["nic_response"],
+        _QUEUES["voice_nic_response"],
+        _QUEUES["voice_control_nic"],
+    ):
+        return "nic"
+    return "derf"
+
+
+def _requeue_target(raw: object, dead_queue: str) -> tuple[str, str]:
+    if isinstance(raw, bytes):
+        raw_text = raw.decode("utf-8", "replace")
+    elif isinstance(raw, str):
+        raw_text = raw
+    else:
+        raise ValueError("unparseable_record")
+    record = _decode_deadletter(raw_text)
+    if dead_queue == _QUEUES["whisper_dead"]:
+        if record is None:
+            return _QUEUES["whisper"], raw_text
+        cleaned = _strip_deadletter_fields(record)
+        cleaned.pop("attempt", None)
+        return _QUEUES["whisper"], json.dumps(cleaned)
+
+    if dead_queue == _QUEUES["voice_response_dead"]:
+        if record is None:
+            raise ValueError("unparseable_record")
+        inner_raw = record.get("raw")
+        inner = _decode_deadletter(inner_raw) if isinstance(inner_raw, str) else inner_raw if isinstance(inner_raw, dict) else None
+        persona = (inner or {}).get("persona") if isinstance(inner, dict) else None
+        persona = persona or record.get("persona")
+        explicit = record.get("queue")
+        if inner_raw is not None:
+            if not isinstance(inner_raw, str):
+                inner_raw = json.dumps(inner_raw)
+            if isinstance(explicit, str) and explicit:
+                if explicit not in _RESPONSE_DEST_QUEUES:
+                    raise ValueError("invalid_destination")
+                destination = explicit
+            elif "started_at_us" in record and (
+                "guild_id" in record or "channel_id" in record
+            ):
+                destination = (
+                    _QUEUES["voice_nic_response"]
+                    if _persona_for_queue(dead_queue, persona) == "nic"
+                    else _QUEUES["voice_response"]
+                )
+            else:
+                destination = (
+                    _QUEUES["nic_response"]
+                    if _persona_for_queue(dead_queue, persona) == "nic"
+                    else _QUEUES["derf_response"]
+                )
+            return destination, inner_raw
+        cleaned = _strip_deadletter_fields(record)
+        if isinstance(explicit, str) and explicit:
+            if explicit not in _RESPONSE_DEST_QUEUES:
+                raise ValueError("invalid_destination")
+            destination = explicit
+        elif "started_at_us" in record and (
+            "guild_id" in record or "channel_id" in record
+        ):
+            destination = (
+                _QUEUES["voice_nic_response"]
+                if _persona_for_queue(dead_queue, persona) == "nic"
+                else _QUEUES["voice_response"]
+            )
+        else:
+            destination = (
+                _QUEUES["nic_response"]
+                if _persona_for_queue(dead_queue, persona) == "nic"
+                else _QUEUES["derf_response"]
+            )
+        return destination, json.dumps(cleaned)
+
+    if dead_queue == _QUEUES["voice_speech_dead"]:
+        if record is None or "raw" not in record:
+            raise ValueError("missing_payload")
+        inner_raw = record.get("raw")
+        inner = _decode_deadletter(inner_raw) if isinstance(inner_raw, str) else inner_raw if isinstance(inner_raw, dict) else None
+        persona = (inner or {}).get("persona") if isinstance(inner, dict) else None
+        persona = persona or record.get("persona")
+        if persona is not None:
+            persona = str(persona).strip().lower()
+            if persona not in ("derf", "nic"):
+                raise ValueError("unknown_persona")
+        explicit = record.get("queue")
+        if isinstance(explicit, str) and explicit:
+            if explicit not in _SPEECH_DEST_QUEUES:
+                raise ValueError("invalid_destination")
+            destination = explicit
+            expected = _persona_for_queue(destination)
+            if persona is not None and expected != persona:
+                raise ValueError("persona_mismatch")
+        else:
+            if persona not in ("derf", "nic"):
+                raise ValueError("missing_persona")
+            stage = str(record.get("stage") or "").strip().lower()
+            if stage == "playback" or (
+                isinstance(inner, dict) and "opus_path" in inner
+            ):
+                destination = (
+                    _QUEUES["nic_playback"]
+                    if persona == "nic"
+                    else _QUEUES["playback"]
+                )
+            elif stage == "control":
+                destination = (
+                    _QUEUES["voice_control_nic"]
+                    if persona == "nic"
+                    else _QUEUES["voice_control_derf"]
+                )
+            else:
+                destination = (
+                    _QUEUES["nic_audio"] if persona == "nic" else _QUEUES["audio"]
+                )
+        if isinstance(inner, dict):
+            cleaned = dict(inner)
+            if "attempt" in cleaned:
+                cleaned["attempt"] = 1
+            payload = json.dumps(cleaned)
+        elif isinstance(inner_raw, str):
+            payload = inner_raw
+        else:
+            payload = json.dumps(inner_raw)
+        return destination, payload
+
+    raise ValueError("unknown_queue")
+
+
+_ALL_QUEUE_NAMES = frozenset(_QUEUES.values())
+
+
+def _admin_queues_sync() -> dict:
+    names = sorted(_ALL_QUEUE_NAMES)
+    queues = {}
+    total_depth = 0
+    for queue in names:
+        depth = int(redis_client.llen(queue))
+        inflight = int(redis_client.llen(f"{queue}:inflight"))
+        limit = _QUEUE_LIMITS.get(queue)
+        queues[queue] = {
+            "depth": depth,
+            "limit": limit,
+            "inflight": inflight,
+        }
+        total_depth += depth
+    return {
+        "redis_ok": True,
+        "queues": queues,
+        "total_depth": total_depth,
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+
+def _admin_deadletters_sync(queue: str | None, limit: int) -> dict:
+    queues = [queue] if queue is not None else list(_DEAD_LETTER_QUEUES)
+    queues_payload = {}
+    combined_samples = []
+    total_count = 0
+    for name in queues:
+        count = int(redis_client.llen(name))
+        raws = redis_client.lrange(name, 0, limit - 1)
+        samples = []
+        for index, raw in enumerate(raws or [], start=1):
+            sample = _deadletter_redacted_sample(raw)
+            sample["index"] = index
+            sample["queue"] = name
+            samples.append(sample)
+        queues_payload[name] = {
+            "queue": name,
+            "count": count,
+            "returned": len(samples),
+            "samples": samples,
+        }
+        total_count += count
+        combined_samples.extend(samples)
+    combined_samples = combined_samples[:limit]
+    return {
+        "queue": queue or "all",
+        "count": total_count,
+        "returned": len(combined_samples),
+        "limit": limit,
+        "samples": combined_samples,
+        "queues": queues_payload,
+    }
+
+
+def _admin_requeue_sync(queue: str, limit: int) -> dict:
+    raws = redis_client.lrange(queue, 0, limit - 1) or []
+    requeued = 0
+    skipped = []
+    destinations: dict[str, int] = {}
+    for raw in raws:
+        try:
+            destination, payload = _requeue_target(raw, queue)
+        except ValueError as exc:
+            skipped.append({"reason": str(exc)[:64]})
+            continue
+        if not redis_client.lrem(queue, 1, raw):
+            skipped.append({"reason": "changed"})
+            continue
+        redis_client.lpush(destination, payload)
+        requeued += 1
+        destinations[destination] = destinations.get(destination, 0) + 1
+    remaining = int(redis_client.llen(queue))
+    return {
+        "queue": queue,
+        "status": "ok",
+        "limit": limit,
+        "requeued": requeued,
+        "remaining": remaining,
+        "destinations": destinations,
+        "skipped": skipped,
+    }
+
+
+def _admin_purge_sync(queue: str, limit: int) -> dict:
+    depth = int(redis_client.llen(queue))
+    to_remove = min(depth, limit)
+    if to_remove > 0:
+        redis_client.ltrim(queue, to_remove, -1)
+    remaining = int(redis_client.llen(queue))
+    return {
+        "queue": queue,
+        "status": "ok",
+        "limit": limit,
+        "purged": to_remove,
+        "remaining": remaining,
+    }
+
+
+def _read_personas_summary() -> dict:
+    import tomllib
+
+    repo_root = Path(__file__).resolve().parent.parent
+    default_path = repo_root / "client" / "bot" / "personas.toml"
+    override = (os.getenv("DORF_PERSONA_CONFIG") or "").strip()
+    paths = [default_path]
+    if override:
+        paths.append(Path(override).expanduser())
+    merged: dict[str, dict] = {}
+    for path in paths:
+        try:
+            with path.open("rb") as handle:
+                data = tomllib.load(handle)
+        except (OSError, ValueError, tomllib.TOMLDecodeError):
+            continue
+        personas = data.get("personas")
+        if isinstance(personas, dict):
+            for name, values in personas.items():
+                if isinstance(values, dict):
+                    merged.setdefault(str(name), {}).update(values)
+    allowed = (
+        "prompt",
+        "voice",
+        "model",
+        "timeout_s",
+        "max_spoken_chars",
+        "session_mode",
+        "workspace",
+        "label",
+        "generation",
+    )
+    summary = {}
+    for name, values in sorted(merged.items()):
+        entry = {}
+        for key in allowed:
+            value = values.get(key)
+            if key == "generation" and isinstance(value, dict):
+                entry["generation"] = {
+                    k: v
+                    for k, v in value.items()
+                    if k in ("temperature", "max_tokens")
+                    and isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                }
+            elif value is None or isinstance(value, (str, int, float, bool)):
+                entry[key] = value
+        summary[name] = entry
+    return summary
+
+
+def _admin_config_summary() -> dict:
+    caps, limits = _capabilities_values()
+    providers = {}
+    configured_providers = _TTS_CONFIG.get("providers")
+    if isinstance(configured_providers, dict):
+        for name, info in configured_providers.items():
+            if not isinstance(info, dict):
+                continue
+            providers[name] = {
+                "label": str(info.get("label") or name),
+                "description": str(info.get("description") or ""),
+                "languages": list(info.get("languages") or []),
+                "speaker": bool(info.get("speaker", False)),
+                "streaming": bool(info.get("streaming", False)),
+                "formats": list(info.get("formats") or []),
+                "voice_count": len(info.get("voices") or []),
+            }
+    return {
+        "api": {
+            "name": app.title,
+            "version": _runtime_version(),
+            "git_sha": _runtime_git_sha(),
+            "contract_schema_version": CONTRACT["schema_version"],
+            "uptime_seconds": round(time.monotonic() - _PROCESS_START_MONOTONIC, 3),
+        },
+        "capabilities": caps,
+        "limits": limits,
+        "languages": {
+            "default": _LANGUAGES_DEFAULT,
+            "catalog": [dict(entry) for entry in _LANGUAGE_CATALOG],
+        },
+        "tts": {
+            "default_provider": str(_TTS_CONFIG.get("default_provider") or "kokoro"),
+            "providers": providers,
+        },
+        "personas": _read_personas_summary(),
+        "auth": {
+            "api_token_configured": bool(_effective_api_token()),
+            "client_tokens_configured": len(_effective_client_tokens()),
+            "tailscale_configured": bool(_effective_tailscale_login()),
+            "admin_token_configured": bool(_effective_admin_token()),
+            "metrics_enabled": _metrics_enabled(),
+            "metrics_token_configured": bool(_metrics_token()),
+        },
+        "redis": {
+            "host": REDIS_HOST,
+            "port": REDIS_PORT,
+            "db": REDIS_DB,
+            "password_configured": bool(REDIS_PASSWORD),
+        },
+        "request_history": _history_payload(),
+        "rate_limits": _rate_limits_payload(),
+        "ttls": _ttl_values(),
+    }
+
+
+def _validate_admin_deadletter_queue(queue: str) -> str:
+    if queue not in _DEAD_LETTER_QUEUES:
+        raise APIError(422, "Unknown dead-letter queue", code="invalid_queue")
+    return queue
+
+
+@app.get(
+    "/api/admin/queues",
+    tags=["admin"],
+    summary="Admin: queue depths and limits",
+    response_model=AdminQueuesResponse,
+    responses=error_responses(401, 403, 422, 503),
+)
+async def admin_queues(_: str = Depends(require_admin_access)) -> AdminQueuesResponse:
+    """Return depths, limits, and in-flight counts for contract queues."""
+    try:
+        payload = await asyncio.to_thread(_admin_queues_sync)
+    except redis.exceptions.RedisError as exc:
+        _audit_admin("queues.list", "queues", "error", code="queue_unavailable")
+        raise APIError(503, "Queue store unavailable", code="queue_unavailable") from exc
+    except Exception as exc:
+        _audit_admin("queues.list", "queues", "error", code="internal_error")
+        raise APIError(503, "Queue store unavailable", code="queue_unavailable") from exc
+    _audit_admin("queues.list", "queues", "ok")
+    return payload
+
+
+@app.get(
+    "/api/admin/deadletters",
+    tags=["admin"],
+    summary="Admin: bounded, redacted dead-letter samples",
+    response_model=AdminDeadLettersResponse,
+    responses=error_responses(401, 403, 422, 503),
+)
+async def admin_deadletters(
+    queue: str | None = Query(
+        default=None,
+        pattern=f"^{_PATTERNS['id']}$",
+        description="Optional dead-letter queue name; omit for all.",
+    ),
+    limit: int = Query(
+        default=_ADMIN_DEADLETTER_SAMPLE_DEFAULT,
+        ge=1,
+        le=_ADMIN_DEADLETTER_SAMPLE_MAX,
+        description="Maximum redacted samples per queue.",
+    ),
+    _: str = Depends(require_admin_access),
+) -> AdminDeadLettersResponse:
+    """List bounded dead-letter counts and redacted metadata samples."""
+    audit_target = queue if queue in _DEAD_LETTER_QUEUES else "invalid"
+    try:
+        if queue is not None:
+            _validate_admin_deadletter_queue(queue)
+        payload = await asyncio.to_thread(_admin_deadletters_sync, queue, limit)
+    except APIError as exc:
+        _audit_admin(
+            "deadletters.list", audit_target, "error", code=exc.code or "error"
+        )
+        raise
+    except redis.exceptions.RedisError as exc:
+        _audit_admin(
+            "deadletters.list", audit_target, "error", code="queue_unavailable"
+        )
+        raise APIError(503, "Queue store unavailable", code="queue_unavailable") from exc
+    except Exception as exc:
+        _audit_admin("deadletters.list", audit_target, "error", code="queue_unavailable")
+        raise APIError(503, "Queue store unavailable", code="queue_unavailable") from exc
+    _audit_admin("deadletters.list", audit_target, "ok")
+    return payload
+
+
+@app.post(
+    "/api/admin/deadletters/{queue}/requeue",
+    tags=["admin"],
+    summary="Admin: bounded dead-letter requeue",
+    response_model=AdminDeadLetterActionResponse,
+    responses=error_responses(401, 403, 422, 503),
+)
+async def admin_deadletters_requeue(
+    queue: str = PathParam(..., pattern=_ID_PATTERN, description="Dead-letter queue name."),
+    limit: int = Query(
+        default=_ADMIN_DEADLETTER_ACTION_DEFAULT,
+        ge=1,
+        le=_ADMIN_DEADLETTER_ACTION_MAX,
+        description="Maximum dead-letter items to process.",
+    ),
+    body: AdminDeadLetterActionRequest | None = None,
+    _: str = Depends(require_admin_access),
+) -> AdminDeadLetterActionResponse:
+    """Move up to ``limit`` valid dead letters to their mapped work queues."""
+    if body is not None and body.limit is not None:
+        limit = body.limit
+    audit_target = queue if queue in _DEAD_LETTER_QUEUES else "invalid"
+    try:
+        _validate_admin_deadletter_queue(queue)
+        payload = await asyncio.to_thread(_admin_requeue_sync, queue, limit)
+    except APIError as exc:
+        _audit_admin(
+            "deadletters.requeue", audit_target, "error", code=exc.code or "error"
+        )
+        raise
+    except redis.exceptions.RedisError as exc:
+        _audit_admin(
+            "deadletters.requeue", audit_target, "error", code="queue_unavailable"
+        )
+        raise APIError(503, "Queue store unavailable", code="queue_unavailable") from exc
+    except Exception as exc:
+        _audit_admin(
+            "deadletters.requeue", audit_target, "error", code="queue_unavailable"
+        )
+        raise APIError(503, "Queue store unavailable", code="queue_unavailable") from exc
+    _audit_admin("deadletters.requeue", audit_target, "ok")
+    return payload
+
+
+@app.post(
+    "/api/admin/deadletters/{queue}/purge",
+    tags=["admin"],
+    summary="Admin: bounded dead-letter purge",
+    response_model=AdminDeadLetterActionResponse,
+    responses=error_responses(401, 403, 422, 503),
+)
+async def admin_deadletters_purge(
+    queue: str = PathParam(..., pattern=_ID_PATTERN, description="Dead-letter queue name."),
+    limit: int = Query(
+        default=_ADMIN_DEADLETTER_ACTION_DEFAULT,
+        ge=1,
+        le=_ADMIN_DEADLETTER_ACTION_MAX,
+        description="Maximum dead-letter items to remove from the head.",
+    ),
+    body: AdminDeadLetterActionRequest | None = None,
+    _: str = Depends(require_admin_access),
+) -> AdminDeadLetterActionResponse:
+    """Remove up to ``limit`` dead letters from one queue."""
+    if body is not None and body.limit is not None:
+        limit = body.limit
+    audit_target = queue if queue in _DEAD_LETTER_QUEUES else "invalid"
+    try:
+        _validate_admin_deadletter_queue(queue)
+        payload = await asyncio.to_thread(_admin_purge_sync, queue, limit)
+    except APIError as exc:
+        _audit_admin(
+            "deadletters.purge", audit_target, "error", code=exc.code or "error"
+        )
+        raise
+    except redis.exceptions.RedisError as exc:
+        _audit_admin(
+            "deadletters.purge", audit_target, "error", code="queue_unavailable"
+        )
+        raise APIError(503, "Queue store unavailable", code="queue_unavailable") from exc
+    except Exception as exc:
+        _audit_admin("deadletters.purge", audit_target, "error", code="queue_unavailable")
+        raise APIError(503, "Queue store unavailable", code="queue_unavailable") from exc
+    _audit_admin("deadletters.purge", audit_target, "ok")
+    return payload
+
+
+@app.get(
+    "/api/admin/config",
+    tags=["admin"],
+    summary="Admin: non-secret configuration, limits, capabilities and personas",
+    response_model=AdminConfigResponse,
+    responses=error_responses(401, 403, 503),
+)
+async def admin_config(_: str = Depends(require_admin_access)) -> AdminConfigResponse:
+    """Return a safe summary without tokens, passwords, prompts or payloads."""
+    payload = await asyncio.to_thread(_admin_config_summary)
+    _audit_admin("config.read", "config", "ok")
+    return payload
+
+
 def require_mobile_configuration() -> None:
     if not _authentication_configured():
         raise HTTPException(status_code=503, detail="Pet authentication is not configured")
@@ -1853,7 +3233,17 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
     try:
         validated = ProcessQueryRequest.model_validate(query)
     except ValidationError as exc:
-        detail = "Invalid follow-up context" if query.get("context") is not None else "Invalid query request"
+        locations = {
+            str(part)
+            for error in exc.errors()
+            for part in error.get("loc", ())
+        }
+        if "language" in locations:
+            detail = "Unsupported language"
+        elif "context" in locations or query.get("context") is not None:
+            detail = "Invalid follow-up context"
+        else:
+            detail = "Invalid query request"
         raise HTTPException(status_code=422, detail=detail) from exc
     caller_label = getattr(request.state, "caller_label", "legacy")
     task = {"unique_id": unique_id, "message": validated.query, "source": "android" if mobile else "godot"}
@@ -1864,7 +3254,16 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
         task["context"] = {"question": context.question, "answer": context.answer}
     if validated.session_id is not None:
         task["session_id"] = validated.session_id
-    queue = PET_CHECK_QUEUE if mobile and not context and text.strip().casefold() in PET_CHECKS else RESPONSE_QUEUE
+    if validated.language is not None:
+        task["language"] = validated.language
+    quick_check = (
+        context is None and text.strip().casefold() in PET_CHECKS
+    )
+    queue = (
+        PET_CHECK_QUEUE
+        if quick_check and (mobile or authenticated)
+        else RESPONSE_QUEUE
+    )
     await _enforce_client_rate_limit(caller_label, queue)
     queued = time.time()
     task.update(queued_at=queued, deadline=queued + _RESPONSE_JOB_DEADLINE_S)
@@ -1876,6 +3275,12 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
             [*identity, validated.session_id]
             if isinstance(identity, list)
             else [identity, validated.session_id]
+        )
+    if validated.language is not None:
+        identity = (
+            [*identity, validated.language]
+            if isinstance(identity, list)
+            else [identity, validated.language]
         )
     digest = legacy_digest = ""
     if retry_key is not None:
@@ -2133,6 +3538,23 @@ def _read_request_state(request_id: str) -> dict | None:
     caller = stage_data.get("caller")
     if not isinstance(caller, str) or not caller:
         caller = None
+    language_meta = (
+        stage_data.get("language")
+        if isinstance(stage_data.get("language"), dict)
+        else None
+    )
+    effective_language = stage_data.get("effective_language")
+    if not isinstance(effective_language, str) or not effective_language:
+        effective_language = (
+            language_meta.get("target_language")
+            if isinstance(language_meta, dict)
+            else None
+        )
+        if not isinstance(effective_language, str) or not effective_language:
+            effective_language = None
+    card_meta = (
+        stage_data.get("card") if isinstance(stage_data.get("card"), dict) else None
+    )
     payload = {
         "request_id": request_id,
         "stage": stage,
@@ -2160,6 +3582,9 @@ def _read_request_state(request_id: str) -> dict | None:
         ),
         "cancelled": cancelled,
         "error": error,
+        "effective_language": effective_language,
+        "language": language_meta,
+        "card": card_meta,
     }
     return payload
 
@@ -2271,9 +3696,15 @@ def _capabilities_values() -> tuple[dict, dict]:
         "scoped_clients": True,
         "per_client_rate_limit": True,
         "per_client_queue_limit": True,
+        "language_preferences": True,
+        "translation": True,
+        "desktop_followup_context": True,
+        "desktop_quick_checks": True,
     }
     if isinstance(configured, dict):
         caps.update(configured)
+    caps.setdefault("context_clients", ["android", "godot"])
+    caps.setdefault("quick_check_clients", ["android", "godot"])
     limits = {
         "max_prompt_chars": _MAX_PROMPT_CHARS,
         "queue_limit": _QUEUE_LIMIT,
@@ -2297,6 +3728,10 @@ def _capabilities_values() -> tuple[dict, dict]:
         "admission_retry_after_max_s": _ADMISSION_RETRY_AFTER_MAX_S,
         "client_response_wait_max_s": _LIMITS["client_response_wait_max_s"],
         "api_response_max_wait_s": _LIMITS["api_response_max_wait_s"],
+        "admin_deadletter_sample_default": _ADMIN_DEADLETTER_SAMPLE_DEFAULT,
+        "admin_deadletter_sample_max": _ADMIN_DEADLETTER_SAMPLE_MAX,
+        "admin_deadletter_action_default": _ADMIN_DEADLETTER_ACTION_DEFAULT,
+        "admin_deadletter_action_max": _ADMIN_DEADLETTER_ACTION_MAX,
     }
     return caps, limits
 
@@ -2331,6 +3766,18 @@ def _capabilities_payload() -> dict:
         "request_history": bool(caps.get("request_history", True)),
         "admission_feedback": bool(caps.get("admission_feedback", True)),
         "scoped_clients": bool(caps.get("scoped_clients", True)),
+        "language_preferences": bool(caps.get("language_preferences", True)),
+        "translation": bool(caps.get("translation", True)),
+        "desktop_followup_context": bool(caps.get("desktop_followup_context", True)),
+        "desktop_quick_checks": bool(caps.get("desktop_quick_checks", True)),
+        "context_clients": list(caps.get("context_clients") or ["android", "godot"]),
+        "quick_check_clients": list(
+            caps.get("quick_check_clients") or ["android", "godot"]
+        ),
+        "languages": {
+            "default": _LANGUAGES_DEFAULT,
+            "catalog": [dict(entry) for entry in _LANGUAGE_CATALOG],
+        },
         "max_prompt_chars": _MAX_PROMPT_CHARS,
         "queue_limit": _QUEUE_LIMIT,
         "queue_limits": dict(_QUEUE_LIMITS),
@@ -2722,9 +4169,36 @@ if cached then
     redis.call('DEL', KEYS[2], KEYS[3])
 end
 if redis.call('SET', KEYS[3], ARGV[5], 'EX', {_PET_TTS_TTL_S}, 'NX') then
-    redis.call('LPUSH', KEYS[4], cjson.encode({{unique_id=ARGV[1], response=text, expires_at=tonumber(ARGV[2]), attempt=ARGV[5]}}))
     local stage_key = '{REQUEST_STAGE_KEY_PREFIX}:' .. ARGV[1]
     local stage_raw = redis.call('GET', stage_key)
+    local speech_language = ''
+    if stage_raw then
+        local ok, stage = pcall(cjson.decode, stage_raw)
+        if ok and type(stage) == 'table' then
+            local lang = nil
+            if type(stage['language']) == 'table' then
+                lang = stage['language']['speech_language']
+                if (not lang or lang == '') then
+                    local target = stage['language']['target_language']
+                    if type(target) == 'string' and target ~= 'auto' and target ~= 'en' and not string.match(target, '^en%-') then
+                        lang = target
+                    end
+                end
+            end
+            if (not lang or lang == '') then
+                local eff = stage['effective_language']
+                if type(eff) == 'string' and eff ~= '' and eff ~= 'auto' and eff ~= 'en' and not string.match(eff, '^en%-') then
+                    lang = eff
+                end
+            end
+            if type(lang) == 'string' and lang ~= '' and lang ~= 'auto' then
+                speech_language = lang
+            end
+        end
+    end
+    local job = {{unique_id=ARGV[1], response=text, expires_at=tonumber(ARGV[2]), attempt=ARGV[5]}}
+    if speech_language ~= '' then job['language'] = speech_language end
+    redis.call('LPUSH', KEYS[4], cjson.encode(job))
     if stage_raw then
         local ok, stage = pcall(cjson.decode, stage_raw)
         if ok and type(stage) == 'table' then
@@ -3261,6 +4735,13 @@ _OPENAPI_MODELS = (
     HealthResponse,
     AvatarStateResponse,
     ErrorResponse,
+    AdminQueueItem,
+    AdminQueuesResponse,
+    AdminDeadLetterQueueSamples,
+    AdminDeadLettersResponse,
+    AdminDeadLetterActionRequest,
+    AdminDeadLetterActionResponse,
+    AdminConfigResponse,
 )
 
 

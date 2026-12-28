@@ -10,6 +10,8 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTRACT_PATH = REPO_ROOT / "shared" / "contract.json"
 
+_LANGUAGE_CODE_RE = re.compile(r"^(?:auto|[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?)$")
+
 _REQUIRED_PAYLOAD_KEYS = ("process_query", "queued_task", "idempotency_key", "request_id")
 _REQUIRED_HEALTH_KEYS = (
     "required_workers",
@@ -80,6 +82,29 @@ def validate_contract(data: Any) -> dict:
         except re.error as exc:
             raise ValueError(f"contract.patterns.{name} is not a valid regex") from exc
 
+    languages = data.get("languages")
+    if not isinstance(languages, dict):
+        raise ValueError("contract.languages must be an object")
+    catalog = languages.get("catalog")
+    if not isinstance(catalog, list) or not catalog:
+        raise ValueError("contract.languages.catalog must be a non-empty list")
+    seen_codes = set()
+    for index, entry in enumerate(catalog):
+        if not isinstance(entry, dict):
+            raise ValueError(f"contract.languages.catalog[{index}] must be an object")
+        code = entry.get("code")
+        label = entry.get("label")
+        if not isinstance(code, str) or not _LANGUAGE_CODE_RE.fullmatch(code):
+            raise ValueError(f"contract.languages.catalog[{index}].code is invalid")
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError(f"contract.languages.catalog[{index}].label is required")
+        if code.casefold() in seen_codes:
+            raise ValueError("contract.languages.catalog codes must be unique")
+        seen_codes.add(code.casefold())
+    default_language = languages.get("default")
+    if not isinstance(default_language, str) or default_language.casefold() not in seen_codes:
+        raise ValueError("contract.languages.default must be in the catalog")
+
     pet_checks = data.get("pet_checks")
     if not isinstance(pet_checks, list) or not pet_checks:
         raise ValueError("contract.pet_checks must be a non-empty list")
@@ -109,13 +134,24 @@ def validate_contract(data: Any) -> dict:
         raise ValueError("contract prompt_max_chars does not match process_query prompt limit")
     if prompt.get("min_chars") != 1 or prompt.get("not_blank") is not True:
         raise ValueError("contract process_query.prompt must require non-blank text")
-    context = process_query.get("context", {}).get("fields", {})
+    process_context = process_query.get("context", {})
+    context = process_context.get("fields", {})
     if context.get("question", {}).get("max_chars") != limits["followup_question_max_chars"]:
         raise ValueError("contract follow-up question limit mismatch")
     if context.get("answer", {}).get("max_chars") != limits["followup_answer_max_chars"]:
         raise ValueError("contract follow-up answer limit mismatch")
+    supported_clients = _require_string_list(
+        process_context.get("supported_clients"), "payloads.process_query.context.supported_clients"
+    )
+    if "android" not in supported_clients:
+        raise ValueError("contract follow-up context must support android")
     if process_query.get("session_id", {}).get("pattern") != "id":
         raise ValueError("contract session_id must use the shared id pattern")
+    language_spec = process_query.get("language")
+    if not isinstance(language_spec, dict) or language_spec.get("catalog") != "languages":
+        raise ValueError("contract process_query.language must reference the language catalog")
+    if language_spec.get("default") != default_language:
+        raise ValueError("contract process_query.language default mismatch")
     queued_task = payloads["queued_task"]
     if queued_task.get("message_max_chars") != limits["prompt_max_chars"]:
         raise ValueError("contract queued_task message limit mismatch")
@@ -128,6 +164,8 @@ def validate_contract(data: Any) -> dict:
         raise ValueError("contract queued_task context limits mismatch")
     if queued_task.get("id_pattern") != "id":
         raise ValueError("contract queued_task must use the shared id pattern")
+    if queued_task.get("language", {}).get("catalog") != "languages":
+        raise ValueError("contract queued_task.language must reference the language catalog")
     for name in ("idempotency_key", "request_id"):
         pattern_name = payloads[name].get("pattern")
         if pattern_name not in patterns:
@@ -169,6 +207,33 @@ QUEUE_LIMITS = CONTRACT["queue_limits"]
 PET_CHECKS = CONTRACT["pet_checks"]
 PET_CHECK_IDS = tuple(check["id"] for check in PET_CHECKS)
 
+LANGUAGE_CATALOG = tuple(CONTRACT["languages"]["catalog"])
+LANGUAGE_CODES = tuple(entry["code"] for entry in LANGUAGE_CATALOG)
+LANGUAGE_LABELS = {entry["code"]: entry["label"] for entry in LANGUAGE_CATALOG}
+DEFAULT_LANGUAGE = CONTRACT["languages"]["default"]
+_LANGUAGE_ALIASES = {
+    entry["code"].casefold(): entry["code"] for entry in LANGUAGE_CATALOG
+}
+_LANGUAGE_ALIASES.update({
+    "detect": "auto",
+    "automatic": "auto",
+    "english": "en",
+    "american": "en-US",
+    "british": "en-GB",
+    "marathi": "mr",
+    "hindi": "hi",
+    "spanish": "es",
+    "french": "fr",
+    "german": "de",
+    "portuguese": "pt",
+    "italian": "it",
+    "japanese": "ja",
+    "chinese": "zh",
+    "korean": "ko",
+    "arabic": "ar",
+    "russian": "ru",
+})
+
 REQUEST_ID_RE = re.compile(PATTERNS["request_id"])
 ID_RE = re.compile(PATTERNS["id"])
 SESSION_ID_RE = re.compile(PATTERNS["session_id"])
@@ -199,3 +264,35 @@ def is_valid_prompt(value: Any) -> bool:
         and len(value) <= prompt["max_chars"]
         and bool(value.strip())
     )
+
+
+def normalize_language(value: Any, *, allow_none: bool = False) -> str | None:
+    """Validate and canonicalize a language code from the shared catalog."""
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError("Language is required")
+    if not isinstance(value, str):
+        raise ValueError("Language must be a string")
+    text = value.strip()
+    if not text:
+        raise ValueError("Language must not be empty")
+    if len(text) > 32:
+        raise ValueError("Language code is too long")
+    normalized = text.replace("_", "-")
+    key = normalized.casefold()
+    canonical = _LANGUAGE_ALIASES.get(key)
+    if canonical is None:
+        supported = ", ".join(LANGUAGE_CODES[:8])
+        raise ValueError(
+            f"Unsupported language '{normalized[:32]}'. Supported: {supported}, ..."
+        )
+    return canonical
+
+
+def is_valid_language(value: Any, *, allow_auto: bool = True) -> bool:
+    try:
+        language = normalize_language(value)
+    except ValueError:
+        return False
+    return allow_auto or language != DEFAULT_LANGUAGE

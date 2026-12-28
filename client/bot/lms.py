@@ -162,16 +162,16 @@ async def respond_chat(
     return content if isinstance(content, str) else str(content)
 
 
-async def _respond_with_prompt(
+async def _respond_with_system_prompt(
     model,
     *,
-    prompt_name: str,
+    system_prompt: str,
     stage: str,
     query: str | None = None,
 ) -> str:
-    """Shared prompt-based model call with timeout and config-error handling."""
+    """Shared system-prompt model call with timeout and config-error handling."""
     loop = asyncio.get_event_loop()
-    chat = lms.Chat(load_prompt(prompt_name))
+    chat = lms.Chat(system_prompt)
     if query is not None:
         chat.add_user_message(query)
     try:
@@ -193,6 +193,22 @@ async def _respond_with_prompt(
                 "Model configuration issue: the LM Studio model's prompt template is missing required fields. Please check your LM Studio model configuration."
             ) from e
         raise
+
+
+async def _respond_with_prompt(
+    model,
+    *,
+    prompt_name: str,
+    stage: str,
+    query: str | None = None,
+) -> str:
+    """Shared prompt-based model call with timeout and config-error handling."""
+    return await _respond_with_system_prompt(
+        model,
+        system_prompt=load_prompt(prompt_name),
+        stage=stage,
+        query=query,
+    )
 
 
 async def wrap_model_to_indian_translate(
@@ -224,6 +240,40 @@ async def wrap_model_from_indian_translate(
         model,
         prompt_name="translate_from_indian",
         stage="wrap_model_from_indian_translate",
+        query=query,
+    )
+
+
+async def wrap_model_translate_generic(
+    model,
+    query,
+    *,
+    target_language: str,
+    source_language: str | None = None,
+    on_message=None,
+    callback=None,
+) -> str:
+    """Translate text to any shared-catalog language with a generic prompt."""
+    from bot import language
+
+    target_code = language.validate_language(target_language, allow_auto=False)
+    target_label = language.language_label(target_code)
+    direction = []
+    if source_language:
+        try:
+            source_code = language.validate_language(source_language)
+            source_label = language.language_label(source_code)
+            direction.append(f"Source language: {source_label} ({source_code}).")
+        except ValueError:
+            pass
+    direction.append(f"Target language: {target_label} ({target_code}).")
+    system_prompt = (
+        load_prompt("translate_generic") + "\n" + " ".join(direction)
+    )
+    return await _respond_with_system_prompt(
+        model,
+        system_prompt=system_prompt,
+        stage="wrap_model_translate_generic",
         query=query,
     )
 
@@ -308,6 +358,23 @@ async def translate_to_english(query: str, callback=None) -> str:
     if not content:
         raise RuntimeError("translate: empty model response")
     return content
+
+
+async def translate_generic(
+    query: str, target_language: str, *, source_language: str | None = None
+) -> str:
+    """Translate text to a shared-catalog language, never logging the text."""
+    model = await get_model()
+    response = await wrap_model_translate_generic(
+        model,
+        query,
+        target_language=target_language,
+        source_language=source_language,
+    )
+    content = response if isinstance(response, str) else extract_content(response)
+    if not content or not str(content).strip():
+        raise RuntimeError("translate: empty model response")
+    return str(content)
 
 
 async def summarize(query: str, callback) -> str:

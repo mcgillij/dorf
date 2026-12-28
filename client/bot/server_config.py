@@ -23,6 +23,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from bot import language as language_module
 from bot.migrations import Migration, apply_migrations
 
 logger = logging.getLogger(__name__)
@@ -148,6 +149,18 @@ SERVER_CONFIG_MIGRATIONS = (
             CREATE TABLE IF NOT EXISTS retention_settings (
                 data_type TEXT PRIMARY KEY,
                 days INTEGER NOT NULL CHECK(days >= 0),
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_by INTEGER
+            )
+        """,
+    ),
+    Migration(
+        4,
+        "create_guild_settings",
+        sql="""
+            CREATE TABLE IF NOT EXISTS guild_settings (
+                guild_id INTEGER PRIMARY KEY,
+                language TEXT NOT NULL DEFAULT 'auto',
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_by INTEGER
             )
@@ -365,6 +378,63 @@ def validate_scope_type(scope_type) -> str:
     if text not in SCOPE_TYPES:
         raise ValueError("Scope must be 'channel' or 'category'.")
     return text
+
+
+def validate_language(value) -> str:
+    """Validate a guild default language code (empty/auto resets to auto)."""
+    return language_module.validate_language_preference(value)
+
+
+def get_guild_language(guild_id=None, db_path=None) -> str:
+    """Return the guild's default language code, defaulting to auto."""
+    try:
+        gid = _resolve_guild_id(guild_id)
+    except ValueError:
+        return language_module.AUTO_LANGUAGE
+    path = resolve_db_path(db_path)
+    if path != ":memory:" and not os.path.isfile(path):
+        return language_module.AUTO_LANGUAGE
+    try:
+        with closing(_connect(path)) as conn:
+            row = conn.execute(
+                "SELECT language FROM guild_settings WHERE guild_id = ?",
+                (gid,),
+            ).fetchone()
+    except (sqlite3.Error, OSError) as exc:
+        logger.warning(
+            "server_config.guild_language_read_failed error=%s", type(exc).__name__
+        )
+        return language_module.AUTO_LANGUAGE
+    if not row or row[0] is None:
+        return language_module.AUTO_LANGUAGE
+    try:
+        return language_module.validate_language_preference(row[0])
+    except ValueError:
+        return language_module.AUTO_LANGUAGE
+
+
+def set_guild_language(
+    guild_id, value, *, updated_by=None, db_path=None
+) -> str:
+    """Persist a guild default language and return its canonical code."""
+    gid = _resolve_guild_id(guild_id)
+    language = validate_language(value)
+    updater = _coerce_id(updated_by, "updated_by", allow_none=True)
+    path = resolve_db_path(db_path)
+    now = _today_text()
+    with closing(_connect(path)) as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO guild_settings (guild_id, language, updated_at, updated_by)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                language = excluded.language,
+                updated_at = excluded.updated_at,
+                updated_by = excluded.updated_by
+            """,
+            (gid, language, now, updater),
+        )
+    return language
 
 
 def validate_retention_type(data_type) -> str:
