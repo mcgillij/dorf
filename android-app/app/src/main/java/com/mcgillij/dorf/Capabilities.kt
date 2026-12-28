@@ -111,8 +111,8 @@ internal data class ServerCapabilities(
                 ttsOnDemand = flag("tts_on_demand", "speech_on_demand", "desktop_speech_on_demand"),
                 links = links,
                 desktopFollowup = flag(
-                    "desktop_followup", "desktop_follow_up", "desktop_context",
-                    "followup_context", "follow_up_context",
+                    "desktop_followup_context", "desktop_followup", "desktop_follow_up",
+                    "desktop_context", "followup_context", "follow_up_context",
                 ),
                 desktopQuickChecks = flag(
                     "desktop_quick_checks", "desktop_quick_check", "desktop_checks", "quick_checks",

@@ -293,7 +293,7 @@ class DorfApiTest {
             "api_version":"2.0","git_sha":"abc123",
             "capabilities":{
                 "request_cancel":true,"unified_stages":true,"tts_on_demand":true,
-                "links":true,"desktop_followup":true,"desktop_quick_checks":true
+                "links":true,"desktop_followup_context":true,"desktop_quick_checks":true
             },
             "limits":{"max_prompt_chars":250,"followup_question_max_chars":200,
                 "followup_answer_max_chars":500},

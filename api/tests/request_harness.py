@@ -60,12 +60,22 @@ def _emulate_queue(script, count, *args, fake):
 def _emulate_speech(script, count, *args, fake):
     keys = args[:count]
     argv = args[count:]
-    result_key, key, marker, queue = keys
+    result_key, key, marker, queue = keys[:4]
+    desktop_key = keys[4] if len(keys) > 4 else None
     result_raw = fake.get(result_key)
     if result_raw is None:
-        return 0
-    text = json.loads(result_raw).get("response", "")
-    if not text.strip():
+        desktop_raw = fake.get(desktop_key) if desktop_key else None
+        if desktop_raw is None:
+            return 0
+        try:
+            decoded = json.loads(desktop_raw)
+            text = decoded.get("response", "") if isinstance(decoded, dict) else str(desktop_raw)
+        except (TypeError, ValueError):
+            text = str(desktop_raw)
+    else:
+        decoded = json.loads(result_raw)
+        text = decoded.get("response", "") if isinstance(decoded, dict) else str(decoded)
+    if not isinstance(text, str) or not text.strip():
         return 0
     uid, expires_at, stale, generation, attempt = argv
     current = fake.get(marker)

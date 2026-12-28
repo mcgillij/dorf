@@ -37,7 +37,7 @@ CAPABILITIES = {
         "stage_timestamps": True,
         "tts_on_demand": True,
         "links": True,
-        "desktop_followup": True,
+        "desktop_followup_context": True,
         "desktop_quick_checks": True,
     },
     "limits": {

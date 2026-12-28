@@ -15,6 +15,8 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   Unsupported values return HTTP 422. `language` is carried in the queued task and resolved
   in the worker as request > user preference > guild default > auto. Explicit `auto` detects
   the input language with a deterministic lightweight heuristic and replies in that language.
+  Desktop requests may send `"speech": false` to defer TTS synthesis; the client can later call
+  `POST /api/pet/requests/{id}/speech` to synthesize and fetch the desktop reply on demand.
   Clients may also send an optional `session_id` of 1–128 ASCII letters, digits, hyphens, or underscores
   to scope conversation memory. It is passed to the worker in the queued task. Pet memory
   takes effect only after `!memory pet on` (or `#memory pet on`) has enabled it.
@@ -60,7 +62,7 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   `AUDIO_OUTPUT_DIR/pet-speech` with symlink/path-escape protection. Returns
   HTTP 200 with counts, HTTP 404 for unknown IDs (a repeated purge is 404), 422
   for invalid IDs, 503 on Redis failure.
-- `POST /api/pet/requests/{unique_id}/speech` schedules audio for a saved mobile reply and returns HTTP 202. Repeated requests share the pending job or cached audio. Unknown or expired replies return HTTP 404.
+- `POST /api/pet/requests/{unique_id}/speech` schedules audio for a saved mobile or desktop reply and returns HTTP 202. Repeated requests share the pending job or cached audio. Desktop clients can submit with `"speech": false` to defer synthesis until this call. Unknown or expired replies return HTTP 404.
   A missing file can be regenerated. After synthesis fails, wait 15 seconds
   before retrying. Earlier retries receive HTTP 429 and a `Retry-After` header.
   A Redis outage returns HTTP 503 on status, result and speech reads.

@@ -217,7 +217,7 @@ class PetStoreTest {
 
     @Test
     fun `saved servers switch delete per-server data and remove cached audio`() {
-        val store = PetStore(context)
+        val store = PetStore(context, defaultUrl = "")
         val one = Server.fromInput("https://one.example")
         val two = Server.fromInput("https://two.example")
         assertTrue(store.saveServer(one))

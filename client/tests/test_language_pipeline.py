@@ -548,6 +548,35 @@ def test_desktop_quick_check_requires_diagnostics_and_mobile_card_unchanged(monk
     assert result == {"response": "One GPU", "card": card, "speech_on_demand": True}
 
 
+def test_desktop_speech_false_defers_tts_job(monkeypatch):
+    publish = AsyncMock(return_value=1)
+    monkeypatch.setattr(worker, "_publish_result", publish)
+    monkeypatch.setattr(worker, "uses_tools", lambda _m: False)
+    monkeypatch.setattr(worker, "model_tool_selection_enabled", lambda: False)
+    fake = FakeAsyncRedis()
+    queue = _queue(fake=fake)
+    bot = _bot("desktop reply")
+    quiet = {
+        "unique_id": "quiet-desktop",
+        "message": "hello",
+        "source": "godot",
+        "speech": False,
+    }
+    asyncio.run(worker._answer_request(queue, json.dumps(quiet), "response", bot))
+    assert publish.await_args.args[2] == "pet_response:quiet-desktop"
+    assert publish.await_args.args[3] == "desktop reply"
+    assert publish.await_args.kwargs.get("pet_audio") is None
+
+    loud = {
+        "unique_id": "loud-desktop",
+        "message": "hello",
+        "source": "godot",
+    }
+    asyncio.run(worker._answer_request(queue, json.dumps(loud), "response", bot))
+    pet_audio = json.loads(publish.await_args.kwargs.get("pet_audio"))
+    assert pet_audio["unique_id"] == "loud-desktop"
+
+
 def _tiny_wav(path):
     import io
     import wave

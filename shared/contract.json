@@ -132,6 +132,7 @@
       "per_client_queue_limit": true,
       "language_preferences": true,
       "translation": true,
+      "links": true,
       "desktop_followup_context": true,
       "desktop_quick_checks": true
     },

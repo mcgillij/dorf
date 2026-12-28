@@ -247,8 +247,8 @@ func _parse_capabilities(root: Dictionary) -> Dictionary:
 	caps["tts_on_demand"] = _cap_flag(sources, ["tts_on_demand", "speech_on_demand", "desktop_speech_on_demand"])
 	caps["links"] = _cap_flag(sources, ["links", "result_links", "response_links", "tool_links", "mobile_links"])
 	caps["desktop_followup"] = _cap_flag(sources, [
-		"desktop_followup", "desktop_follow_up", "desktop_context",
-		"followup_context", "follow_up_context",
+		"desktop_followup_context", "desktop_followup", "desktop_follow_up",
+		"desktop_context", "followup_context", "follow_up_context",
 	])
 	caps["desktop_quick_checks"] = _cap_flag(sources, [
 		"desktop_quick_checks", "desktop_quick_check", "desktop_checks", "quick_checks",

@@ -194,6 +194,7 @@ def test_capabilities_advertise_language_desktop_context_and_limits(monkeypatch)
     for flag in (
         "language_preferences",
         "translation",
+        "links",
         "desktop_followup_context",
         "desktop_quick_checks",
     ):
@@ -201,10 +202,35 @@ def test_capabilities_advertise_language_desktop_context_and_limits(monkeypatch)
         assert caps["capabilities"][flag] is True
     assert caps["context_clients"] == ["android", "godot"]
     assert caps["quick_check_clients"] == ["android", "godot"]
+    assert caps["pet_checks"] == main.CONTRACT["pet_checks"]
     assert caps["languages"]["default"] == "auto"
     assert "mr" in {entry["code"] for entry in caps["languages"]["catalog"]}
     assert caps["limits"]["admin_deadletter_sample_max"] == 100
     assert caps["limits"]["admin_deadletter_action_max"] == 100
+
+
+def test_desktop_deferred_speech_submission_and_speech_route(monkeypatch):
+    client, fake = _api(monkeypatch)
+    response = client.post(
+        "/api/process_query", json={"query": "quiet reply", "speech": False}
+    )
+    assert response.status_code == 200
+    uid = response.json()["unique_id"]
+    task = json.loads(fake.rpop(main.RESPONSE_QUEUE))
+    assert task["speech"] is False
+
+    fake.set(f"pet_response:{uid}", "desktop answer", ex=3600)
+    speech = client.post(f"/api/pet/requests/{uid}/speech")
+    assert speech.status_code == 202
+    job = json.loads(fake.rpop(main.PET_TTS_QUEUE))
+    assert job["unique_id"] == uid
+    assert job["response"] == "desktop answer"
+
+    loud = client.post(
+        "/api/process_query", json={"query": "loud reply", "speech": True}
+    )
+    assert loud.status_code == 200
+    assert "speech" not in json.loads(fake.rpop(main.RESPONSE_QUEUE))
 
 
 # ---------------------------------------------------------------------------

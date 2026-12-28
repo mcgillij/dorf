@@ -371,6 +371,8 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         requested_language = task.get("language")
         if requested_language is not None:
             requested_language = language_module.validate_language(requested_language)
+        if "speech" in task and not isinstance(task.get("speech"), bool):
+            raise ValueError("Invalid speech preference")
     except (ValueError, TypeError, KeyError, OverflowError):
         if mobile_id:
             # Retrying a failed settlement must never overwrite a saved answer.
@@ -694,6 +696,7 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
     pet_audio = None
     if task.get("source") == "godot":
         response_key_prefix = PET_RESPONSE_KEY_PREFIX
+    if task.get("source") == "godot" and task.get("speech") is not False:
         pet_audio_payload = {
             "unique_id": unique_id,
             "response": response,

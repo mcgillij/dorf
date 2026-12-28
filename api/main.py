@@ -462,6 +462,10 @@ class ProcessQueryRequest(BaseModel):
             description="Optional conversation memory scope. Letters, digits, hyphens, or underscores; 1-128 characters.",
         ),
     ] = None
+    speech: bool | None = Field(
+        default=None,
+        description="Desktop speech preference. Set false to defer synthesis until the client requests /api/pet/requests/{id}/speech.",
+    )
 
     @field_validator("client", mode="before")
     @classmethod
@@ -659,10 +663,12 @@ class CapabilitiesResponse(BaseModel):
     scoped_clients: bool = True
     language_preferences: bool = True
     translation: bool = True
+    links: bool = True
     desktop_followup_context: bool = True
     desktop_quick_checks: bool = True
     context_clients: list[str] = Field(default_factory=lambda: ["android", "godot"])
     quick_check_clients: list[str] = Field(default_factory=lambda: ["android", "godot"])
+    pet_checks: list[dict[str, object]] = Field(default_factory=list)
     languages: dict[str, object] = Field(default_factory=dict)
     max_prompt_chars: int
     queue_limit: int
@@ -3485,6 +3491,8 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
         task["session_id"] = validated.session_id
     if validated.language is not None:
         task["language"] = validated.language
+    if validated.speech is False:
+        task["speech"] = False
     quick_check = (
         context is None and text.strip().casefold() in PET_CHECKS
     )
@@ -3510,6 +3518,12 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
             [*identity, validated.language]
             if isinstance(identity, list)
             else [identity, validated.language]
+        )
+    if validated.speech is False:
+        identity = (
+            [*identity, "speech", False]
+            if isinstance(identity, list)
+            else [identity, "speech", False]
         )
     digest = legacy_digest = ""
     if retry_key is not None:
@@ -3942,6 +3956,7 @@ def _capabilities_values() -> tuple[dict, dict]:
         "per_client_queue_limit": True,
         "language_preferences": True,
         "translation": True,
+        "links": True,
         "desktop_followup_context": True,
         "desktop_quick_checks": True,
     }
@@ -4027,12 +4042,14 @@ def _capabilities_payload() -> dict:
         "scoped_clients": bool(caps.get("scoped_clients", True)),
         "language_preferences": bool(caps.get("language_preferences", True)),
         "translation": bool(caps.get("translation", True)),
+        "links": bool(caps.get("links", True)),
         "desktop_followup_context": bool(caps.get("desktop_followup_context", True)),
         "desktop_quick_checks": bool(caps.get("desktop_quick_checks", True)),
         "context_clients": list(caps.get("context_clients") or ["android", "godot"]),
         "quick_check_clients": list(
             caps.get("quick_check_clients") or ["android", "godot"]
         ),
+        "pet_checks": [dict(check) for check in CONTRACT.get("pet_checks") or []],
         "languages": {
             "default": _LANGUAGES_DEFAULT,
             "catalog": [dict(entry) for entry in _LANGUAGE_CATALOG],
@@ -4506,10 +4523,25 @@ async def request_status(
 
 
 _REQUEST_SPEECH = f"""
-local value = redis.call('GET', KEYS[1])
-if not value then return 0 end
-local text = cjson.decode(value).response
-if not string.find(text, '%S') then return 0 end
+local mobile_raw = redis.call('GET', KEYS[1])
+local text = nil
+if mobile_raw then
+    local ok, decoded = pcall(cjson.decode, mobile_raw)
+    if ok and type(decoded) == 'table' and type(decoded.response) == 'string' then
+        text = decoded.response
+    end
+else
+    local desktop_raw = redis.call('GET', KEYS[5])
+    if desktop_raw then
+        local ok, decoded = pcall(cjson.decode, desktop_raw)
+        if ok and type(decoded) == 'table' and type(decoded.response) == 'string' then
+            text = decoded.response
+        else
+            text = desktop_raw
+        end
+    end
+end
+if not text or not string.find(text, '%S') then return 0 end
 local cached = redis.call('GET', KEYS[2])
 if cached then
     -- Recheck the value atomically. A concurrent Replay may already have
@@ -4930,7 +4962,7 @@ def _valid_wav(path: Path) -> bool:
     "/api/pet/requests/{request_id}/speech",
     status_code=202,
     tags=["mobile"],
-    summary="Schedule speech for a saved mobile reply",
+    summary="Schedule speech for a saved reply",
     response_model=SpeechRequestResponse,
     responses=error_responses(401, 403, 404, 422, 429, 503),
 )
@@ -4940,7 +4972,7 @@ async def request_speech(
         pattern=_ID_PATTERN,
         description="Request identifier returned by POST /api/process_query.",
     ),
-    _: None = Depends(require_mobile_access),
+    _: bool = Depends(require_pet_access),
 ) -> SpeechRequestResponse:
     if not _IDEMPOTENCY_KEY.fullmatch(request_id):
         raise HTTPException(status_code=422, detail="Invalid request ID")
@@ -4952,8 +4984,9 @@ async def request_speech(
         if cached and (cached == "failed" or not await asyncio.to_thread(_valid_wav, Path(cached))):
             stale = cached
         available = await asyncio.to_thread(
-            redis_client.eval, _REQUEST_SPEECH, 4, f"{PET_RESULT_KEY_PREFIX}:{request_id}", key,
-            marker, PET_TTS_QUEUE, request_id, int(time.time()) + _PET_TTS_TTL_S,
+            redis_client.eval, _REQUEST_SPEECH, 5, f"{PET_RESULT_KEY_PREFIX}:{request_id}", key,
+            marker, PET_TTS_QUEUE, f"{PET_RESPONSE_KEY_PREFIX}:{request_id}",
+            request_id, int(time.time()) + _PET_TTS_TTL_S,
             stale, generation or "", uuid.uuid4().hex,
         )
     except redis.exceptions.RedisError as exc:
@@ -4961,7 +4994,7 @@ async def request_speech(
     if available == -1:
         raise HTTPException(status_code=429, detail="Speech retry cooling down", headers={"Retry-After": "15"})
     if not available:
-        raise HTTPException(status_code=404, detail="No saved mobile reply")
+        raise HTTPException(status_code=404, detail="No saved reply")
     return {"status": "accepted"}
 
 
