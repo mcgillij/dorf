@@ -256,6 +256,11 @@ class FactionCog(GuildCog):
             logger.exception("War warning failed, retrying on the next tick")
 
     async def _send_war_warnings(self):
+        guild_id = configured_guild_id()
+        if guild_id is not None and not server_config.is_feature_enabled(
+            guild_id, "faction"
+        ):
+            return
         with open_db(FACTION_DB) as conn:
             c = conn.cursor()
             c.execute(
@@ -396,6 +401,8 @@ class FactionCog(GuildCog):
         if user.bot or not in_configured_guild(reaction.message.guild):
             return
         guild_id = reaction.message.guild.id
+        if not server_config.is_feature_enabled(guild_id, "faction"):
+            return
         channel = getattr(reaction.message, "channel", None)
         if server_config.is_feature_ignored(guild_id, channel, "faction"):
             return
@@ -432,6 +439,8 @@ class FactionCog(GuildCog):
         if message.author.bot or not in_configured_guild(message.guild):
             return
         guild_id = message.guild.id
+        if not server_config.is_feature_enabled(guild_id, "faction"):
+            return
         channel = getattr(message, "channel", None)
         if server_config.is_feature_ignored(guild_id, channel, "faction"):
             return

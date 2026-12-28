@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 from discord.ext import commands, tasks
 
-from bot import config
+from bot import config, server_config
 from bot.db import open_db
 from bot.migrations import SCHEDULED_TASK_MIGRATIONS, apply_migrations
 from bot.guild_scope import (
@@ -51,7 +51,11 @@ class ScheduledTaskCog(GuildCog):
 
     @staticmethod
     def _scope():
-        return configured_guild_id(), config.CHAT_CHANNEL_ID
+        guild_id = configured_guild_id()
+        channel_id = server_config.get_chat_channel_id(guild_id)
+        if channel_id is None:
+            channel_id = config.CHAT_CHANNEL_ID
+        return guild_id, channel_id
 
     def _initialize_tables(self):
         apply_migrations(
@@ -137,6 +141,11 @@ class ScheduledTaskCog(GuildCog):
         return channel
 
     async def execute_task_logic(self, task_id: int, task_name: str):
+        guild_id, _channel_id = self._scope()
+        if guild_id is not None and not server_config.is_feature_enabled(
+            guild_id, "schedules"
+        ):
+            return
         user_id = self._owner(task_id)
         if user_id is None:
             return
@@ -240,6 +249,14 @@ class ScheduledTaskCog(GuildCog):
 
     async def schedule(self, ctx, task_name, interval):
         guild_id, channel_id = self._scope()
+        if guild_id is not None and not server_config.is_feature_enabled(
+            guild_id, "schedules"
+        ):
+            await ctx.send(
+                "Schedules are disabled in this server. Ask an admin to enable "
+                "`features.schedules`."
+            )
+            return
         if configured_channel(self.bot) is None:
             await ctx.send("The scheduled delivery channel is unavailable.")
             return

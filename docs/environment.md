@@ -93,10 +93,10 @@ not automatically loaded by the bot or API; export `DORF_API_URL` and
 | `VOICE_OPS_DB` | no | `voice_ops.db` | Voice controls/settings/metrics database. |
 | `VOICE_RESPONSES_DB` | no | `voice_responses.db` | Voice transcript database. |
 | `ADVENTURE_DB` | no | `adventure.db` | Persistent adventures database. |
-| `SERVER_CONFIG_DB` | no | `server_config.db` | Per-guild ignore lists, opt-outs, retention settings. |
+| `SERVER_CONFIG_DB` | no | `server_config.db` | Per-guild config overrides (`guild_config`), language, ignore lists, opt-outs, retention settings. |
 | `DORF_MIGRATION_BACKUP_DIR` | no | `client/backups/pre-migration` | Destination for pre-migration SQLite backups. |
 | `DORF_SWEEP_BACKUP_DIR` | no | `backups/pre-sweep` | Destination for pre-sweep SQLite backups. |
-| `LEVEL_ROLE_MAPPING_JSON` | no | empty | JSON object mapping level strings to role IDs; admin changes in `xp_users.db` take precedence. |
+| `LEVEL_ROLE_MAPPING_JSON` | no | empty | JSON object mapping level strings to role IDs; legacy admin changes in `xp_users.db` and per-guild `!config set level_role.<level>` take precedence (per-guild first). |
 | `COMFYUI_HOST` | no | `127.0.0.1:8188` | ComfyUI host:port for image workflows. |
 | `COMFY_INPUT_DIR` | no | `~/ComfyUI/input` | Writable ComfyUI input directory for attachment workflows. |
 | `IMAGE_OUTPUT_DIR` | no | `output/generated-images` | Local generated-image output directory. |
@@ -140,6 +140,34 @@ not automatically loaded by the bot or API; export `DORF_API_URL` and
 | `VOICE_LANGUAGE` | no | `en` | Read-only reported voice language setting. |
 | `LOG_FORMAT` | no | `text` | `text` or `json` structured logs with request IDs. |
 | `LOG_LEVEL` | no | `INFO` | Python logging level (`CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG`, `NOTSET`). |
+
+## Per-guild runtime config (`server_config.db`)
+
+`!config` (Derf) and `#config` (Nic) manage `guild_config` rows for the current
+guild and require Manage Server. `config show` reports the effective value with
+`source: env` or `source: guild`; `config set <key> <value>`, `config clear
+<key>`, `config reset [key|all]`, `config get <key>`, and `config keys` manage
+overrides. Env values below remain the fallback for the configured `GUILD_ID`
+guild and legacy single-server installs; an unconfigured guild with no row gets
+no silent feature or env-channel enablement.
+
+| Key | Default / env fallback | Notes |
+|---|---|---|
+| `chat_channel_id` | `CHAT_CHANNEL_ID` | Text channel for voice relay/transcript and schedule delivery. |
+| `voice_channel_id` | `VOICE_CHANNEL_ID` | Voice channel the bots join/listen to. |
+| `prestige_role_id` | `PRESTIGE_ROLE_ID` | Role granted after prestige (`clear` restores fallback). |
+| `level_role.<level>` | `LEVEL_ROLE_MAPPING_JSON` / constants | Per-level role ID; `level_roles` accepts a JSON object for all levels. |
+| `features.<name>` (`leveling`, `emoji`, `faction`, `metrics`, `quotes`, `macros`, `schedules`) | enabled for configured/legacy guild | Boolean (`on/off/true/false/yes/no/1/0`); other guilds default off. Aliases include `features.xp` -> `features.leveling`. |
+| `xp_cooldown_seconds` | `XP_COOLDOWN_SECONDS` (`10`) | Whole seconds 0–86400 (`0` disables the cooldown). |
+| `retention.<type>` (`bot_usage`, `weekly_metrics`, `emoji_daily`, `emoji_daily_user`, `quotes`, `macros`) | global `retention_settings` / defaults (`90/365/180/180/0/0`) | Whole days 0–3650 (`0` keeps forever); per-guild override wins over global `!retention`. |
+| `image_allow_guild` | `IMAGE_ALLOW_GUILD` (`false`) | Boolean; other guilds default off without an explicit row. |
+| `image_allow_dm` | `IMAGE_ALLOW_DM` (`true`) | Boolean. |
+| `image_quota_per_hour` / `image_quota_per_day` | `IMAGE_QUOTA_PER_HOUR` (`10`) / `IMAGE_QUOTA_PER_DAY` (`20`) | Whole numbers 0–100000 (`0` disables that window). |
+
+Config mutations validate values and bump a shared revision row so both bot
+processes refresh immediately; audit logs record actor/guild/key only, never raw
+values. `server_config.db` is included in `just backup`; data-admin reset/export
+does not modify its config rows.
 
 ## API (`api/.env`)
 

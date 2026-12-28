@@ -15,6 +15,27 @@ source. Daily emoji trends start with the first new event after the upgrade.
 Weekly metrics without a known guild stay in SQLite and are excluded from
 guild reports. Back up the databases before upgrading.
 
+Per-guild runtime settings live in `server_config.db` (`guild_config`) and
+are managed with `!config` (Derf) or `#config` (Nic), Manage Server required.
+`GUILD_ID`, `CHAT_CHANNEL_ID`, `VOICE_CHANNEL_ID`, `LEVEL_ROLE_MAPPING_JSON`,
+`PRESTIGE_ROLE_ID`, feature defaults, XP cooldown, retention, and image
+environment values remain the fallback for the configured guild and legacy
+single-server installs. Other guilds have no implicit env fallback: they only
+receive explicit per-guild overrides and features stay off until enabled.
+`config` shows each effective value with `source: env` or `source: guild`;
+`config set <key> <value>`, `config clear <key>`, `config reset [key|all]`,
+`config get <key>`, and `config keys` manage keys:
+`chat_channel_id`, `voice_channel_id`, `prestige_role_id`,
+`level_role.<level>`/`level_roles` (JSON map), `features.leveling|emoji|
+faction|metrics|quotes|macros|schedules`, `xp_cooldown_seconds` (0-86400,
+default 10), `retention.<bot_usage|weekly_metrics|emoji_daily|
+emoji_daily_user|quotes|macros>` (0-3650 days, 0 keeps forever),
+`image_allow_guild`/`image_allow_dm`, and `image_quota_per_hour|day`.
+Mutations bump a shared revision so both bot processes refresh immediately;
+values are validated and logs include actor/guild/key only, never raw
+values. `server_config.db` is included in `just backup` and left untouched by
+data-admin XP resets.
+
 Quotes stay in the guild and channel where someone added them. DMs do not
 participate. Old quotes without a recorded audience stay in the database
 and remain hidden. Only a moderator with Manage Messages can remove a macro
@@ -555,12 +576,17 @@ supports JSON round-trips, guild filters, dry-runs, confirmation, SQLite
 backups under `client/backups/pre-data-admin/`, and transactional rollback.
 Both bots load `bot.data_admin_cog` (`data status|export|import|reset`, Manage
 Server/owner) with invoker-only confirmations and configured-guild defaults.
-`server_config.db` (both bots' `bot.server_config_cog`) adds admin
+`server_config.db` (both bots' `bot.server_config_cog`) adds per-guild
+`config` (`!config`/`#config`, Manage Server) plus admin
 `ignore_channel`/`ignore_category`/`unignore`/`ignored`, `retention
 show|set|reset`, and confirmed `sweep` (preview/dry-run; backups under
-`DORF_SWEEP_BACKUP_DIR`), plus user `privacy`/`tracking` opt-outs. Ignore rules
+`DORF_SWEEP_BACKUP_DIR`), and user `privacy`/`tracking` opt-outs. Per-guild
+config overrides channel resolution, guild/listener feature toggles, level and
+prestige roles, XP cooldowns, retention, and image permissions/quotas where
+configured; clearing an override restores env/default fallback. Ignore rules
 and user opt-outs suppress XP, emoji, faction, and metrics recording; visibility
 opt-outs hide users from leaderboards/top-user reports. Retention defaults:
 metrics events 90d, weekly metrics 365d, emoji daily 180d, quotes/macros 0
-(forever), configurable 0–3650 days. Legacy rows without timestamps are
+(forever), configurable 0–3650 days globally (`retention`) or per guild
+(`config set retention.<type> <days>`). Legacy rows without timestamps are
 preserved, and sweep logs counts only.

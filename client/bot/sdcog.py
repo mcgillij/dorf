@@ -899,7 +899,8 @@ class ImageGen(commands.Cog):
             )
         elif invoked_alias == "spork":
             location_error = image_jobs.image_location_error(
-                in_guild=getattr(ctx, "guild", None) is not None
+                in_guild=getattr(ctx, "guild", None) is not None,
+                guild_id=getattr(getattr(ctx, "guild", None), "id", None),
             )
             if location_error:
                 await ctx.send(location_error)
@@ -959,7 +960,8 @@ class ImageGen(commands.Cog):
             )
             return
         location_error = image_jobs.image_location_error(
-            in_guild=getattr(ctx, "guild", None) is not None
+            in_guild=getattr(ctx, "guild", None) is not None,
+            guild_id=getattr(getattr(ctx, "guild", None), "id", None),
         )
         if location_error:
             await ctx.send(location_error)
@@ -1114,7 +1116,8 @@ class ImageGen(commands.Cog):
     async def generate_photo_image(self, ctx, *, prompt: str):
         """Uses an attached image to generate a photo based on a user-provided prompt. format: !photo <prompt>:str (attached image)"""
         location_error = image_jobs.image_location_error(
-            in_guild=getattr(ctx, "guild", None) is not None
+            in_guild=getattr(ctx, "guild", None) is not None,
+            guild_id=getattr(getattr(ctx, "guild", None), "id", None),
         )
         if location_error:
             await ctx.send(location_error)
@@ -1155,7 +1158,8 @@ class ImageGen(commands.Cog):
     async def generate_draw_image(self, ctx, *, prompt: str):
         """Uses an attached image to generate a drawing based on a user-provided prompt. format: !draw <prompt>:str (attached image)"""
         location_error = image_jobs.image_location_error(
-            in_guild=getattr(ctx, "guild", None) is not None
+            in_guild=getattr(ctx, "guild", None) is not None,
+            guild_id=getattr(getattr(ctx, "guild", None), "id", None),
         )
         if location_error:
             await ctx.send(location_error)

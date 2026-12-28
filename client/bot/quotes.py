@@ -3,6 +3,7 @@ import logging
 import discord
 from discord.ext import commands
 
+from bot import server_config
 from bot.db import open_db
 from bot.migrations import QUOTES_MIGRATIONS, apply_migrations
 from bot.ui import ConfirmView, PaginatedView, send_confirmation
@@ -73,12 +74,20 @@ class QuoteCog(commands.Cog):
             raise commands.NoPrivateMessage()
         return True
 
+    async def _disabled(self, ctx):
+        if server_config.is_feature_enabled(ctx.guild.id, "quotes"):
+            return False
+        await ctx.send("Quotes are disabled in this server. Ask an admin to enable `features.quotes`.")
+        return True
+
     @commands.Cog.listener()
     async def on_reaction_add(self, reaction: discord.Reaction, user: discord.User):
         if user.bot or str(reaction.emoji) != self.quote_emoji:
             return
         message = reaction.message
         if message.guild is None:
+            return
+        if not server_config.is_feature_enabled(message.guild.id, "quotes"):
             return
         scope = (message.guild.id, message.channel.id)
         with self.db:
@@ -101,6 +110,8 @@ class QuoteCog(commands.Cog):
     async def quote(self, ctx, arg=None):
         """Show a random quote from this channel or find one by ID or keyword.
         Use `quote pinned` for a random pinned quote, or `quote pinned <keyword>`."""
+        if await self._disabled(ctx):
+            return
         arg = str(arg).strip() if arg is not None else None
         query = (
             "SELECT id, author, quote_text, source, pinned FROM quotes "
@@ -151,6 +162,8 @@ class QuoteCog(commands.Cog):
     @commands.command(name="addquote", aliases=["aq"])
     async def addquote(self, ctx, *, text):
         """Add a quote for this channel. Optionally prefix it with author|."""
+        if await self._disabled(ctx):
+            return
         author, separator, quote = text.partition("|")
         if not separator:
             author, quote = None, text
@@ -168,6 +181,8 @@ class QuoteCog(commands.Cog):
     async def listquotes(self, ctx, *, page: str = "1"):
         """List this channel's quotes, five per page.
         Use `listquotes pinned [page]` to list only pinned quotes."""
+        if await self._disabled(ctx):
+            return
         pinned_only = False
         parts = str(page).split()
         if parts and parts[0].lower() in ("pinned", "pins", "pin"):
@@ -236,6 +251,8 @@ class QuoteCog(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     async def deletequote(self, ctx, id: int):
         """Delete a quote from this channel by ID (asks for confirmation)."""
+        if await self._disabled(ctx):
+            return
         exists = self.db.execute(
             "SELECT 1 FROM quotes WHERE guild_id = ? AND channel_id = ? AND id = ?",
             (ctx.guild.id, ctx.channel.id, id),
@@ -252,6 +269,8 @@ class QuoteCog(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     async def pinquote(self, ctx, id: int):
         """Pin a quote from this channel by ID."""
+        if await self._disabled(ctx):
+            return
         with self.db:
             result = self.db.execute(
                 "UPDATE quotes SET pinned = 1 WHERE guild_id = ? AND channel_id = ? AND id = ?",
@@ -266,6 +285,8 @@ class QuoteCog(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     async def unpinquote(self, ctx, id: int):
         """Unpin a quote from this channel by ID."""
+        if await self._disabled(ctx):
+            return
         with self.db:
             result = self.db.execute(
                 "UPDATE quotes SET pinned = 0 WHERE guild_id = ? AND channel_id = ? AND id = ?",
@@ -279,6 +300,8 @@ class QuoteCog(commands.Cog):
     @commands.command(name="searchquote", aliases=["sq"])
     async def searchquote(self, ctx, *, keyword):
         """Search this channel's quotes for a keyword."""
+        if await self._disabled(ctx):
+            return
         where = "guild_id = ? AND channel_id = ? AND quote_text LIKE ?"
         params = (ctx.guild.id, ctx.channel.id, f"%{keyword}%")
         total = self.db.execute(

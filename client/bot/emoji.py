@@ -133,6 +133,8 @@ class EmojiUsageCog(GuildCog):
         if message.author.bot or not in_configured_guild(message.guild):
             return
         guild_id = message.guild.id
+        if not server_config.is_feature_enabled(guild_id, "emoji"):
+            return
         channel = getattr(message, "channel", None)
         if server_config.is_feature_ignored(guild_id, channel, "emoji"):
             return
@@ -148,6 +150,8 @@ class EmojiUsageCog(GuildCog):
         if user.bot or not in_configured_guild(reaction.message.guild):
             return
         guild_id = reaction.message.guild.id
+        if not server_config.is_feature_enabled(guild_id, "emoji"):
+            return
         channel = getattr(reaction.message, "channel", None)
         if server_config.is_feature_ignored(guild_id, channel, "emoji"):
             return

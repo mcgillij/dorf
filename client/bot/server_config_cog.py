@@ -1,10 +1,12 @@
 """Admin and user commands for server configuration, privacy, and retention.
 
-Admin commands (`ignore_channel`, `ignore_category`, `unignore`, `ignored`,
-`retention`, `sweep`) require Manage Server. Privacy commands (`privacy`,
-alias `tracking`) are available to every member and only affect the caller.
-Both bots can load this cog; commands are scoped to the configured guild by
-``GuildCog``.
+Admin commands (`config`, `ignore_channel`, `ignore_category`, `unignore`,
+`ignored`, `retention`, `sweep`) require Manage Server. `config` manages the
+per-guild ``guild_config`` table (channels, roles, feature toggles, XP,
+retention, and image settings) with env/default fallback and may initialize a
+new guild; the older admin commands remain scoped to active/configured guilds.
+Privacy commands (`privacy`, alias `tracking`) are available to every member
+and only affect the caller. Both bots load this cog with their own prefix.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from pathlib import Path
 from discord.ext import commands
 
 from bot import server_config
-from bot.guild_scope import GuildCog
+from bot.guild_scope import GuildCog, in_configured_guild
 from bot.ui import ConfirmView
 from bot.utilities import split_message
 
@@ -78,7 +80,7 @@ def _find_by_id(guild, scope_type: str, target_id: int):
     attrs = (
         ("categories", "channels")
         if scope_type == "category"
-        else ("text_channels", "channels")
+        else ("text_channels", "voice_channels", "channels")
     )
     for item in _iter_collection(guild, attrs):
         if getattr(item, "id", None) == target_id:
@@ -91,7 +93,7 @@ def _find_by_name(guild, scope_type: str, name: str):
     attrs = (
         ("categories", "channels")
         if scope_type == "category"
-        else ("text_channels", "channels")
+        else ("text_channels", "voice_channels", "channels")
     )
     matches = []
     for item in _iter_collection(guild, attrs):
@@ -108,7 +110,7 @@ def _has_channel_data(guild) -> bool:
         return False
     if callable(getattr(guild, "get_channel", None)):
         return True
-    for attr in ("channels", "text_channels", "categories"):
+    for attr in ("channels", "text_channels", "voice_channels", "categories"):
         collection = getattr(guild, attr, None)
         if collection is not None:
             try:
@@ -152,7 +154,7 @@ def _resolve_target(ctx, scope_type: str, target) -> tuple[int, str]:
             collections = (
                 ("categories",)
                 if scope_type == "category"
-                else ("text_channels", "channels")
+                else ("text_channels", "voice_channels", "channels")
             )
             explicit = any(
                 getattr(guild, attr, None) is not None for attr in collections
@@ -247,9 +249,321 @@ def _log_sweep(actor, target: str, result: dict) -> None:
     )
 
 
+def _log_config_change(
+    ctx, action: str, key: str, *, removed: int | None = None
+) -> None:
+    author = getattr(ctx, "author", None)
+    guild = getattr(ctx, "guild", None)
+    logger.info(
+        "guild_config actor_id=%s guild_id=%s action=%s key=%s%s",
+        getattr(author, "id", "unknown"),
+        getattr(guild, "id", "unknown"),
+        action,
+        key,
+        "" if removed is None else f" removed={removed}",
+    )
+
+
+def _format_config_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, dict):
+        if not value:
+            return "{}"
+        return (
+            "{"
+            + ", ".join(
+                f"{level}: {role_id}" for level, role_id in value.items()
+            )
+            + "}"
+        )
+    if value is None:
+        return "not set"
+    return _safe_label(value, 100)
+
+
+def _format_config_effective(effective: dict, *, only_key: str | None = None) -> str:
+    lines = ["**Server configuration**"]
+    keys = [only_key] if only_key is not None else list(effective)
+    for key in keys:
+        entry = effective.get(key)
+        if entry is None:
+            continue
+        source = entry["source"]
+        marker = "override" if entry.get("is_override") else "fallback"
+        lines.append(
+            f"• `{key}` = `{_format_config_value(entry['value'])}` "
+            f"(source: {source}, {marker})"
+        )
+    return "\n".join(lines)
+
+
+def _config_key_help(prefix: str) -> str:
+    lines = [
+        "**Server configuration keys**",
+        "Use `config show`, `config get <key>`, `config set <key> <value>`, "
+        "`config clear <key>`, or `config reset [key|all]`.",
+    ]
+    for entry in server_config.list_config_keys():
+        lines.append(
+            f"• `{entry['key']}` ({entry['type']}): {entry['description']}"
+        )
+    lines.append(
+        "Values accept mentions, IDs, on/off/true/false, or whole numbers. "
+        f"Clear an override with `{prefix}config clear <key>` to fall back to env defaults."
+    )
+    return "\n".join(lines)
+
+
+def _resolve_config_role(ctx, raw: str) -> str:
+    text = str(raw or "").strip()
+    if text.isdigit() or text.startswith("<@&"):
+        return text
+    guild = getattr(ctx, "guild", None)
+    roles = getattr(guild, "roles", None) or []
+    wanted = text.lstrip("@").casefold()
+    for role in roles:
+        if str(getattr(role, "name", "")).casefold() == wanted:
+            return str(getattr(role, "id", ""))
+    raise ValueError(f"Role `{_safe_label(text, 64)}` was not found in this server.")
+
+
+def _resolve_config_channel(ctx, raw: str) -> str:
+    text = str(raw or "").strip()
+    if text.isdigit() or text.startswith("<#"):
+        return text
+    try:
+        target_id, _label = _resolve_target(ctx, "channel", text)
+        return str(target_id)
+    except ValueError:
+        raise ValueError(
+            f"Channel `{_safe_label(text.lstrip('#'), 64)}` was not found in this server."
+        ) from None
+
+
+async def _resolve_config_raw(ctx, canonical_key: str, raw: str) -> str:
+    if canonical_key in ("chat_channel_id", "voice_channel_id"):
+        return _resolve_config_channel(ctx, raw)
+    if canonical_key == "prestige_role_id" or canonical_key.startswith(
+        "level_role."
+    ):
+        return _resolve_config_role(ctx, raw)
+    return raw
+
+
 class ServerConfigCog(GuildCog):
     def __init__(self, bot):
         self.bot = bot
+
+    def cog_check(self, ctx):
+        if ctx.guild is None:
+            raise commands.NoPrivateMessage()
+        if in_configured_guild(ctx.guild):
+            return True
+        command = getattr(ctx, "command", None)
+        return getattr(command, "name", None) == "config"
+
+    @commands.command(name="config", aliases=["serverconfig", "guildconfig"])
+    @commands.has_permissions(manage_guild=True)
+    @commands.guild_only()
+    async def config(self, ctx, *args):
+        """Show or change this server's runtime configuration (Manage Server).
+
+        Usage:
+          `config` / `config show` — current effective values and source (env/guild)
+          `config get <key>` — one effective value
+          `config keys` / `config list` — list available keys and value types
+          `config set <key> <value>` — override one key for this server
+          `config clear <key>` — remove one override (fall back to env/defaults)
+          `config reset [key|all]` — reset one key or all server overrides
+
+        Examples: `config set chat_channel_id #general`, `config set
+        voice_channel_id 123456789012345678`, `config set features.quotes off`,
+        `config set level_role.10 @Knight`, `config set level_roles {"10": 123}`,
+        `config set xp_cooldown_seconds 30`, `config set retention.quotes 30`,
+        `config set image_allow_guild true`, `config set image_quota_per_hour 5`.
+        """
+        prefix = _prefix(ctx)
+        guild_id = _guild_id(ctx)
+        if guild_id is None:
+            await ctx.send("This command must be used in a server.")
+            return
+        tokens = [str(token) for token in args if str(token).strip()]
+        action = tokens[0].strip().lower() if tokens else "show"
+        if action in ("help", "usage", "?"):
+            for chunk in split_message(_config_key_help(prefix)):
+                await ctx.send(chunk)
+            return
+
+        if action in ("show", "status", "values", ""):
+            effective = await asyncio.to_thread(
+                server_config.get_effective_guild_config, guild_id
+            )
+            for chunk in split_message(_format_config_effective(effective)):
+                await ctx.send(chunk)
+            return
+
+        if action in ("keys", "key", "list", "types"):
+            if action == "list" and len(tokens) > 1 and tokens[1].lower() in (
+                "values",
+                "effective",
+                "show",
+            ):
+                effective = await asyncio.to_thread(
+                    server_config.get_effective_guild_config, guild_id
+                )
+                for chunk in split_message(_format_config_effective(effective)):
+                    await ctx.send(chunk)
+                return
+            for chunk in split_message(_config_key_help(prefix)):
+                await ctx.send(chunk)
+            return
+
+        if action in ("get", "value"):
+            if len(tokens) < 2:
+                await ctx.send(
+                    f"Use `{prefix}config get <key>`. Use `{prefix}config keys` to list keys."
+                )
+                return
+            try:
+                canonical = server_config.normalize_config_key(tokens[1])
+            except ValueError as exc:
+                await ctx.send(str(exc))
+                return
+            effective = await asyncio.to_thread(
+                server_config.get_effective_guild_config, guild_id
+            )
+            entry = effective.get(canonical)
+            if entry is None and canonical.startswith("level_role."):
+                entry = {
+                    "key": canonical,
+                    "value": None,
+                    "source": "env",
+                    "is_override": False,
+                }
+            if entry is None:
+                await ctx.send(f"No configured value for `{canonical}`.")
+                return
+            await ctx.send(_format_config_effective({canonical: entry}))
+            return
+
+        if action == "set":
+            if len(tokens) < 3:
+                await ctx.send(
+                    f"Use `{prefix}config set <key> <value>`. "
+                    f"Use `{prefix}config keys` to list keys."
+                )
+                return
+            try:
+                canonical = server_config.normalize_config_key(tokens[1])
+            except ValueError as exc:
+                await ctx.send(str(exc))
+                return
+            raw_value = " ".join(tokens[2:])
+            try:
+                value = await _resolve_config_raw(ctx, canonical, raw_value)
+                saved = await asyncio.to_thread(
+                    server_config.set_guild_config,
+                    guild_id,
+                    canonical,
+                    value,
+                    updated_by=getattr(getattr(ctx, "author", None), "id", None),
+                )
+            except ValueError as exc:
+                await ctx.send(str(exc))
+                return
+            except Exception as exc:
+                logger.warning(
+                    "guild_config.write_failed error=%s", type(exc).__name__
+                )
+                await ctx.send("Could not save that server setting right now.")
+                return
+            _log_config_change(ctx, "set", canonical)
+            display = saved
+            if canonical.startswith("features."):
+                display = "on" if saved == "true" else "off"
+            await ctx.send(
+                f"✅ `{canonical}` set to `{display}` for this server."
+            )
+            return
+
+        if action in ("clear", "unset"):
+            if len(tokens) < 2:
+                await ctx.send(f"Use `{prefix}config clear <key>`.")
+                return
+            clear_target = tokens[1].strip().lower()
+            if clear_target in ("all", "*", "everything"):
+                removed = await asyncio.to_thread(
+                    server_config.clear_guild_config, guild_id, None
+                )
+                _log_config_change(ctx, "clear", "*", removed=removed)
+                if removed:
+                    await ctx.send(
+                        "✅ Cleared all per-server overrides; using env/default fallback."
+                    )
+                else:
+                    await ctx.send(
+                        "No per-server configuration overrides were set."
+                    )
+                return
+            try:
+                canonical = server_config.normalize_config_key(tokens[1])
+            except ValueError as exc:
+                await ctx.send(str(exc))
+                return
+            removed = await asyncio.to_thread(
+                server_config.clear_guild_config, guild_id, canonical
+            )
+            _log_config_change(ctx, "clear", canonical, removed=removed)
+            if removed:
+                await ctx.send(
+                    f"✅ Cleared `{canonical}` override; using env/default fallback."
+                )
+            else:
+                await ctx.send(
+                    f"No per-server override was set for `{canonical}`."
+                )
+            return
+
+        if action == "reset":
+            target = tokens[1].strip().lower() if len(tokens) > 1 else "all"
+            if target in ("all", "*", "everything"):
+                removed = await asyncio.to_thread(
+                    server_config.clear_guild_config, guild_id, None
+                )
+                _log_config_change(ctx, "reset", "*", removed=removed)
+                if removed:
+                    await ctx.send(
+                        "✅ Reset all per-server configuration overrides to env/defaults."
+                    )
+                else:
+                    await ctx.send(
+                        "No per-server configuration overrides were set."
+                    )
+                return
+            try:
+                canonical = server_config.normalize_config_key(target)
+            except ValueError as exc:
+                await ctx.send(str(exc))
+                return
+            removed = await asyncio.to_thread(
+                server_config.clear_guild_config, guild_id, canonical
+            )
+            _log_config_change(ctx, "reset", canonical, removed=removed)
+            if removed:
+                await ctx.send(
+                    f"✅ Reset `{canonical}` to env/default fallback."
+                )
+            else:
+                await ctx.send(
+                    f"No per-server override was set for `{canonical}`."
+                )
+            return
+
+        await ctx.send(
+            f"Unknown config action `{_safe_label(action, 32)}`. "
+            f"Use `{prefix}config` for current values or `{prefix}config help`."
+        )
 
     @commands.command(name="ignore_channel", aliases=["ignorechannel"])
     @commands.has_permissions(manage_guild=True)
@@ -522,9 +836,12 @@ class ServerConfigCog(GuildCog):
     ):
         """Show or configure data retention: retention [show|set|reset] ..."""
         prefix = _prefix(ctx)
+        guild_id = _guild_id(ctx)
         mode = str(action or "show").strip().lower()
         if mode in ("show", "list", "status"):
-            status = await asyncio.to_thread(server_config.retention_status)
+            status = await asyncio.to_thread(
+                server_config.retention_status, guild_id=guild_id
+            )
             for chunk in split_message(_format_retention(status, prefix)):
                 await ctx.send(chunk)
             return
@@ -631,10 +948,12 @@ class ServerConfigCog(GuildCog):
         actor = getattr(
             getattr(ctx, "author", None), "display_name", None
         ) or str(getattr(getattr(ctx, "author", None), "id", "unknown"))
+        guild_id = _guild_id(ctx)
         preview = await asyncio.to_thread(
             server_config.sweep,
             dry_run=True,
             data_types=data_types,
+            guild_id=guild_id,
         )
         _log_sweep(actor, target_text, preview)
         preview_text = _format_sweep(preview)
@@ -647,6 +966,7 @@ class ServerConfigCog(GuildCog):
                 server_config.sweep,
                 dry_run=False,
                 data_types=data_types,
+                guild_id=guild_id,
             )
             _log_sweep(actor, target_text, result)
             for chunk in split_message(_format_sweep(result)):
@@ -661,6 +981,7 @@ class ServerConfigCog(GuildCog):
                 server_config.sweep,
                 dry_run=False,
                 data_types=data_types,
+                guild_id=guild_id,
             )
             _log_sweep(actor, target_text, result)
             return "\n".join(split_message(_format_sweep(result)))[:2000]

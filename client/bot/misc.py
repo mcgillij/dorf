@@ -10,7 +10,7 @@ import dice
 import discord
 import trafilatura
 from discord.ext import commands
-from bot import config, lms, personas, prompts
+from bot import config, lms, personas, prompts, server_config
 from bot import tts as tts_pkg
 from bot.log_digest import recent_error_digest
 from bot.admin_commands import (
@@ -219,13 +219,22 @@ class MiscCog(commands.Cog):
         bot = self.bot
         session = getattr(bot, "voice_session", None)
         room = getattr(session, "room", None) if session is not None else None
+        ctx_guild = getattr(ctx, "guild", None) if ctx is not None else None
         try:
-            guild_id = int(getattr(room, "guild_id", None) or config.GUILD_ID or 0)
+            guild_id = int(
+                getattr(room, "guild_id", None)
+                or getattr(ctx_guild, "id", None)
+                or config.GUILD_ID
+                or 0
+            )
         except (TypeError, ValueError):
             guild_id = 0
         try:
             channel_id = int(
-                getattr(room, "channel_id", None) or config.VOICE_CHANNEL_ID or 0
+                getattr(room, "channel_id", None)
+                or server_config.get_voice_channel_id(guild_id)
+                or config.VOICE_CHANNEL_ID
+                or 0
             )
         except (TypeError, ValueError):
             channel_id = 0
@@ -237,7 +246,6 @@ class MiscCog(commands.Cog):
                 guild = get_guild(guild_id)
             except Exception:
                 guild = None
-        ctx_guild = getattr(ctx, "guild", None) if ctx is not None else None
         if guild is None and ctx_guild is not None:
             try:
                 ctx_guild_id = int(getattr(ctx_guild, "id", 0) or 0)

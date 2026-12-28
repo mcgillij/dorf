@@ -5,7 +5,7 @@ import logging
 
 from discord.ext import commands
 
-from bot import config, history, memory
+from bot import config, history, memory, server_config
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +56,10 @@ class MemoryCog(commands.Cog):
             channel_id = _int_id(getattr(room, "channel_id", None))
         else:
             guild_id = _int_id(config.GUILD_ID)
-            channel_id = _int_id(config.VOICE_CHANNEL_ID)
+            channel_id = _int_id(
+                server_config.get_voice_channel_id(guild_id)
+                or config.VOICE_CHANNEL_ID
+            )
         return guild_id, channel_id
 
     def _configured_guild_id(self) -> int:

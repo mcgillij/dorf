@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import discord
 from discord.ext import commands
 
+from bot import server_config
 from bot.constants import MACRO_DB
 from bot.db import open_db
 from bot.migrations import MACROS_MIGRATIONS, apply_migrations
@@ -130,6 +131,12 @@ class MacroCog(commands.Cog):
         for chunk in split_message(text):
             await target.send(chunk, allowed_mentions=discord.AllowedMentions.none())
 
+    async def _disabled(self, ctx):
+        if server_config.is_feature_enabled(ctx.guild.id, "macros"):
+            return False
+        await ctx.send("Macros are disabled in this server. Ask an admin to enable `features.macros`.")
+        return True
+
     def _format_detail(self, row):
         description = row[3] or "(none)"
         aliases = _stored_aliases(row[4])
@@ -156,6 +163,8 @@ class MacroCog(commands.Cog):
         """Add a macro: addmacro <name> <response>. Response max 2000 chars."""
         if ctx.guild is None:
             await ctx.send("This command can only be used in a server.")
+            return
+        if await self._disabled(ctx):
             return
         try:
             normalized = _validate_name(name)
@@ -198,6 +207,8 @@ class MacroCog(commands.Cog):
         """Delete a macro by its exact name."""
         if ctx.guild is None:
             await ctx.send("This command can only be used in a server.")
+            return
+        if await self._disabled(ctx):
             return
         row = self._fetch_by_name(ctx.guild.id, name)
         if not row:
@@ -242,6 +253,8 @@ class MacroCog(commands.Cog):
         if ctx.guild is None:
             await ctx.send("This command can only be used in a server.")
             return
+        if await self._disabled(ctx):
+            return
         row = self._fetch_by_name(ctx.guild.id, name)
         if not row:
             matches = self._fetch_by_alias(ctx.guild.id, name)
@@ -275,6 +288,8 @@ class MacroCog(commands.Cog):
         """
         if ctx.guild is None:
             await ctx.send("This command can only be used in a server.")
+            return
+        if await self._disabled(ctx):
             return
         row = self._fetch_by_name(ctx.guild.id, name)
         if not row:
@@ -378,6 +393,8 @@ class MacroCog(commands.Cog):
         if ctx.guild is None:
             await ctx.send("This command can only be used in a server.")
             return
+        if await self._disabled(ctx):
+            return
         total = self.db.execute(
             "SELECT COUNT(*) FROM macros WHERE guild_id = ?",
             (ctx.guild.id,),
@@ -431,6 +448,8 @@ class MacroCog(commands.Cog):
         if message.guild is None:
             return  # Ignore DMs
         if message.author.bot:
+            return
+        if not server_config.is_feature_enabled(message.guild.id, "macros"):
             return
 
         if not message.content.startswith("!"):

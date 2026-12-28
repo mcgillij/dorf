@@ -85,6 +85,42 @@ def _default_role_mapping():
     return {int(level): int(role_id) for level, role_id in LEVEL_ROLE_MAPPING.items()}
 
 
+def _legacy_level_role_overrides():
+    """Read legacy per-install level role overrides from xp_users.db."""
+    try:
+        with closing(open_db(XP_DB)) as conn:
+            rows = conn.execute(
+                "SELECT level, role_id FROM level_roles ORDER BY level"
+            ).fetchall()
+        return {int(level): int(role_id) for level, role_id in rows}
+    except Exception:
+        logger.exception("Could not load level role overrides; using defaults")
+        return {}
+
+
+def _configured_guild():
+    try:
+        from bot.guild_scope import configured_guild_id
+
+        return configured_guild_id()
+    except Exception:
+        return None
+
+
+def effective_level_role_mapping(guild_id=None, *, legacy_overrides=None):
+    """Effective mapping for a guild: env/legacy base + per-guild overrides."""
+    target_guild = guild_id if guild_id is not None else _configured_guild()
+    mapping = {}
+    if target_guild is None or server_config.guild_uses_env_fallback(target_guild):
+        mapping.update(_default_role_mapping())
+        if legacy_overrides is None:
+            legacy_overrides = _legacy_level_role_overrides()
+        mapping.update(legacy_overrides)
+    if target_guild is not None:
+        mapping.update(server_config.get_level_role_overrides(target_guild))
+    return mapping
+
+
 def parse_role_id(value):
     """Parse a role mention, numeric ID, or role object into an integer ID."""
     if hasattr(value, "id"):
@@ -182,35 +218,33 @@ class Leveling(GuildCog):
         logger.info("Initializing XP database")
         migrate_database(XP_DB, LEVEL_ROLE_MIGRATIONS, "xp_users.db")
 
-    def _refresh_role_mapping(self):
-        """Reload DB overrides on top of env/constants defaults."""
-        overrides = {}
-        try:
-            with closing(open_db(XP_DB)) as conn:
-                rows = conn.execute(
-                    "SELECT level, role_id FROM level_roles ORDER BY level"
-                ).fetchall()
-            overrides = {int(level): int(role_id) for level, role_id in rows}
-        except Exception:
-            logger.exception("Could not load level role overrides; using defaults")
-        mapping = _default_role_mapping()
-        mapping.update(overrides)
+    def _refresh_role_mapping(self, guild_id=None):
+        """Reload overrides on top of env/constants defaults."""
+        overrides = _legacy_level_role_overrides()
+        target_guild = guild_id if guild_id is not None else _configured_guild()
+        mapping = effective_level_role_mapping(target_guild)
         self.level_role_overrides = overrides
         self.level_role_mapping = mapping
         return mapping
 
-    def _role_mapping(self):
+    def _role_mapping(self, guild_id=None):
+        if guild_id is not None:
+            return effective_level_role_mapping(guild_id)
         mapping = getattr(self, "level_role_mapping", None)
         if mapping is None:
-            return _default_role_mapping()
+            return effective_level_role_mapping()
         return mapping
 
     async def check_and_assign_roles(self, member, new_level):
         target = None
-        mapping = self._role_mapping()
+        guild = getattr(member, "guild", None)
+        guild_id = getattr(guild, "id", None)
+        mapping = effective_level_role_mapping(
+            guild_id, legacy_overrides=getattr(self, "level_role_overrides", {})
+        )
         for level_req, role_id in sorted(mapping.items(), reverse=True):
             if new_level >= level_req:
-                target = member.guild.get_role(role_id)
+                target = guild.get_role(role_id)
                 if target:
                     break
         if not target:
@@ -287,7 +321,12 @@ class Leveling(GuildCog):
                 return f"**{user}** the level {level} ({bold_prestige_title} {title} {flair})"
 
     @staticmethod
-    def _grant_xp(user_id, amount, now_ts):
+    def _grant_xp(user_id, amount, now_ts, cooldown_seconds=None):
+        cooldown = (
+            XP_COOLDOWN_SECONDS
+            if cooldown_seconds is None
+            else int(cooldown_seconds)
+        )
         with closing(open_db(XP_DB)) as conn, conn:
             c = conn.cursor()
 
@@ -306,7 +345,7 @@ class Leveling(GuildCog):
 
             if row:
                 xp, level, last_ts, prestige = row
-                if last_ts and (now_ts - last_ts) < XP_COOLDOWN_SECONDS:
+                if cooldown > 0 and last_ts and (now_ts - last_ts) < cooldown:
                     return 0, level, level
                 # prestige bonus (round-half-up so small grants keep their bonus)
                 bonus_mult = 1 + (prestige * 0.10)
@@ -345,7 +384,13 @@ class Leveling(GuildCog):
 
     async def add_xp(self, user_id, amount, guild=None, channel=None):
         """Grant XP. Returns the amount actually granted (0 if cooled down)."""
-        amount, old_level, new_level = await _writer.run(self._grant_xp, user_id, amount, get_current_timestamp())
+        guild_id = getattr(guild, "id", None)
+        cooldown = server_config.get_xp_cooldown_seconds(
+            guild_id, fallback=XP_COOLDOWN_SECONDS
+        )
+        amount, old_level, new_level = await _writer.run(
+            self._grant_xp, user_id, amount, get_current_timestamp(), cooldown
+        )
         if new_level > old_level and guild:
             member = guild.get_member(user_id)
             if member is None:
@@ -489,15 +534,27 @@ class Leveling(GuildCog):
         """View or override level-to-role mappings (Manage Server)."""
         mode = str(action or "list").strip().lower()
         if mode in ("list", "show"):
-            mapping = self._role_mapping()
-            overrides = getattr(self, "level_role_overrides", {})
+            guild_id = getattr(getattr(ctx, "guild", None), "id", None)
+            legacy_overrides = getattr(self, "level_role_overrides", {})
+            mapping = effective_level_role_mapping(
+                guild_id, legacy_overrides=legacy_overrides
+            )
+            guild_overrides = (
+                server_config.get_level_role_overrides(guild_id)
+                if guild_id is not None
+                else {}
+            )
             if not mapping:
                 await ctx.send("No level roles are configured.")
                 return
             lines = ["**Level role mapping**"]
             for lvl in sorted(mapping):
                 rid = mapping[lvl]
-                source = "custom" if lvl in overrides else "default"
+                source = (
+                    "custom"
+                    if lvl in legacy_overrides or lvl in guild_overrides
+                    else "default"
+                )
                 lines.append(f"Level {lvl}: <@&{rid}> (`{rid}`) — {source}")
             lines.append(
                 "Override with `!levelrole set <level> <role>`, remove an override "
@@ -594,6 +651,8 @@ class Leveling(GuildCog):
         if message.author.bot or not in_configured_guild(message.guild):
             return
         guild_id = message.guild.id
+        if not server_config.is_feature_enabled(guild_id, "leveling"):
+            return
         channel = getattr(message, "channel", None)
         if server_config.is_feature_ignored(guild_id, channel, "xp"):
             return
@@ -608,6 +667,8 @@ class Leveling(GuildCog):
         if user.bot or not in_configured_guild(reaction.message.guild):
             return
         guild_id = reaction.message.guild.id
+        if not server_config.is_feature_enabled(guild_id, "leveling"):
+            return
         channel = getattr(reaction.message, "channel", None)
         if server_config.is_feature_ignored(guild_id, channel, "xp"):
             return
@@ -879,7 +940,12 @@ class Leveling(GuildCog):
         new_prestige = prestige + 1
         await self.check_and_assign_roles(member, 0)
 
-        prestige_role = guild.get_role(PRESTIGE_ROLE_ID)
+        prestige_role_id = server_config.get_prestige_role_id(
+            getattr(guild, "id", None), fallback=PRESTIGE_ROLE_ID
+        )
+        prestige_role = (
+            guild.get_role(prestige_role_id) if prestige_role_id else None
+        )
         # add the user to the prestige role
         if prestige_role:
             try:
