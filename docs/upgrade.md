@@ -135,9 +135,16 @@ Follow this order to keep compatibility during the transition (also see
    Process or purge any dead letters explicitly.
 5. **Clients (Android/Godot):** API/server changes are deployed first. Rebuild
    or install the matching Android APK and Godot export (`just export`) when
-   the release includes client changes. Android saved requests are bound to
-   their server URL and drafts/pending work are preserved; if the server URL
-   changes, review before restoring draft/retry. Godot reads the API base
+   the release includes client changes. The batch 13 Android app migrates
+   legacy single pending requests and flat history into the per-server outbox
+   and default conversation thread on first write and keeps the server memory
+   session as that thread’s `session_id`; drafts, queued pending work,
+   attachment IDs and thread bindings are preserved. Attachment upload and
+   result-media endpoints (`/api/attachments`, `/api/media/<id>`) must be
+   deployed before clients use images; older servers continue to work for
+   text and threads. On Android, if the server URL changes, review before
+   restoring draft/retry. Backup JSON includes conversations/media references,
+   not local image bytes. Godot reads the API base
    URL/token from the environment (`DORF_API_URL`, `DORF_API_TOKEN`); see
    [README.md](../README.md), [android-app/README.md](../android-app/README.md).
    The API keeps legacy endpoints (`/api/fetch_response`,

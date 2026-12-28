@@ -1,5 +1,6 @@
 package com.mcgillij.dorf
 
+import java.io.File
 import java.io.InterruptedIOException
 import java.net.InetAddress
 import java.nio.ByteBuffer
@@ -493,6 +494,210 @@ class DorfApiTest {
             assertEquals(FailureCategory.RATE_LIMITED, error.category)
             assertEquals(4, error.retryAfterSeconds)
             assertTrue(error.message!!.contains("4 seconds"))
+        }
+    }
+
+
+    @Test
+    fun `upload attachment sends raw image bytes and parses ids`() {
+        val body = """{"attachment_id":"att_1","media_id":"media_1","kind":"image","mime":"image/jpeg","bytes":5,"width":10,"height":20,"expires_at":1700000000,"url":"/api/media/media_1"}"""
+        withRawServer({ Reply(200, body) }) { api, requests ->
+            val file = files.newFile("photo.jpg").apply { writeBytes("abcde".toByteArray()) }
+            val uploaded = api.uploadAttachment(ApiCall(), file, "image/jpeg", "photo.jpg")
+            assertEquals("att_1", uploaded.attachmentId)
+            assertEquals("media_1", uploaded.mediaId)
+            assertEquals("image", uploaded.kind)
+            assertEquals("image/jpeg", uploaded.mime)
+            assertEquals(5L, uploaded.bytes)
+            assertEquals(10, uploaded.width)
+            assertEquals(20, uploaded.height)
+            assertEquals(1700000000L, uploaded.expiresAt)
+            assertEquals("/api/media/media_1", uploaded.url)
+            val sent = requests.single()
+            assertEquals("POST", sent.method)
+            assertEquals("/api/attachments", sent.path)
+            assertEquals("image/jpeg", sent.contentType)
+            assertEquals("photo.jpg", sent.fileName)
+            assertArrayEquals("abcde".toByteArray(), sent.body)
+        }
+    }
+
+    @Test
+    fun `upload attachment rejects unsupported files malformed responses and maps errors`() {
+        withRawServer({ Reply(200, """{"attachment_id":"att_1","media_id":"media_1","kind":"image","mime":"image/png","bytes":1,"width":1,"height":1,"expires_at":1,"url":"/api/media/media_1"}""") }) { api, requests ->
+            val file = files.newFile("photo.txt").apply { writeText("x") }
+            assertFalse(runCatching { api.uploadAttachment(ApiCall(), file, "text/plain") }.getOrNull() != null)
+            assertFalse(runCatching { api.uploadAttachment(ApiCall(), files.newFile("missing.jpg"), "image/jpeg") }.getOrNull() != null)
+            assertTrue(requests.isEmpty())
+        }
+        withRawServer({ Reply(200, """{"attachment_id":"../bad","media_id":"media_1"}""") }) { api, _ ->
+            val file = files.newFile("bad.jpg").apply { writeText("x") }
+            val failure = assertThrows(ApiFailure::class.java) { api.uploadAttachment(ApiCall(), file, "image/jpeg") }
+            assertTrue(failure.retryable)
+        }
+        withRawServer({ Reply(413, """{"detail":"Image too large","code":"too_large"}""") }) { api, _ ->
+            val file = files.newFile("large.jpg").apply { writeText("x") }
+            val failure = assertThrows(ApiFailure::class.java) { api.uploadAttachment(ApiCall(), file, "image/jpeg") }
+            assertFalse(failure.retryable)
+            assertEquals(413, failure.status)
+            assertEquals("too_large", failure.code)
+        }
+        withRawServer({ Reply(503, """{"detail":"Busy","code":"worker_offline"}""") }) { api, _ ->
+            val file = files.newFile("busy.jpg").apply { writeText("x") }
+            val failure = assertThrows(ApiFailure::class.java) { api.uploadAttachment(ApiCall(), file, "image/jpeg") }
+            assertTrue(failure.retryable)
+        }
+    }
+
+    @Test
+    fun `submit includes attachment ids and retries keep an identical payload`() {
+        val attachments = listOf(
+            PendingAttachment(localId = "local1", remoteId = "att_1", mediaId = "media_1"),
+            PendingAttachment(localId = "local2", remoteId = "att_2", mediaId = "media_2"),
+        )
+        val request = PendingRequest(
+            "Describe these", "attach-key", System.currentTimeMillis(),
+            serverUrl = "https://pet.example", sessionId = "scope_1", attachments = attachments,
+        )
+        val attempts = AtomicInteger()
+        withServer({
+            if (attempts.incrementAndGet() == 1) Reply(200, "") else Reply(200, """{"unique_id":"dorf-att"}""")
+        }) { api, requests ->
+            val bound = request.copy(serverUrl = api.server.url)
+            val saved = files.newFile().apply { writeText(bound.encode()) }
+            assertThrows(ApiFailure::class.java) { api.advanceRequest(ApiCall(), bound) }
+            val restored = PendingRequest.decode(saved.readText())
+            assertEquals(attachments, restored.attachments)
+            val progress = api.advanceRequest(ApiCall(), restored)
+            assertEquals(RequestProgress.Acknowledged(bound.copy(id = "dorf-att")), progress)
+            assertEquals(2, requests.size)
+            val bodies = requests.map { JSONObject(it.body) }
+            for (body in bodies) {
+                val ids = body.getJSONArray("attachments")
+                assertEquals(2, ids.length())
+                assertEquals("att_1", ids.getString(0))
+                assertEquals("att_2", ids.getString(1))
+                assertEquals("scope_1", body.getString("session_id"))
+            }
+            assertEquals(requests[0].body, requests[1].body)
+            assertEquals(requests[0].key, requests[1].key)
+        }
+    }
+
+    @Test
+    fun `unuploaded invalid and excessive attachments are rejected before submitting`() {
+        withServer({ Reply(200, """{"unique_id":"dorf-1"}""") }) { api, requests ->
+            val unuploaded = PendingRequest(
+                "Wait", "key", System.currentTimeMillis(), serverUrl = api.server.url,
+                attachments = listOf(PendingAttachment(localId = "local1")),
+            )
+            val failure = assertThrows(ApiFailure::class.java) { api.advanceRequest(ApiCall(), unuploaded) }
+            assertFalse(failure.retryable)
+            for (ids in listOf(
+                listOf("att_1", "att_2", "att_3", "att_4", "att_5"),
+                listOf("att 1"),
+                listOf("../escape"),
+            )) {
+                val error = assertThrows(ApiFailure::class.java) { api.submit(ApiCall(), "Q", "key", attachments = ids) }
+                assertFalse(error.retryable)
+            }
+            assertTrue(requests.isEmpty())
+        }
+    }
+
+    @Test
+    fun `fetch answer parses image media and drops invalid entries`() {
+        val body = """{
+            "response":"Here are images",
+            "media":[
+                {"id":"media_1","url":"/api/media/media_1","kind":"image","mime":"image/png","bytes":10,"width":2,"height":3},
+                {"id":"../bad","url":"/api/media/bad","kind":"image","mime":"image/png"},
+                {"id":"media_2","url":"https://evil.example/x","kind":"image","mime":"image/jpeg"},
+                {"id":"doc_1","url":"/api/media/doc_1","kind":"file","mime":"application/pdf"}
+            ]
+        }""".trimIndent()
+        withServer({ Reply(200, body) }) { api, _ ->
+            val answer = api.fetchAnswer(ApiCall(), "dorf-123")
+            assertEquals(listOf("media_1", "media_2"), answer.media.map { it.id })
+            assertEquals("/api/media/media_1", answer.media[0].url)
+            assertEquals("image/png", answer.media[0].mime)
+            assertEquals(10L, answer.media[0].bytes)
+            assertEquals(2, answer.media[0].width)
+            assertEquals("/api/media/media_2", answer.media[1].url)
+        }
+    }
+
+    @Test
+    fun `fetch media streams image bytes and handles 404 and size limits`() {
+        val bytes = "PNGDATA".toByteArray()
+        withServer({ Reply(200, bytes, headers = mapOf("Content-Type" to "image/png")) }) { api, requests ->
+            val file = File(files.root, "media.png")
+            assertTrue(api.fetchMedia(ApiCall(), MediaRef("media_1", "/api/media/media_1", mime = "image/png"), file))
+            assertArrayEquals(bytes, file.readBytes())
+            assertEquals(listOf("/api/media/media_1"), requests.map { it.path })
+        }
+        withServer({ Reply(200, bytes, headers = mapOf("Content-Type" to "image/png")) }) { api, _ ->
+            val file = File(files.root, "too-large.png")
+            val failure = assertThrows(ApiFailure::class.java) {
+                api.fetchMedia(ApiCall(), MediaRef("media_1", mime = "image/png"), file, maxBytes = 3)
+            }
+            assertFalse(failure.retryable)
+            assertFalse(file.exists())
+        }
+        withServer({ Reply(404, """{"detail":"Not found","code":"not_found"}""") }) { api, _ ->
+            val file = File(files.root, "gone.png").apply { writeText("old") }
+            val failure = assertThrows(ApiFailure::class.java) {
+                api.fetchMedia(ApiCall(), MediaRef("media_1", mime = "image/png"), file)
+            }
+            assertEquals(404, failure.status)
+            assertFalse(failure.retryable)
+            assertFalse(file.exists())
+        }
+        withServer({ Reply(200, bytes) }) { api, requests ->
+            val file = File(files.root, "bad-kind.png")
+            val failure = assertThrows(ApiFailure::class.java) {
+                api.fetchMedia(ApiCall(), MediaRef("media_1", kind = "file", mime = "application/pdf"), file)
+            }
+            assertFalse(failure.retryable)
+            assertTrue(requests.isEmpty())
+        }
+    }
+
+    private data class RawRequest(
+        val method: String,
+        val path: String,
+        val contentType: String?,
+        val fileName: String?,
+        val body: ByteArray,
+    )
+
+    private fun withRawServer(respond: (RawRequest) -> Reply, test: (DorfApi, List<RawRequest>) -> Unit) {
+        MockWebServer().use { server ->
+            val requests = CopyOnWriteArrayList<RawRequest>()
+            server.useHttps(serverCertificates.sslSocketFactory(), false)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val raw = RawRequest(
+                        checkNotNull(request.method),
+                        checkNotNull(request.path),
+                        request.getHeader("Content-Type"),
+                        request.getHeader("X-File-Name"),
+                        request.body.readByteArray(),
+                    )
+                    requests.add(raw)
+                    val reply = respond(raw)
+                    return MockResponse().setResponseCode(reply.status).setBody(Buffer().write(reply.body)).apply {
+                        for ((name, value) in reply.headers) setHeader(name, value)
+                    }
+                }
+            }
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            val api = DorfApi(Server.fromInput("https://127.0.0.1:${server.port}")) { uri ->
+                (uri.toURL().openConnection() as HttpsURLConnection).apply {
+                    sslSocketFactory = clientCertificates.sslSocketFactory()
+                }
+            }
+            test(api, requests)
         }
     }
 

@@ -43,6 +43,12 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="@string/saved_servers" />
+            <Button
+                android:id="@+id/scan_qr"
+                style="@style/Action"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/scan_qr" />
         </LinearLayout>
         <TextView
             style="@style/Detail"

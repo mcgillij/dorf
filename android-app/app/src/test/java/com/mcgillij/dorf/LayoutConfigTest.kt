@@ -81,6 +81,8 @@ class LayoutConfigTest {
         assertTrue("android.permission.POST_NOTIFICATIONS" in permissions)
         assertTrue("android.permission.FOREGROUND_SERVICE" in permissions)
         assertTrue("android.permission.FOREGROUND_SERVICE_DATA_SYNC" in permissions)
+        assertTrue("android.permission.CAMERA" in permissions)
+        assertTrue("android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" in permissions)
         val shortcuts = context.resources.getXml(R.xml.shortcuts)
         var count = 0
         var event = shortcuts.eventType

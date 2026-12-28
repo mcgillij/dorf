@@ -9,6 +9,22 @@ the root `VERSION` file.
 
 ### Added
 
+- Android media/threads/outbox batch: gallery/camera image attachments with
+  EXIF rotation, 1600px/JPEG compression, private per-server storage,
+  `POST /api/attachments` upload with persisted IDs/expiry and retry reuse,
+  `attachments` on `/api/process_query`, result `media` rendering with
+  authenticated 24-hour cache, TTL refresh, 404 cleanup, preview/share/save;
+  per-server conversation threads with independent server `session_id`,
+  migration of legacy history/session, chat timeline with timestamps/media and
+  follow-up from any turn; bounded per-server offline outbox (20 items) with
+  ordering, idempotency keys, expiry, retry/backoff metadata, attachment IDs,
+  Pause/Resume/Retry/Cancel/Remove UI and queued background monitoring;
+  Media3 ExoPlayer playback backend (isolated with framework fallback) plus
+  framework `MediaSession`/media-style playback notification controls;
+  Camera2+ZXing QR server scanner with permission handling and image-picker
+  fallback; AndroidX Activity Result API migration for pickers, camera,
+  permissions, dictation, QR and backup import/export.
+
 - Godot desktop pet batch 10: dedicated drawing frames plus blink/idle
   variation, hover highlight, petting reaction, and drag tilt reaction;
   lightweight Markdown answer rendering with clickable links while keeping

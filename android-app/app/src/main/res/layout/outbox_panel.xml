@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/outbox_section"
+    style="@style/Panel"
+    android:layout_marginTop="8dp"
+    android:visibility="gone">
+    <TextView
+        android:id="@+id/outbox_count"
+        style="@style/Detail"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:accessibilityLiveRegion="polite"
+        android:textColor="@color/ink" />
+    <LinearLayout
+        android:id="@+id/outbox_items"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical" />
+</LinearLayout>

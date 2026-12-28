@@ -397,4 +397,174 @@ class PetStoreTest {
         assertEquals(listOf("first", "second"), store.recentReplies().map { it.id })
     }
 
+    @Test
+    fun `threads migrate legacy replies keep sessions isolated and persist`() {
+        val store = PetStore(context, defaultUrl = "")
+        assertTrue(store.saveServer(connection))
+        prefs.edit().putString(
+            "reply_history:${connection.url}",
+            """[{"id":"legacy","text":"Old reply","prompt":"Old question","saved_at":10}]""",
+        ).commit()
+        val fresh = PetStore(context, defaultUrl = "")
+        assertEquals(1, fresh.threads().size)
+        val mainId = fresh.activeThreadId()
+        val mainSession = fresh.memorySessionId()
+        assertTrue(mainSession.matches(DorfApi.SESSION_ID))
+        assertEquals(listOf("legacy"), fresh.messagesForThread().map { it.id })
+
+        val second = fresh.createThread("Evening chat")
+        assertTrue(second.sessionId.matches(DorfApi.SESSION_ID))
+        assertTrue(second.sessionId != mainSession)
+        assertEquals(second.id, fresh.activeThreadId())
+        assertTrue(fresh.saveAnswer(Answer("new", "New reply", "New question", savedAt = 20)))
+        val reopened = PetStore(context, defaultUrl = "")
+        assertEquals(second.id, reopened.activeThreadId())
+        assertEquals(second.id, reopened.answer()?.threadId)
+        assertEquals(listOf("new"), reopened.messagesForThread().map { it.id })
+        assertEquals(listOf("legacy"), reopened.messagesForThread(mainId).map { it.id })
+
+        assertTrue(reopened.switchThread(mainId))
+        assertEquals(mainSession, reopened.memorySessionId())
+        assertTrue(reopened.renameThread(second.id, "Renamed chat"))
+        assertTrue(reopened.threads().first { it.id == second.id }.title == "Renamed chat")
+        val request = PendingRequest(
+            "Follow up", "thread-key", 30L, serverUrl = connection.url,
+            threadId = second.id, sessionId = second.sessionId,
+        )
+        assertTrue(reopened.savePending(request))
+        assertEquals(request, PetStore(context, defaultUrl = "").pending())
+        assertEquals(listOf(mainId, second.id), PetStore(context, defaultUrl = "").threads().map { it.id }.filter { it in setOf(second.id, mainId) })
+        assertTrue(reopened.deleteThread(second.id))
+        assertTrue(reopened.recentReplies().none { it.id == "new" })
+        assertEquals(listOf("legacy"), reopened.recentReplies().map { it.id })
+        assertEquals(mainId, reopened.activeThreadId())
+        assertEquals(mainSession, reopened.memorySessionId())
+    }
+
+    @Test
+    fun `deleting the last thread recreates a default and export import keeps threads`() {
+        val store = PetStore(context, defaultUrl = "")
+        assertTrue(store.saveServer(connection))
+        val original = store.memorySessionId()
+        val second = store.createThread("Saved thread")
+        assertTrue(store.saveAnswer(Answer("saved", "Saved reply", "Saved prompt")))
+        val exported = store.exportData().toString()
+        assertTrue(store.deleteThread(second.id))
+        assertEquals(1, store.threads().size)
+        assertTrue(store.memorySessionId() == original)
+        val afterDelete = store.memorySessionId()
+        assertEquals(1, store.threads().size)
+        assertTrue(store.deleteThread(store.activeThreadId()))
+        assertTrue(store.memorySessionId() != afterDelete)
+        assertTrue(store.deleteThread(store.activeThreadId()))
+        assertEquals(1, store.threads().size)
+        assertTrue(store.recentReplies().isEmpty())
+
+        assertTrue(store.importData(exported))
+        val restored = PetStore(context, defaultUrl = "")
+        assertEquals(2, restored.threads().size)
+        assertEquals(second.id, restored.activeThreadId())
+        assertEquals(second.sessionId, restored.memorySessionId())
+        assertEquals(listOf("saved"), restored.messagesForThread().map { it.id })
+    }
+
+    @Test
+    fun `outbox keeps ordered bounded requests retries attachments and removes only matching answers`() {
+        val store = PetStore(context, defaultUrl = "")
+        assertTrue(store.saveServer(connection))
+        val now = System.currentTimeMillis()
+        val first = PendingRequest(
+            "One", "key-1", now, id = "id-1", serverUrl = connection.url,
+            threadId = "main",
+            attachments = listOf(PendingAttachment(localId = "l1", remoteId = "att-1", remoteUrl = "/api/media/media-1")),
+        )
+        assertTrue(store.savePending(first))
+        val second = PendingRequest(
+            "Two", "key-2", now + 1, serverUrl = connection.url,
+            autoRetry = true, retryAttempt = 2, nextAttemptAt = now + 5_000,
+        )
+        assertTrue(store.enqueuePending(second))
+        assertEquals(listOf("key-1", "key-2"), store.outbox().map { it.key })
+        assertEquals(2, store.outboxCount())
+        assertEquals(first, store.pending())
+        assertEquals(second, store.pendingByKey("key-2"))
+
+        val updated = first.copy(autoRetry = true, retryAttempt = 3, nextAttemptAt = now + 9_000)
+        assertTrue(store.updatePending(updated))
+        assertEquals(listOf("key-1", "key-2"), store.outbox().map { it.key })
+        assertEquals(updated, store.pending())
+        assertEquals(updated, PetStore(context, defaultUrl = "").pending())
+
+        assertTrue(store.saveAnswer(Answer("ans-2", "Answer two", "Two"), second))
+        assertEquals(listOf("key-1"), store.outbox().map { it.key })
+        store.draft = first.prompt
+        assertTrue(store.clearPending(updated))
+        assertEquals("", store.draft)
+        assertTrue(store.outbox().isEmpty())
+
+        for (i in 0 until 20) {
+            assertTrue(store.enqueuePending(PendingRequest("Q$i", "q$i", now, serverUrl = connection.url)))
+        }
+        assertFalse(store.enqueuePending(PendingRequest("Overflow", "overflow", now, serverUrl = connection.url)))
+        assertEquals(20, store.outbox().size)
+        assertTrue(store.enqueuePending(PendingRequest("Q0 edited", "q0", now, serverUrl = connection.url)))
+        assertEquals(20, store.outbox().size)
+        assertEquals("Q0 edited", store.outbox().first().prompt)
+        assertTrue(store.removePending("q0"))
+        assertEquals(19, store.outbox().size)
+    }
+
+    @Test
+    fun `legacy single pending migrates into the outbox on next write`() {
+        val store = PetStore(context, defaultUrl = "")
+        assertTrue(store.saveServer(connection))
+        val legacy = PendingRequest(
+            "Legacy", "legacy-key", System.currentTimeMillis(), id = "legacy-id",
+            resume = false, serverUrl = connection.url,
+        )
+        prefs.edit().putString("pending:${connection.url}", legacy.encode()).commit()
+        val migrated = PetStore(context, defaultUrl = "")
+        assertEquals(legacy, migrated.pending())
+        assertTrue(migrated.updatePending(legacy.copy(retryAttempt = 1)))
+        assertNull(prefs.getString("pending:${connection.url}", null))
+        assertTrue(prefs.getString("outbox:${connection.url}", null) != null)
+        assertEquals(1, PetStore(context, defaultUrl = "").outbox().size)
+        assertEquals(1, PetStore(context, defaultUrl = "").pending()?.retryAttempt)
+    }
+
+    @Test
+    fun `history persists result media and deleting a reply prunes its image cache`() {
+        val store = PetStore(context, defaultUrl = "")
+        assertTrue(store.saveServer(connection))
+        val media = MediaRef("media-1", "/api/media/media-1", "image", "image/png", 42L, 4, 5)
+        val answer = Answer("with-media", "Has an image", "Question", savedAt = 1234L, media = listOf(media))
+        assertTrue(store.saveAnswer(answer))
+        val reopened = PetStore(context, defaultUrl = "")
+        assertEquals(answer, reopened.answer())
+        assertEquals(listOf(media), reopened.answer()?.media)
+        val cached = MediaCache.fileFor(context, connection.url, media)
+        cached.parentFile?.mkdirs()
+        cached.writeBytes("png".toByteArray())
+        val now = System.currentTimeMillis()
+        assertTrue(MediaCache.isFresh(cached, now))
+        cached.setLastModified(now - MediaCache.TTL_MS - 1_000L)
+        assertFalse(MediaCache.isFresh(cached, now))
+        cached.setLastModified(now)
+        assertTrue(reopened.deleteReply("with-media"))
+        assertFalse(cached.exists())
+        assertTrue(reopened.recentReplies().isEmpty())
+    }
+
+    @Test
+    fun `attachment draft list is bounded and clears independently`() {
+        val store = PetStore(context, defaultUrl = "")
+        assertTrue(store.saveServer(connection))
+        val items = (1..5).map { PendingAttachment(localId = "local-$it", bytes = it.toLong()) }
+        assertTrue(store.saveDraftAttachments(items))
+        assertEquals(4, store.draftAttachments().size)
+        assertEquals(4, PetStore(context, defaultUrl = "").draftAttachments().size)
+        assertTrue(store.clearDraftAttachments())
+        assertTrue(store.draftAttachments().isEmpty())
+    }
+
 }

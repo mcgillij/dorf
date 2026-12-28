@@ -9,6 +9,7 @@ import java.net.URI
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -78,6 +79,18 @@ internal class ApiCall {
         if (stopped.count == 0L || Thread.currentThread().isInterrupted) throw InterruptedIOException()
     }
 }
+
+internal data class UploadedAttachment(
+    val attachmentId: String,
+    val mediaId: String,
+    val kind: String,
+    val mime: String,
+    val bytes: Long,
+    val width: Int,
+    val height: Int,
+    val expiresAt: Long?,
+    val url: String,
+)
 
 internal class DorfApi(
     internal val server: Server,
@@ -163,8 +176,12 @@ internal class DorfApi(
 
         val id = request.id
         if (id == null) {
+            if (request.attachments.any { !it.uploaded }) {
+                throw ApiFailure("Upload the attached image before sending.", false, category = FailureCategory.CLIENT)
+            }
             val acknowledgedId = submit(
-                call, request.prompt, request.key, request.reference, request.sessionId
+                call, request.prompt, request.key, request.reference, request.sessionId,
+                request.attachmentIds,
             )
             return RequestProgress.Acknowledged(request.copy(id = acknowledgedId))
         }
@@ -177,13 +194,149 @@ internal class DorfApi(
         key: String,
         reference: ReplyReference? = null,
         sessionId: String? = null,
+        attachments: List<String> = emptyList(),
     ): String {
+        val ids = attachments.take(MAX_ATTACHMENTS)
+        if (attachments.size > MAX_ATTACHMENTS || ids.any { !it.matches(ATTACHMENT_ID) }) {
+            throw ApiFailure("The server rejected the attachments for this request.", false, category = FailureCategory.CLIENT)
+        }
         val body = JSONObject().put("client", "android").put("query", prompt)
             .put("context", reference?.json())
         sessionId?.takeIf { it.matches(SESSION_ID) }?.let { body.put("session_id", it) }
+        if (ids.isNotEmpty()) body.put("attachments", JSONArray().also { array -> for (id in ids) array.put(id) })
         val result = json(call, "/api/process_query", body, idempotencyKey = key)
         return (result.opt("unique_id") as? String)?.takeIf { it.matches(REQUEST_ID) }
             ?: throw ApiFailure("The server returned an incomplete acknowledgement.")
+    }
+
+    /** Upload one compressed image as raw bytes; the response carries the attachment/media ids. */
+    fun uploadAttachment(
+        call: ApiCall,
+        file: File,
+        mime: String = "image/jpeg",
+        fileName: String? = null,
+    ): UploadedAttachment {
+        if (mime !in IMAGE_MIMES) {
+            throw ApiFailure("Only PNG, JPEG, WebP, or GIF images can be attached.", false, category = FailureCategory.CLIENT)
+        }
+        if (!file.isFile) {
+            throw ApiFailure("The attached image is no longer available on this phone.", false, category = FailureCategory.CLIENT)
+        }
+        if (file.length() <= 0L || file.length() > MAX_UPLOAD_BYTES) {
+            throw ApiFailure("The image is too large to upload.", false, category = FailureCategory.CLIENT)
+        }
+        return request(call, "/api/attachments", 30_000) { connection ->
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", mime)
+            fileName?.trim()?.takeIf { it.isNotEmpty() }?.let { name ->
+                val safe = buildString {
+                    for (char in name) if (char.code in 32..126 && char != ';') append(char) else append('_')
+                }.take(120)
+                connection.setRequestProperty("X-File-Name", safe)
+            }
+            connection.setFixedLengthStreamingMode(file.length())
+            file.inputStream().use { input ->
+                connection.outputStream.use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        call.checkActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                    }
+                }
+            }
+            val status = connection.responseCode
+            if (status !in 200..299) throw failure(status, connection)
+            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val value = runCatching { JSONObject(text) }.getOrNull()
+                ?: throw ApiFailure("The server returned an unreadable attachment response.", true, category = FailureCategory.SERVER)
+            val attachmentId = value.optString("attachment_id")
+            val mediaId = value.optString("media_id")
+            if (!attachmentId.matches(ATTACHMENT_ID) || !mediaId.matches(ATTACHMENT_ID)) {
+                throw ApiFailure("The server returned an incomplete attachment acknowledgement.", true)
+            }
+            val responseMime = value.optString("mime", mime).takeIf { it in IMAGE_MIMES } ?: mime
+            val url = value.optString("url").takeIf { it.matches(MEDIA_PATH) } ?: "/api/media/$mediaId"
+            val expires = if (value.has("expires_at") && !value.isNull("expires_at")) {
+                value.optLong("expires_at").takeIf { it > 0 }
+            } else null
+            UploadedAttachment(
+                attachmentId = attachmentId,
+                mediaId = mediaId,
+                kind = value.optString("kind", "image"),
+                mime = responseMime,
+                bytes = value.optLong("bytes", file.length()).coerceAtLeast(0L),
+                width = value.optInt("width", 0).coerceAtLeast(0),
+                height = value.optInt("height", 0).coerceAtLeast(0),
+                expiresAt = expires,
+                url = url,
+            )
+        }
+    }
+
+    /** Download an authenticated image attachment into a caller-owned file. */
+    fun fetchMedia(
+        call: ApiCall,
+        media: MediaRef,
+        destination: File,
+        maxBytes: Long = MAX_MEDIA_BYTES,
+        timeout: Int = 30_000,
+    ): Boolean {
+        if (!media.id.matches(ATTACHMENT_ID) || !media.mime.startsWith("image/")) {
+            throw ApiFailure("The server returned an invalid image reference.", false, category = FailureCategory.CLIENT)
+        }
+        val path = media.url.takeIf { it.matches(MEDIA_PATH) && it.endsWith("/${media.id}") }
+            ?: "/api/media/${media.id}"
+        return request(call, path, timeout) { connection ->
+            val status = connection.responseCode
+            if (status == 404) {
+                destination.delete()
+                throw ApiFailure("This image is no longer available on the server.", false, category = FailureCategory.CLIENT, status = 404)
+            }
+            if (status !in 200..299) throw failure(status, connection)
+            val contentType = connection.contentType?.lowercase(Locale.ROOT).orEmpty()
+            if (contentType.contains('/') && !contentType.startsWith("image/")) {
+                throw ApiFailure("The server returned an unexpected media response.", false, category = FailureCategory.SERVER)
+            }
+            val declared = connection.contentLengthLong
+            if (declared > maxBytes) {
+                throw ApiFailure("The image is too large to download.", false, category = FailureCategory.CLIENT)
+            }
+            val parent = destination.parentFile
+            parent?.mkdirs()
+            val staging = File(parent, destination.name + ".part")
+            staging.delete()
+            try {
+                var total = 0L
+                connection.inputStream.use { input ->
+                    staging.outputStream().use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        while (true) {
+                            call.checkActive()
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            total += count
+                            if (total > maxBytes) {
+                                throw ApiFailure("The image is too large to download.", false, category = FailureCategory.CLIENT)
+                            }
+                            output.write(buffer, 0, count)
+                        }
+                    }
+                }
+                if (total <= 0L) throw ApiFailure("The server returned an empty image.", true, category = FailureCategory.SERVER)
+                if (destination.exists()) destination.delete()
+                if (!staging.renameTo(destination)) {
+                    staging.copyTo(destination, overwrite = true)
+                    staging.delete()
+                }
+                true
+            } catch (error: Throwable) {
+                staging.delete()
+                throw error
+            }
+        }
     }
 
     fun fetchAnswer(call: ApiCall, id: String): Answer {
@@ -197,6 +350,7 @@ internal class DorfApi(
             id, text, card = ResultCard.read(result.optJSONObject("card")),
             speechOnDemand = result.optBoolean("speech_on_demand"),
             links = parseLinks(result.optJSONArray("links")),
+            media = MediaRef.readList(result.optJSONArray("media")),
         )
     }
 
@@ -520,6 +674,13 @@ internal class DorfApi(
         private val deadlines = Executors.newSingleThreadScheduledExecutor()
         val REQUEST_ID = Regex("[A-Za-z0-9_-]{1,128}")
         val SESSION_ID = Regex("[A-Za-z0-9_-]{1,128}")
+        val LOCAL_ID = Regex("[A-Za-z0-9_-]{1,128}")
+        val ATTACHMENT_ID = Regex("[A-Za-z0-9._-]{1,128}")
+        val MEDIA_PATH = Regex("/api/media/[A-Za-z0-9._-]{1,128}")
+        val IMAGE_MIMES = setOf("image/png", "image/jpeg", "image/webp", "image/gif")
+        const val MAX_ATTACHMENTS = 4
+        const val MAX_UPLOAD_BYTES = 8L * 1024 * 1024
+        const val MAX_MEDIA_BYTES = 8L * 1024 * 1024
         private const val PENDING = 0
         private const val DONE = 1
         private const val UNAVAILABLE = 2

@@ -188,4 +188,41 @@ class PetAudioTest {
         assertFalse(audio.active)
     }
 
+    @Test
+    fun `playback posts a media style notification with session controls`() {
+        val file = File(context.cacheDir, "media.wav").apply { writeText("wav") }
+        shadowOf(context.getSystemService(AudioManager::class.java))
+            .setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        var shadow: ShadowMediaPlayer? = null
+        ShadowMediaPlayer.setCreateListener { _, created -> shadow = created }
+        val audio = PetAudio(context, {}, {})
+        audio.setTitle("My question")
+        assertFalse(PlaybackEngines.useMedia3Runtime())
+        audio.play(file)
+        shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
+        assertTrue(requireNotNull(shadow).isReallyPlaying)
+        val manager = context.getSystemService(android.app.NotificationManager::class.java)
+        assertTrue(shadowOf(manager).notificationChannels.any { it.id == ReplyNotifier.CHANNEL_PLAYBACK })
+        val notification = shadowOf(manager).activeNotifications.firstOrNull {
+            it.id == ReplyNotifier.NOTIFICATION_PLAYBACK
+        }?.notification
+        assertTrue(notification != null)
+        assertEquals(android.app.Notification.CATEGORY_TRANSPORT, notification!!.category)
+        assertEquals("My question", notification.extras.getString(android.app.Notification.EXTRA_TITLE))
+        assertTrue(notification.actions.any { it.title.toString() == context.getString(R.string.playback_pause) })
+        assertTrue(notification.actions.any { it.title.toString() == context.getString(R.string.stop) })
+        assertTrue(PlaybackActions.handler != null)
+        PlaybackActions.handler?.invoke(PlaybackActions.ACTION_TOGGLE)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(audio.isPaused)
+        PlaybackActions.handler?.invoke(PlaybackActions.ACTION_TOGGLE)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(audio.isPaused)
+        PlaybackActions.handler?.invoke(PlaybackActions.ACTION_STOP)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(audio.active)
+        assertTrue(shadowOf(manager).activeNotifications.none { it.id == ReplyNotifier.NOTIFICATION_PLAYBACK })
+        assertNull(PlaybackActions.handler)
+    }
+
 }
