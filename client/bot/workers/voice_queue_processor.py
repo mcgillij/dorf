@@ -4,6 +4,7 @@ import logging
 import os
 from hashlib import sha256
 
+from bot import voice_ops
 from bot.config import AvatarState, CHAT_CHANNEL_ID
 from bot.constants import (
     DERF_AUDIO_QUEUE,
@@ -39,7 +40,12 @@ class CheckpointError(RuntimeError):
     pass
 
 
+def _record_metric(metric: str) -> None:
+    voice_ops.increment_metric(metric)
+
+
 async def _retry_or_record(queue, raw, data, attempt, reason):
+    _record_metric("responses_failed")
     if attempt < MAX_PIPELINE_ATTEMPTS:
         retry = {**data, "attempt": attempt + 1}
         await queue.settle(raw, queue.name, json.dumps(retry))
@@ -70,6 +76,7 @@ async def _process_response(queue, raw, bot, summarizer_queue_name):
     except (ValueError, TypeError, KeyError, OverflowError):
         failed = {"raw": raw, "dead_reason": "invalid_job", "stage": "response"}
         await queue.settle(raw, VOICE_RESPONSE_DEAD_QUEUE, json.dumps(failed), limit=200)
+        _record_metric("responses_failed")
         logger.warning("voice_pipeline.invalid_job queue=%s", queue.name)
         return
 
@@ -77,6 +84,15 @@ async def _process_response(queue, raw, bot, summarizer_queue_name):
     data["trace_id"] = trace_id
     if room is None or room != session.room:
         logger.info("voice_pipeline.wrong_room trace_id=%s room=%s", trace_id, room)
+        await queue.settle(raw)
+        return
+
+    user_id = data.get("user_id")
+    if user_id is not None and await asyncio.to_thread(
+        voice_ops.is_user_relay_suppressed, user_id
+    ):
+        logger.info("voice_pipeline.optout_discarded trace_id=%s queue=%s", trace_id, queue.name)
+        _record_metric("responses_optout")
         await queue.settle(raw)
         return
 
@@ -114,11 +130,15 @@ async def _process_response(queue, raw, bot, summarizer_queue_name):
 
     persona = bot.persona
     speech = None
-    if session.has_listeners(room):
-        expires_at_us = started_at_us + VOICE_SPEECH_MAX_AGE_US if started_at_us else None
+    max_age_us = await asyncio.to_thread(
+        voice_ops.get_speech_max_age_us, default=VOICE_SPEECH_MAX_AGE_US
+    )
+    if session.has_listeners(room) and not await asyncio.to_thread(voice_ops.get_muted):
+        expires_at_us = started_at_us + max_age_us if started_at_us else None
         speech = SpeechRequest(room, persona, trace_id, started_at_us, expires_at_us)
         if speech.is_expired():
             logger.info("voice_pipeline.speech_expired trace_id=%s", trace_id)
+            _record_metric("responses_expired")
             speech = None
     audio_queue = NIC_AUDIO_QUEUE if persona == "nic" else DERF_AUDIO_QUEUE
     logger.info(
@@ -158,6 +178,7 @@ async def _process_response(queue, raw, bot, summarizer_queue_name):
         progress["completed"] = True
         await save_progress()
         await queue.settle(raw)
+        _record_metric("responses_dispatched")
 
 
 async def process_response_queue(queue_name, bot_instance, summarizer_queue_name):

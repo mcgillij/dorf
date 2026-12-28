@@ -7,7 +7,12 @@ from typing import List, Dict
 import logging
 
 from bot.tools.searxng_search import search_internet
-from bot.tools.registry import DIAGNOSTIC_TOOLS, PUBLIC_TOOLS, TOOL_QUERY_SUFFIX
+from bot.tools.context import get_tool_context
+from bot.tools.registry import (
+    TOOL_OPTIONAL_SUFFIX,
+    TOOL_QUERY_SUFFIX,
+    resolve_tools,
+)
 
 from bot.config import LLM_MAX_CONCURRENCY, LLM_TIMEOUT_S
 from bot.constants import MAX_PREDICTION_ROUNDS
@@ -376,14 +381,31 @@ Query:
     return response
 
 
-async def query_with_tools(query: str, callback=None, *, allow_diagnostics: bool = False) -> str:
-    """Offer host tools only when the caller explicitly authorized them."""
+async def query_with_tools(
+    query: str,
+    callback=None,
+    *,
+    allow_diagnostics: bool = False,
+    optional: bool = False,
+    source: str | None = None,
+) -> str:
+    """Run the model with policy-resolved tools.
+
+    ``optional=True`` uses the softer prompt for model-driven tool selection
+    (the model may answer directly); the default is the mandatory tool path
+    used by regex-routed requests and diagnostics commands. Diagnostic tools
+    require explicit ``allow_diagnostics`` authorization and a trusted source.
+    """
     model = await get_model()
-    logger.info("model.tools_started")
+    if source is None:
+        source = get_tool_context().source
+    tools = resolve_tools(allow_diagnostics=allow_diagnostics, source=source)
+    suffix = TOOL_OPTIONAL_SUFFIX if optional else TOOL_QUERY_SUFFIX
+    logger.info("model.tools_started optional=%s tools=%d", bool(optional), len(tools))
     response = await wrap_model_act(
         model,
-        query + TOOL_QUERY_SUFFIX,
-        DIAGNOSTIC_TOOLS if allow_diagnostics else PUBLIC_TOOLS,
+        query + suffix,
+        tools,
         callback=callback,
     )
     return response

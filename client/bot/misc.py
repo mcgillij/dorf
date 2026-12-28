@@ -11,6 +11,7 @@ import discord
 import trafilatura
 from discord.ext import commands
 from bot import config, lms, personas, prompts
+from bot import tts as tts_pkg
 from bot.log_digest import recent_error_digest
 from bot.admin_commands import (
     DEADLETTER_MAX_ACTION_ITEMS,
@@ -629,6 +630,181 @@ class MiscCog(commands.Cog):
             )
         else:
             await self._deadletters_action(ctx, parsed, prefix)
+
+    def _collect_tts_voices(self, names):
+        """Blocking: gather provider capabilities/voices (safe to run in a thread)."""
+        results = []
+        for name in names:
+            entry = {
+                "name": name,
+                "available": True,
+                "error": None,
+                "capabilities": {},
+                "voices": [],
+            }
+            try:
+                provider = tts_pkg.get_provider(name)
+                capabilities = getattr(provider, "capabilities", None)
+                voices = getattr(provider, "voices", None)
+                entry["capabilities"] = (
+                    capabilities() if callable(capabilities) else {}
+                )
+                entry["voices"] = voices() if callable(voices) else []
+            except Exception as error:
+                entry["available"] = False
+                entry["error"] = type(error).__name__
+                metadata = tts_pkg.contract_provider_metadata(name)
+                if metadata:
+                    entry["capabilities"] = dict(metadata)
+                    entry["voices"] = list(metadata.get("voices") or [])
+            results.append(entry)
+        issues = []
+        active_available = any(
+            entry["name"] == TTS_PROVIDER and entry["available"]
+            for entry in results
+        )
+        if active_available:
+            try:
+                issues = tts_pkg.validate_persona_voices(TTS_PROVIDER)
+            except Exception:
+                issues = []
+        return results, issues
+
+    def _format_tts_voices(self, entries, issues, *, active_provider, provider_filtered):
+        lines = [f"**TTS providers** (active: `{clip_text(active_provider, 32)}`)"]
+        max_voices = 25 if provider_filtered else 12
+        for entry in entries:
+            caps = entry.get("capabilities") or {}
+            voices = entry.get("voices") or []
+            name = discord.utils.escape_mentions(str(entry.get("name", ""))[:64])
+            label = discord.utils.escape_mentions(
+                clip_text(str(caps.get("label") or name), 64)
+            )
+            if entry.get("available"):
+                marker = " (active)" if entry.get("name") == active_provider else ""
+                lines.append(f"\n**{name}** — {label}{marker}")
+            else:
+                error = discord.utils.escape_mentions(
+                    clip_text(str(entry.get("error") or "unavailable"), 64)
+                )
+                lines.append(
+                    f"\n**{name}** — {label} unavailable ({error})"
+                )
+                if not caps and not voices:
+                    lines.append("  Set up this provider in configuration to use it.")
+                    continue
+            languages = caps.get("languages") or []
+            language_text = ", ".join(
+                discord.utils.escape_mentions(clip_text(str(item), 16))
+                for item in languages[:8]
+            ) or "n/a"
+            speeds = caps.get("speeds") if isinstance(caps.get("speeds"), dict) else {}
+            if speeds.get("supported"):
+                speed_text = (
+                    f"{speeds.get('min')}-{speeds.get('max')} "
+                    f"(default {speeds.get('default')})"
+                )
+            else:
+                speed_text = "unsupported"
+            speaker_text = "yes" if caps.get("speaker") else "no"
+            formats = caps.get("formats") or []
+            format_text = ", ".join(str(item) for item in formats[:4]) or "n/a"
+            lines.append(
+                f"  Languages: {language_text} | Speeds: {speed_text} | "
+                f"Speaker: {speaker_text} | Streaming: "
+                f"{'yes' if caps.get('streaming') else 'no'} | Formats: {format_text}"
+            )
+            if not voices:
+                lines.append("  Voices: none configured")
+                continue
+            lines.append(f"  Voices ({len(voices)}):")
+            shown = 0
+            for voice in voices[:max_voices]:
+                if not isinstance(voice, dict):
+                    continue
+                voice_id = discord.utils.escape_mentions(
+                    clip_text(str(voice.get("id") or ""), 48)
+                )
+                details = []
+                for key in ("label", "language", "gender"):
+                    value = voice.get(key)
+                    if value and str(value) != voice_id:
+                        details.append(
+                            discord.utils.escape_mentions(
+                                clip_text(str(value), 32)
+                            )
+                        )
+                description = voice.get("description")
+                suffix = f" — {', '.join(details)}" if details else ""
+                if description:
+                    suffix += f": {discord.utils.escape_mentions(clip_text(str(description), 80))}"
+                lines.append(f"    `{voice_id}`{suffix}")
+                shown += 1
+            remaining = len(voices) - shown
+            if remaining > 0:
+                lines.append(f"    … {remaining} more voice(s)")
+        if issues:
+            lines.append("\n**Persona voice warnings**")
+            for issue in issues[:5]:
+                persona = discord.utils.escape_mentions(
+                    clip_text(str(issue.get("persona", "")), 32)
+                )
+                voice = discord.utils.escape_mentions(
+                    clip_text(str(issue.get("voice", "")), 64)
+                )
+                error_type = clip_text(str(issue.get("error_type", "")), 32)
+                lines.append(
+                    f"  `{persona}` voice `{voice}` invalid ({error_type})"
+                )
+        return "\n".join(lines)
+
+    @commands.command(name="voices")
+    async def voices(self, ctx, *, provider: str = None):
+        """Show TTS providers, capabilities and available voices.
+        Usage: `voices` (all providers) or `voices <provider>` (e.g. kokoro, piper)."""
+        query = (provider or "").strip()
+        known = await asyncio.to_thread(tts_pkg.available_provider_names)
+        selected = None
+        if query:
+            selected = next(
+                (name for name in known if name.lower() == query.lower()), None
+            )
+            if selected is None:
+                shown = discord.utils.escape_mentions(clip_text(query, 64))
+                available = ", ".join(f"`{name}`" for name in known[:16])
+                await ctx.send(
+                    f"Unknown TTS provider `{shown}`. Available: {available}.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            names = [selected]
+        else:
+            names = known
+        try:
+            entries, issues = await asyncio.to_thread(self._collect_tts_voices, names)
+        except Exception as error:
+            logger.error("voices.collect_failed error=%s", type(error).__name__)
+            await ctx.send(
+                "Could not inspect TTS providers right now.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        if not entries:
+            await ctx.send(
+                "No TTS providers are configured.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        text = self._format_tts_voices(
+            entries,
+            issues,
+            active_provider=TTS_PROVIDER,
+            provider_filtered=selected is not None,
+        )
+        for chunk in split_message(text):
+            await ctx.send(
+                chunk, allowed_mentions=discord.AllowedMentions.none()
+            )
 
     @commands.command()
     async def ping(self, ctx):

@@ -110,6 +110,7 @@ EXTENTIONS = [
     "bot.reminder_cog",
     "bot.notes_cog",
     "bot.moderation",
+    "bot.voice_admin_cog",
 ]
 
 NIC_EXTENTIONS = [
@@ -120,6 +121,7 @@ NIC_EXTENTIONS = [
     "bot.preferences_cog",
     "bot.reminder_cog",
     "bot.notes_cog",
+    "bot.voice_admin_cog",
 ]
 
 

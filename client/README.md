@@ -346,3 +346,40 @@ duration inputs, DM target where possible, and post mention-safe audit embeds.
 Leaderboards and info commands for leveling, emoji, factions, quotes, and
 macros now share Prev/Next pagination from `bot/ui.py`, show total pages, and
 calculate shares against full totals; only visible pages resolve members.
+
+## Unified tools, TTS providers, and voice controls
+
+Every model tool has validated policy metadata (description, public/diagnostic
+access, timeout, cache, permissions, identity requirement, category) in
+`bot/tools/adapters.py` and `bot/tools/registry.py`. Public unified tools now
+include web search, knowledge/RAG search, translation, image generation,
+weather/forecast, datetime, reminders, and notes/checklists. `MODEL_TOOL_SELECTION`
+keeps the regex routing fast path and lets eligible clients try optional model
+tool selection with a budgeted fallback to normal chat; set it to `0` to
+disable the optional path. Tool source links are recorded through the request
+context, and mobile `pet_result` includes a bounded optional `links` list when
+URLs are present. Image tool output paths are local; serving them to pet/phone
+clients still needs an API route.
+
+`TTS_PROVIDER=piper` enables the lightweight CPU Piper provider
+(`PIPER_BIN`, `PIPER_MODEL`, `PIPER_VOICES`, `PIPER_VOICE`, `PIPER_LANG`,
+`PIPER_TIMEOUT_S`), while Kokoro exposes its contract-backed voice catalog and
+speed/language capabilities. Providers report capabilities/voices and validate
+configured voice IDs during startup warm-up; `!voices [provider]` shows the
+catalog and `/api/tts/voices` exposes it over the API. Piper voices can be
+specified as `id` or `id=/path/model.onnx`.
+
+Both bots load `bot.voice_admin_cog`, backed by `voice_ops.db` (`VOICE_OPS_DB`
+overrides) with runtime settings, per-user controls, and metrics. Admin
+commands (Manage Messages or `OWNER_DISCORD_ID`): `voice status`, `voice join`,
+`voice leave`, `voice skip`, `voice pause`, `voice resume`,
+`voice mute [on|off|toggle]`, `voice relay [on|off|toggle]`,
+`voice config [show|get|set|reset]`, `voice metrics`, and paginated
+`voice transcripts [page]` (admins see all; users see their own). Users can
+run `voice optout [on|off|toggle]` and `voice unmute`. Settings fall back to
+`VOICE_RELAY_ENABLED`, `VOICE_MUTED`, `VOICE_SESSION_TTL_S`,
+`VOICE_SPEECH_MAX_AGE_S`, and optional `VOICE_WAKE_ALIASES_DERF`/`_NIC`;
+read-only model/language/provider status comes from persona/TTS configuration.
+Opted-out users' audio is discarded before transcription/relay, paused
+playback gates new speech, and counters cover transcription, responses,
+playback, stops, and failures without logging content.

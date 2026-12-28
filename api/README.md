@@ -25,6 +25,8 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   A Redis outage returns HTTP 503 on status, result and speech reads.
 - `GET /api/tts/{unique_id}` serves the pet's WAV when synthesis has finished.
   On HTTP 404, `X-Dorf-TTS-State` reports `pending`, `failed`, or `unavailable`.
+- `GET /api/tts/voices` (authenticated; legacy local mode allowed) returns the
+  shared TTS provider catalog: capabilities, languages, speeds, and voices.
 - `GET /api/avatar_state` returns `"idle"` if the Redis key is missing, or HTTP 503 if the read fails.
 - `GET /api/health` (alias `GET /api/status`) keeps `status` and `redis` for
   simple probes and adds `version`, `git_sha`, `uptime_seconds`, `timestamp`, and

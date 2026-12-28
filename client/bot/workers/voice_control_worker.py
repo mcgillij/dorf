@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 
+from bot import voice_ops
 from bot.constants import VOICE_CONTROL_DERF_QUEUE, VOICE_CONTROL_NIC_QUEUE
 from bot.log_context import raw_request_id, request_id_context
 from bot.redis_client import async_redis_client
@@ -42,6 +43,7 @@ async def _handle_stop(bot, data: dict) -> tuple[str, str, str] | None:
     except Exception:
         logger.exception("voice_control.stop_player_failed trace_id=%s", data.get("trace_id"))
     await record_stop(room, target, stopped_at_us)
+    voice_ops.increment_metric("voice_stops")
 
     logger.info(
         "voice_control.stop trace_id=%s target=%s guild_id=%s channel_id=%s",

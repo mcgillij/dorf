@@ -93,6 +93,10 @@ def test_worker_gates_actual_model_tools(monkeypatch, fields, allowed):
     assert registry.list_checklist in tools
     assert registry.complete_checklist_item in tools
     assert registry.delete_checklist in tools
+    assert registry.web_search in tools
+    assert registry.knowledge_search in tools
+    assert registry.translate_text in tools
+    assert registry.generate_image in tools
     if allowed:
         assert registry.get_container_logs in tools
         assert registry.get_service_health in tools
@@ -113,6 +117,10 @@ def test_worker_gates_actual_model_tools(monkeypatch, fields, allowed):
             registry.list_checklist,
             registry.complete_checklist_item,
             registry.delete_checklist,
+            registry.web_search,
+            registry.knowledge_search,
+            registry.translate_text,
+            registry.generate_image,
         }
 
 

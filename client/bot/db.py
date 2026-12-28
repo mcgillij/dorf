@@ -11,6 +11,7 @@ from bot import config
 from bot import notes
 from bot import preferences
 from bot import reminders
+from bot import voice_ops
 from bot.config import CHAT_HISTORY_DB
 from bot.constants import (
     AVATAR_STATE_DB_PATH,
@@ -61,6 +62,7 @@ SQLITE_FILES = (
     preferences.resolve_db_path(),
     reminders.resolve_db_path(),
     notes.resolve_db_path(),
+    voice_ops.resolve_db_path(),
     os.getenv("MODERATION_DB", "").strip()
     or str(Path(__file__).resolve().parents[1] / "moderation.db"),
     CHAT_HISTORY_DB_PATH,
@@ -170,6 +172,11 @@ def startup_database_specs() -> tuple[DatabaseSpec, ...]:
             "notes.db",
             notes.resolve_db_path(),
             notes.NOTES_MIGRATIONS,
+        ),
+        DatabaseSpec(
+            "voice_ops.db",
+            voice_ops.resolve_db_path(),
+            voice_ops.VOICE_OPS_MIGRATIONS,
         ),
         DatabaseSpec(
             "moderation.db",

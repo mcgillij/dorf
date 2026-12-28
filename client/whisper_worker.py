@@ -10,6 +10,7 @@ import signal
 import asyncio
 import fnmatch
 import aiohttp
+from bot import voice_ops
 from bot.db import SQLiteDB, ensure_sqlite_pragmas, sweep_voice_responses
 from bot.log_context import request_id_context
 from bot.redis_client import blocking_redis_client, redis_client
@@ -174,15 +175,42 @@ _STOP_COMMAND = re.compile(
 )
 
 
+def _wake_patterns():
+    """Compile base wake names plus any runtime-configured aliases."""
+    derf_aliases = voice_ops.get_wake_aliases("derf")
+    nic_aliases = voice_ops.get_wake_aliases("nic")
+    if not derf_aliases and not nic_aliases:
+        return _NAME_PATTERN, _ADDRESS_PATTERN
+    derf_names = _DERF_NAMES
+    nic_names = _NIC_NAMES
+    if derf_aliases:
+        derf_names = "|".join(
+            (derf_names, *(re.escape(alias) for alias in derf_aliases))
+        )
+    if nic_aliases:
+        nic_names = "|".join(
+            (nic_names, *(re.escape(alias) for alias in nic_aliases))
+        )
+    bot_names = rf"\b(?:(?P<derf>{derf_names})|(?P<nic>{nic_names}))\b"
+    return (
+        re.compile(bot_names, re.IGNORECASE),
+        re.compile(rf"(?:^|[.!?]\s+|\bhey\s+){bot_names}", re.IGNORECASE),
+    )
+
+
 def _addressed_persona(text: str) -> str | None:
     # A single recording can contain several wake phrases. Use the last
     # direct address and ignore other names mentioned inside the request.
+    try:
+        name_pattern, address_pattern = _wake_patterns()
+    except Exception:
+        name_pattern, address_pattern = _NAME_PATTERN, _ADDRESS_PATTERN
     persona = None
-    for address in _ADDRESS_PATTERN.finditer(text):
+    for address in address_pattern.finditer(text):
         persona = address.lastgroup
     if persona is not None:
         return persona
-    if name := _NAME_PATTERN.search(text):
+    if name := name_pattern.search(text):
         return name.lastgroup
     if _GENERIC_BOT_PATTERN.search(text):
         return "derf"
@@ -719,6 +747,16 @@ class WhisperWorker:
             logger.info("whisper.duplicate_suppressed trace_id=%s", trace_id)
             return
 
+        if await asyncio.to_thread(voice_ops.is_user_opted_out, user_id):
+            logger.info(
+                "whisper.optout_discarded trace_id=%s user_id=%s",
+                trace_id,
+                user_id,
+            )
+            voice_ops.increment_metric("transcription_optout")
+            await self._discard_audio(raw_value, audio_path)
+            return
+
         if pending is None:
             try:
                 audio_stat = os.stat(audio_path)
@@ -740,13 +778,16 @@ class WhisperWorker:
             try:
                 text = (await whisper_client.get_text(audio_path, trace_id=trace_id)).strip()
             except WhisperRequestError as error:
+                voice_ops.increment_metric("transcriptions_failed")
                 await self._retry_job(raw_value, path_info, str(error))
                 await asyncio.sleep(self._retry_backoff_s)
                 return
             if not text:
                 logger.info("whisper.no_speech trace_id=%s", trace_id)
+                voice_ops.increment_metric("transcriptions_empty")
                 await self._discard_audio(raw_value, audio_path)
                 return
+            voice_ops.increment_metric("transcriptions_ok")
 
             is_stop = _is_stop_command(text)
             playing_persona = path_info.get("playing_persona")
@@ -791,6 +832,9 @@ class WhisperWorker:
         if queue in (VOICE_RESPONSE_QUEUE, VOICE_NIC_RESPONSE_QUEUE):
             await asyncio.to_thread(db.insert_entry, user_id, payload["message"], trace_id=trace_id)
 
+        session_ttl_s = await asyncio.to_thread(
+            voice_ops.get_session_ttl_s, default=self._session_ttl_s
+        )
         result = await asyncio.to_thread(
             redis_client.eval,
             _DISPATCH_LUA,
@@ -805,7 +849,7 @@ class WhisperWorker:
             raw_value,
             json.dumps(payload),
             persona,
-            self._session_ttl_s,
+            session_ttl_s,
             _DISPATCH_TTL_S,
             self._lock_token,
             payload["stopped_at_us"] if queue in (VOICE_CONTROL_DERF_QUEUE, VOICE_CONTROL_NIC_QUEUE)

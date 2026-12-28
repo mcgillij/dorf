@@ -593,6 +593,70 @@ def test_tts_requires_token(api, monkeypatch):
     )
 
 
+def test_tts_voices_lists_contract_catalog_in_legacy_local_mode(api):
+    c, _ = api
+    response = c.get("/api/tts/voices")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["default_provider"] == "kokoro"
+    providers = body["providers"]
+    assert {"kokoro", "piper"} <= set(providers)
+    assert providers == main._TTS_CONFIG["providers"]
+
+    kokoro = providers["kokoro"]
+    assert "en-US" in kokoro["languages"]
+    assert kokoro["speeds"]["supported"] is True
+    assert kokoro["speaker"] is False
+    assert kokoro["streaming"] is False
+    assert kokoro["formats"] == ["wav"]
+    voices = {voice["id"]: voice for voice in kokoro["voices"]}
+    assert {"am_adam", "af_nicole"} <= set(voices)
+    for voice in kokoro["voices"]:
+        assert {
+            "id",
+            "label",
+            "language",
+            "gender",
+            "description",
+        } <= set(voice)
+    assert voices["af_nicole"]["gender"] == "female"
+    assert voices["am_adam"]["language"] == "en-US"
+    assert providers["piper"]["speaker"] is True
+
+
+def test_tts_voices_requires_token_when_configured(api, monkeypatch):
+    monkeypatch.setattr(main, "DORF_API_TOKEN", "sekrit")
+    c, _ = api
+    assert c.get("/api/tts/voices").status_code == 401
+    assert (
+        c.get("/api/tts/voices", headers={"X-Dorf-Token": "wrong"}).status_code
+        == 401
+    )
+    ok = c.get("/api/tts/voices", headers={"X-Dorf-Token": "sekrit"})
+    assert ok.status_code == 200
+    assert "kokoro" in ok.json()["providers"]
+
+
+def test_tts_voices_openapi_metadata(api):
+    c, _ = api
+    spec = c.get("/openapi.json").json()
+    route = spec["paths"]["/api/tts/voices"]["get"]
+    assert route["summary"]
+    assert route["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/TtsVoicesResponse"
+    }
+    schemas = spec["components"]["schemas"]
+    for name in (
+        "TtsVoicesResponse",
+        "TtsProviderInfo",
+        "TtsVoice",
+        "TtsSpeeds",
+    ):
+        assert name in schemas, name
+    assert "default_provider" in schemas["TtsVoicesResponse"]["properties"]
+    assert "providers" in schemas["TtsVoicesResponse"]["properties"]
+
+
 def test_mobile_request_context_and_stages(api, monkeypatch):
     c, fake = api
     question = {"client": "android", "query": "What changed?", "context": {"question": "GPU load", "answer": "56°C"}}

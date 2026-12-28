@@ -38,7 +38,12 @@ from bot.redis_client import async_redis_client
 from bot.lms import query_with_tools
 from bot.tools.context import build_tool_context, use_tool_context
 from bot.tools.intents import uses_tools
+from bot.tools.links import collect_tool_links, extract_links
 from bot.tools.pet_cards import CHECKS
+from bot.tools.selection import (
+    model_tool_selection_eligible,
+    model_tool_selection_enabled,
+)
 from bot.tts import synthesize
 from bot.tts.health import (
     PET_TTS_ERROR_TTL_S,
@@ -219,23 +224,60 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
             raise ValueError("Only built-in cards are accepted on the check queue")
         if uses_tools(question):
             try:
-                return await query_with_tools(message, allow_diagnostics=allow_diagnostics), None
+                result = await query_with_tools(
+                    message, allow_diagnostics=allow_diagnostics
+                )
+                if isinstance(result, str) and result.strip():
+                    return result, None
+                logger.error(
+                    "response_worker.tool_path_failed queue=%s unique_id=%s error=EmptyResponse",
+                    queue.name, unique_id,
+                )
             except Exception as e:
                 logger.error(
                     "response_worker.tool_path_failed queue=%s unique_id=%s error=%s",
+                    queue.name, unique_id, type(e).__name__,
+                )
+        elif (
+            model_tool_selection_enabled()
+            and model_tool_selection_eligible(
+                source=source, allow_diagnostics=allow_diagnostics
+            )
+        ):
+            try:
+                # Leave part of the request budget for normal chat fallback if
+                # the optional model tool path stalls or returns nothing.
+                tool_budget = max(0.05, remaining * 0.6)
+                async with asyncio.timeout(tool_budget):
+                    result = await query_with_tools(
+                        message,
+                        allow_diagnostics=allow_diagnostics,
+                        optional=True,
+                    )
+                if isinstance(result, str) and result.strip():
+                    return result, None
+                logger.warning(
+                    "response_worker.tool_selection_failed queue=%s unique_id=%s error=EmptyResponse",
+                    queue.name, unique_id,
+                )
+            except Exception as e:
+                logger.warning(
+                    "response_worker.tool_selection_failed queue=%s unique_id=%s error=%s",
                     queue.name, unique_id, type(e).__name__,
                 )
         return await chat(), None
 
     remaining = min(120, deadline - started)
     card = None
+    collected_tool_links: list[str] = []
     try:
         if remaining <= 0:
             raise TimeoutError
         # One budget includes queue wait, tools, fallback, retries and backoff.
-        async with asyncio.timeout(remaining):
-            with use_tool_context(tool_context):
-                response, card = await answer()
+        with collect_tool_links() as collected_tool_links:
+            async with asyncio.timeout(remaining):
+                with use_tool_context(tool_context):
+                    response, card = await answer()
         if not isinstance(response, str) or not response.strip():
             raise ValueError("Expected nonempty model response text")
     except Exception as e:
@@ -261,6 +303,9 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         result = {"response": response, "speech_on_demand": True}
         if card is not None:
             result["card"] = card
+        links = extract_links(response, collected_tool_links)
+        if links:
+            result["links"] = links
         response = json.dumps(result)
         response_key_prefix = "pet_result"
     key = f"{response_key_prefix}:{unique_id}"

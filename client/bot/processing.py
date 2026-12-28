@@ -13,6 +13,7 @@ from bot.utilities import (
     preprocess_mentions,
     postprocess_mentions,
 )
+from bot import voice_ops
 from bot.redis_client import redis_client
 from bot.config import CHAT_CHANNEL_ID, discord_diagnostics_allowed
 from bot.pipelines.unified import RequestContext, deliver_existing_response
@@ -131,6 +132,9 @@ async def process_response(
         isinstance(ctx.channel, discord.TextChannel)
         and ctx.channel.id == CHAT_CHANNEL_ID
         and getattr(ctx.guild, "id", None) == session.room.guild_id
+        and voice_ops.get_relay_enabled()
+        and not voice_ops.get_muted()
+        and not voice_ops.is_user_relay_suppressed(getattr(ctx.author, "id", None))
         and session.can_relay_text(session.room, ctx.channel.id)
     ):
         speech = SpeechRequest(session.room, ctx.bot.persona, str(unique_id), started_at_us, text_channel_id=ctx.channel.id)

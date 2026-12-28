@@ -53,6 +53,7 @@ _PATTERNS = CONTRACT["patterns"]
 _LIMITS = CONTRACT["limits"]
 _QUEUE_LIMITS = CONTRACT["queue_limits"]
 _HEALTH_CONFIG = CONTRACT["health"]
+_TTS_CONFIG = CONTRACT.get("tts") or {}
 
 RESPONSE_QUEUE = _QUEUES["response"]
 PET_CHECK_QUEUE = _QUEUES["pet_check"]
@@ -300,6 +301,51 @@ class PetStatusResponse(BaseModel):
     status: str
 
 
+class TtsSpeeds(BaseModel):
+    """Speed-control support advertised by a TTS provider."""
+
+    model_config = ConfigDict(extra="allow")
+
+    supported: bool = True
+    min: float | None = None
+    max: float | None = None
+    default: float | None = None
+
+
+class TtsVoice(BaseModel):
+    """Voice catalog entry for a TTS provider."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    label: str
+    language: str
+    gender: str
+    description: str = ""
+
+
+class TtsProviderInfo(BaseModel):
+    """Capabilities and voices for one TTS provider (from shared contract)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    label: str
+    description: str = ""
+    languages: list[str] = Field(default_factory=list)
+    speeds: TtsSpeeds = Field(default_factory=TtsSpeeds)
+    speaker: bool = False
+    streaming: bool = False
+    formats: list[str] = Field(default_factory=lambda: ["wav"])
+    voices: list[TtsVoice] = Field(default_factory=list)
+
+
+class TtsVoicesResponse(BaseModel):
+    """TTS providers and their available voice metadata."""
+
+    default_provider: str
+    providers: dict[str, TtsProviderInfo]
+
+
 class ComponentHealth(BaseModel):
     """Common availability fields shared by every health component."""
 
@@ -474,7 +520,7 @@ app = FastAPI(
     openapi_tags=[
         {"name": "queries", "description": "Submit prompts and fetch replies."},
         {"name": "mobile", "description": "Mobile request status and speech scheduling."},
-        {"name": "tts", "description": "Synthesized speech download."},
+        {"name": "tts", "description": "Synthesized speech download, providers, and voices."},
         {"name": "avatar", "description": "Godot avatar state."},
         {"name": "health", "description": "Service, worker, queue, and dependency health."},
     ],
@@ -1282,6 +1328,38 @@ async def request_speech(
     return {"status": "accepted"}
 
 
+def _tts_voices_payload() -> dict:
+    providers = {}
+    configured = _TTS_CONFIG.get("providers")
+    if isinstance(configured, dict):
+        for name, info in configured.items():
+            if not isinstance(info, dict):
+                continue
+            entry = dict(info)
+            entry.setdefault("label", name)
+            providers[name] = entry
+    return {
+        "default_provider": str(_TTS_CONFIG.get("default_provider") or "kokoro"),
+        "providers": providers,
+    }
+
+
+@app.get(
+    "/api/tts/voices",
+    tags=["tts"],
+    summary="List TTS providers, capabilities, and voices",
+    response_model=TtsVoicesResponse,
+    responses=error_responses(401, 403, 503),
+)
+async def get_tts_voices(_: bool = Depends(require_pet_access)) -> TtsVoicesResponse:
+    """Return provider capabilities and voice metadata from the shared contract.
+
+    Uses the same authentication as /api/tts/{unique_id}; legacy local mode
+    without DORF_API_TOKEN or Tailscale login remains open.
+    """
+    return _tts_voices_payload()
+
+
 @app.get(
     "/api/tts/{unique_id}",
     tags=["tts"],
@@ -1367,6 +1445,10 @@ _OPENAPI_MODELS = (
     RequestStatusResponse,
     SpeechRequestResponse,
     PetStatusResponse,
+    TtsSpeeds,
+    TtsVoice,
+    TtsProviderInfo,
+    TtsVoicesResponse,
     HealthResponse,
     AvatarStateResponse,
     ErrorResponse,

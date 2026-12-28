@@ -3,6 +3,7 @@ import os
 import time
 import discord
 import logging
+from bot import voice_ops
 from bot.config import AvatarState
 from bot.log_context import raw_request_id, request_id_context
 from bot.statemanager import avatar_activity
@@ -59,18 +60,36 @@ def _can_play_in_channel(voice_client, channel, unique_id) -> bool:
     return True
 
 
+def _record_metric(metric: str) -> None:
+    voice_ops.increment_metric(metric)
+
+
 async def _play_item(bot_instance, job: PlaybackJob) -> bool:
     """Play a queued item in its recorded voice room."""
-    async with bot_instance.voice_session.room_playback.turn:
+    session = bot_instance.voice_session
+    async with session.room_playback.turn:
+        wait_resumed = getattr(session, "wait_until_resumed", None)
+        if callable(wait_resumed):
+            await wait_resumed()
         return await _play_in_room(bot_instance, job)
 
 
 async def _play_in_room(bot_instance, job: PlaybackJob) -> bool:
     unique_id, speech = job.unique_id, job.speech
+    session = bot_instance.voice_session
+    is_paused = getattr(session, "is_paused", False)
+    if callable(is_paused):
+        is_paused = is_paused()
+    if is_paused:
+        wait_resumed = getattr(session, "wait_until_resumed", None)
+        if callable(wait_resumed):
+            await wait_resumed()
     if speech.is_expired():
         logger.info("playback_worker.speech_expired trace_id=%s", speech.trace_id)
         return False
-    session = bot_instance.voice_session
+    if await asyncio.to_thread(voice_ops.get_muted):
+        logger.info("playback_worker.muted trace_id=%s", speech.trace_id)
+        return False
     channel = session.channel_for(speech.room)
     if channel is None or speech.persona != bot_instance.persona:
         logger.info("playback_worker.wrong_destination trace_id=%s", speech.trace_id)
@@ -110,6 +129,7 @@ async def _play_in_room(bot_instance, job: PlaybackJob) -> bool:
             unique_id,
             speech.trace_id,
         )
+        _record_metric("playback_stopped")
         return False
 
     async with avatar_activity(bot_instance, AvatarState.TALKING):
@@ -145,6 +165,7 @@ async def _play_connected(session, voice_client, channel, job: PlaybackJob) -> b
         # must still suppress this item before it starts.
         if await stop_requested(speech):
             logger.info("playback_worker.skipped_due_to_stop_late unique_id=%s", unique_id)
+            _record_metric("playback_stopped")
             return False
 
         # Event-driven completion: the after= callback runs on the audio
@@ -175,6 +196,7 @@ async def _play_connected(session, voice_client, channel, job: PlaybackJob) -> b
             speech.persona,
             request_age_ms,
         )
+        _record_metric("playback_started")
 
         timeout_s = float(os.getenv("PLAYBACK_TIMEOUT_S", "300"))
         try:
@@ -196,6 +218,7 @@ async def _play_connected(session, voice_client, channel, job: PlaybackJob) -> b
             )
             raise PlaybackError("player_error") from playback_error
         logger.info("playback.finished trace_id=%s unique_id=%s", speech.trace_id, unique_id)
+        _record_metric("playback_finished")
     finally:
         try:
             if played and not done.is_set():
@@ -242,12 +265,16 @@ async def _process_playback_job(queue, raw, interrupted, bot_instance):
             raise PlaybackError("playback_interrupted")
         if not os.path.isfile(job.opus_path):
             raise PlaybackError("missing_audio")
-        await _play_item(bot_instance, job)
+        played = await _play_item(bot_instance, job)
+        if not played:
+            _record_metric("playback_skipped")
     except PlaybackError as error:
         reason = str(error)
+        _record_metric("playback_failed")
     except Exception:
         logger.exception("playback_worker.failed trace_id=%s", job.speech.trace_id)
         reason = "playback_failed"
+        _record_metric("playback_failed")
     finally:
         try:
             os.remove(job.opus_path)

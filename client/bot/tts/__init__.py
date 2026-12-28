@@ -11,16 +11,23 @@ TTS_FALLBACK_PROVIDER (env, optional):
     provider actually fails. A failed provider's partial output_wav is
     removed before the next provider runs.
 """
+import importlib
 import logging
 import os
 
 from bot.constants import TTS_PROVIDER
-from bot.tts.base import PROVIDER_CLASSES, TTSProvider
+from bot.tts.base import PROVIDER_CLASSES, TTSProvider, _contract_provider_metadata
 
 logger = logging.getLogger(__name__)
 
 _INSTANCES = {}
 _ERROR_MESSAGE_MAX = 200
+
+# Built-in provider modules are imported on demand, never at import bot.tts.
+_BUILTIN_MODULES = {
+    "kokoro": "bot.tts.kokoro",
+    "piper": "bot.tts.piper",
+}
 
 
 class TTSSynthesisError(RuntimeError):
@@ -36,6 +43,66 @@ class TTSSynthesisError(RuntimeError):
         super().__init__(f"TTS failed for voice={voice}: {summary}")
 
 
+def _load_builtin_provider(name: str) -> None:
+    """Import the built-in module for a provider name if it is not registered.
+
+    Tests snapshot/restore PROVIDER_CLASSES while modules stay in sys.modules,
+    so after importing we also recover the provider class from the module if
+    the decorator registration was restored away.
+    """
+    module_name = _BUILTIN_MODULES.get(name)
+    if not module_name or name in PROVIDER_CLASSES:
+        return
+    try:
+        module = importlib.import_module(module_name)
+    except ImportError as exc:
+        # Let get_provider() surface the original import failure clearly.
+        raise ImportError(
+            f"TTS provider '{name}' unavailable: {type(exc).__name__}: {exc}"
+        ) from exc
+    if name in PROVIDER_CLASSES:
+        return
+    for value in vars(module).values():
+        if (
+            isinstance(value, type)
+            and issubclass(value, TTSProvider)
+            and getattr(value, "name", "") == name
+        ):
+            PROVIDER_CLASSES[name] = value
+            return
+
+
+def available_provider_names() -> list[str]:
+    """Return known provider names without importing any backend."""
+    names = set(PROVIDER_CLASSES) | set(_BUILTIN_MODULES)
+    names.update(_contract_provider_names())
+    if TTS_PROVIDER:
+        names.add(TTS_PROVIDER)
+    return sorted(name for name in names if name)
+
+
+def _contract_provider_names() -> list[str]:
+    try:
+        from bot.contract import CONTRACT
+    except Exception:
+        return []
+    tts = CONTRACT.get("tts")
+    if not isinstance(tts, dict):
+        return []
+    providers = tts.get("providers")
+    return list(providers) if isinstance(providers, dict) else []
+
+
+def contract_provider_metadata(name: str = "") -> dict:
+    """Return shared-contract provider metadata (all providers or one)."""
+    if name:
+        return _contract_provider_metadata(name)
+    result = {}
+    for provider_name in _contract_provider_names():
+        result[provider_name] = _contract_provider_metadata(provider_name)
+    return result
+
+
 def get_provider(name: str = "") -> TTSProvider:
     """Return a (cached) provider instance by registry name.
 
@@ -45,13 +112,12 @@ def get_provider(name: str = "") -> TTSProvider:
     selected = name or TTS_PROVIDER
     if selected in _INSTANCES:
         return _INSTANCES[selected]
-    if not PROVIDER_CLASSES:
-        # Lazily import built-in backends; each registers on import.
-        from bot.tts import kokoro as _kokoro  # noqa: F401
+    if selected not in PROVIDER_CLASSES:
+        _load_builtin_provider(selected)
 
     if selected not in PROVIDER_CLASSES:
         raise KeyError(
-            f"Unknown TTS provider '{selected}'. Available: {sorted(PROVIDER_CLASSES)}"
+            f"Unknown TTS provider '{selected}'. Available: {available_provider_names()}"
         )
     _INSTANCES[selected] = PROVIDER_CLASSES[selected]()
     logger.info("tts.provider_selected name=%s", selected)
@@ -69,14 +135,70 @@ def fallback_provider_names() -> list[str]:
     return names
 
 
-def warm_up_provider(name: str = "") -> dict:
-    """Blocking: resolve, warm, and health-check one provider.
+def _validate_provider_voice(provider: TTSProvider, voice: str) -> None:
+    validator = getattr(provider, "validate_voice", None)
+    if not callable(validator):
+        return
+    result = validator(voice)
+    if result is False:
+        raise ValueError(
+            f"Invalid voice '{str(voice)[:64]}' for TTS provider "
+            f"'{getattr(provider, 'name', '')}'"
+        )
+
+
+def validate_voice(provider_name: str, voice: str) -> None:
+    """Blocking: validate one voice ID against a provider."""
+    provider = get_provider(provider_name)
+    _validate_provider_voice(provider, voice)
+
+
+def validate_persona_voices(
+    provider_name: str = "", *, provider: TTSProvider | None = None
+) -> list[dict]:
+    """Blocking: validate every configured persona voice against a provider.
+
+    Returns a bounded list of issue dictionaries (never raises for bad
+    persona voice IDs) so callers can log or publish error markers without
+    crashing startup. Persona config load errors yield an empty list.
+    """
+    active = provider if provider is not None else get_provider(provider_name)
+    provider_label = getattr(active, "name", "") or provider_name
+    try:
+        from bot import personas
+
+        configs = personas.all_personas()
+    except Exception:
+        return []
+    issues: list[dict] = []
+    for persona_name in sorted(configs):
+        config = configs[persona_name]
+        voice = getattr(config, "voice", "")
+        try:
+            _validate_provider_voice(active, voice)
+        except Exception as exc:
+            issues.append(
+                {
+                    "persona": persona_name,
+                    "provider": provider_label,
+                    "voice": str(voice)[:128],
+                    "error_type": type(exc).__name__,
+                    "message": str(exc)[:_ERROR_MESSAGE_MAX],
+                }
+            )
+    return issues
+
+
+def warm_up_provider(name: str = "", voice: str = "") -> dict:
+    """Blocking: resolve, validate voice, warm, and health-check one provider.
 
     Run this off the event loop (e.g. asyncio.to_thread). Returns the
-    provider's health dict, or raises when warm-up completes but health()
-    reports ready=False.
+    provider's health dict, or raises when voice validation fails or when
+    warm-up completes but health() reports ready=False.
     """
     provider = get_provider(name)
+    if voice:
+        _validate_provider_voice(provider, voice)
     provider.warm_up()
     health = provider.health()
     if not isinstance(health, dict):
@@ -95,7 +217,45 @@ def _remove_partial_output(output_wav: str) -> None:
         logger.warning("tts.partial_output_cleanup_failed path=%s", output_wav, exc_info=True)
 
 
-def synthesize(text: str, voice: str, output_wav: str) -> None:
+def _synthesize_one(
+    provider: TTSProvider,
+    text: str,
+    voice: str,
+    output_wav: str,
+    *,
+    speed: float | None = None,
+    lang: str | None = None,
+    speaker: str | None = None,
+) -> None:
+    with_options = getattr(provider, "synthesize_with_options", None)
+    if callable(with_options):
+        with_options(
+            text, voice, output_wav, speed=speed, lang=lang, speaker=speaker
+        )
+        return
+    if speed is None and lang is None and speaker is None:
+        provider.synthesize(text, voice, output_wav)
+        return
+    requested = [
+        option
+        for option, value in (("speed", speed), ("lang", lang), ("speaker", speaker))
+        if value is not None
+    ]
+    raise ValueError(
+        f"TTS provider '{getattr(provider, 'name', '')}' does not support "
+        f"option(s): {', '.join(requested)}"
+    )
+
+
+def synthesize(
+    text: str,
+    voice: str,
+    output_wav: str,
+    *,
+    speed: float | None = None,
+    lang: str | None = None,
+    speaker: str | None = None,
+) -> None:
     """Blocking one-call wrapper: resolve the provider, then synthesize.
 
     Run this inside a worker thread (to_thread / executor) — the lazy
@@ -118,7 +278,16 @@ def synthesize(text: str, voice: str, output_wav: str) -> None:
     for index, name in enumerate(candidates):
         try:
             provider = get_provider(name)
-            provider.synthesize(text, voice, output_wav)
+            _validate_provider_voice(provider, voice)
+            _synthesize_one(
+                provider,
+                text,
+                voice,
+                output_wav,
+                speed=speed,
+                lang=lang,
+                speaker=speaker,
+            )
         except Exception as exc:
             last_exc = exc
             _remove_partial_output(output_wav)

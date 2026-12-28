@@ -29,6 +29,8 @@ os.environ["NOTES_DB"] = os.path.join(_CHAT_HISTORY_DIR, "notes.db")
 os.environ["MODERATION_DB"] = os.path.join(_CHAT_HISTORY_DIR, "moderation.db")
 os.environ["REMINDERS_DB"] = os.path.join(_CHAT_HISTORY_DIR, "reminders.db")
 os.environ["NOTES_DB"] = os.path.join(_CHAT_HISTORY_DIR, "notes.db")
+os.environ["VOICE_OPS_DB"] = os.path.join(_CHAT_HISTORY_DIR, "voice_ops.db")
+os.environ["VOICE_RESPONSES_DB"] = os.path.join(_CHAT_HISTORY_DIR, "voice_responses.db")
 _MIGRATION_BACKUP_DIR = tempfile.mkdtemp(prefix="dorf-migration-backups-")
 atexit.register(shutil.rmtree, _MIGRATION_BACKUP_DIR, ignore_errors=True)
 os.environ["DORF_MIGRATION_BACKUP_DIR"] = _MIGRATION_BACKUP_DIR

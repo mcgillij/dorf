@@ -140,6 +140,85 @@ async def publish_tts_error(
     return record
 
 
+async def validate_configured_voices(
+    redis,
+    provider: str,
+    voices,
+    *,
+    source: str = "startup",
+    extra: dict | None = None,
+) -> list[dict]:
+    """Validate configured voice IDs; publish bounded errors for bad ones.
+
+    Never raises: invalid voices are logged and reported through the
+    provider's tts_error marker so an unrelated bot startup is not killed.
+    Returns the list of invalid-voice issue dictionaries.
+    """
+    issues: list[dict] = []
+    for voice in voices:
+        if not isinstance(voice, str) or not voice.strip():
+            continue
+        try:
+            await asyncio.to_thread(tts_pkg.validate_voice, provider, voice)
+        except Exception as exc:
+            issue = {
+                "provider": provider,
+                "voice": voice,
+                "error_type": type(exc).__name__,
+                "message": str(exc)[:TTS_ERROR_MESSAGE_MAX],
+            }
+            issues.append(issue)
+            logger.error(
+                "tts.invalid_voice provider=%s voice=%s error=%s message=%s",
+                provider,
+                voice,
+                type(exc).__name__,
+                str(exc)[:TTS_ERROR_MESSAGE_MAX],
+            )
+            record_extra = dict(extra or {})
+            record_extra.setdefault("error_type", issue["error_type"])
+            await publish_tts_error(
+                redis,
+                provider=provider,
+                voice=voice,
+                error=exc,
+                source=source,
+                extra=record_extra,
+            )
+    return issues
+
+
+async def _publish_persona_voice_issues(
+    redis, provider: str, *, source: str = "startup"
+) -> list[dict]:
+    """Validate configured persona voices and publish bounded error markers."""
+    try:
+        issues = await asyncio.to_thread(tts_pkg.validate_persona_voices, provider)
+    except Exception:
+        logger.warning("tts.persona_voice_validation_failed provider=%s", provider)
+        return []
+    for issue in issues[:8]:
+        logger.error(
+            "tts.invalid_persona_voice provider=%s persona=%s voice=%s error=%s message=%s",
+            provider,
+            issue.get("persona", ""),
+            issue.get("voice", ""),
+            issue.get("error_type", ""),
+            str(issue.get("message", ""))[:TTS_ERROR_MESSAGE_MAX],
+        )
+        error = ValueError(str(issue.get("message", ""))[:TTS_ERROR_MESSAGE_MAX])
+        error.error_type = issue.get("error_type") or "ValueError"
+        await publish_tts_error(
+            redis,
+            provider=provider,
+            voice=str(issue.get("voice", "")),
+            error=error,
+            source=source,
+            extra={"persona": str(issue.get("persona", ""))},
+        )
+    return issues
+
+
 async def warm_up_and_publish(
     redis,
     provider: str,
@@ -150,12 +229,15 @@ async def warm_up_and_publish(
 ) -> str | None:
     """Warm one provider off the event loop, then publish ready or error.
 
-    Returns the ready-key payload on success (even if Redis is down) or None
-    when warm-up failed and an error marker was attempted.
+    Also validates the configured voice ID and persona voices; invalid voice
+    IDs publish bounded tts_error markers and fail active-voice warm-up
+    without crashing unrelated bot startup. Returns the ready-key payload on
+    success (even if Redis is down) or None when warm-up failed and an error
+    marker was attempted.
     """
     owner = owner or uuid.uuid4().hex
     try:
-        await asyncio.to_thread(tts_pkg.warm_up_provider, provider)
+        await asyncio.to_thread(tts_pkg.warm_up_provider, provider, voice)
     except Exception as exc:
         logger.error(
             "tts.warmup_failed provider=%s voice=%s error=%s message=%s",
@@ -185,6 +267,8 @@ async def warm_up_and_publish(
         logger.warning(
             "tts.ready_publish_failed provider=%s voice=%s", provider, voice
         )
+    if provider == getattr(tts_pkg, "TTS_PROVIDER", provider):
+        await _publish_persona_voice_issues(redis, provider, source="startup")
     return payload
 
 

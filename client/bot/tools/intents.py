@@ -124,6 +124,36 @@ _CHECKLIST_PATTERNS = [
     r"\b(?:my|the)\s+(?:shopping|grocery|to-?do|task)\s+list\b",
 ]
 
+# Web search (web_search tool) -- explicit online search requests only.
+_WEB_SEARCH_PATTERNS = [
+    r"^\s*(?:web\s+)?search\b",
+    r"\b(?:search|look\s+up|find|check)\b.{0,40}\b(?:online|on\s+the\s+web|the\s+web|internet|google)\b",
+    r"\bsearch\s+(?:for\s+)?(?:news|information|info)\b",
+]
+
+# Knowledge base / RAG (knowledge_search tool) -- conservative explicit cues.
+_RAG_PATTERNS = [
+    r"\b(?:knowledge\s*base|knowledgebase|vector\s*(?:db|database|store)|chroma(?:db)?|\brag\b)\b",
+    r"\b(?:search|query|check)\s+(?:the\s+|your\s+)?(?:knowledge\s+base|docs|documents|documentation|archive)\b",
+    r"\bwhat\s+do\s+(?:we|you)\s+know\s+about\b",
+    r"\baccording\s+to\s+(?:the\s+)?(?:knowledge\s+base|docs|documents)\b",
+]
+
+# Translation (translate_text tool).
+_TRANSLATE_PATTERNS = [
+    r"\btranslate\b",
+    r"\btranslation\s+(?:of|from|to)\b",
+    r"\b(?:english|marathi)\s+(?:to|into)\s+(?:english|marathi)\b",
+]
+
+# Image generation (generate_image tool) -- explicit image creation requests.
+_IMAGE_PATTERNS = [
+    r"\b(?:generate|create|draw|make|paint|render|produce)\b.{0,30}\b(?:an?\s+)?(?:image|picture|photo|drawing|illustration|artwork)\b",
+    r"\bdraw\s+me\b",
+    r"\bimage\s+generation\b",
+    r"\bgenerate\s+(?:me\s+)?(?:an?\s+)?(?:image|picture|photo)\b",
+]
+
 _COMPILED = (
     [re.compile(p, re.IGNORECASE) for p in _SERVICE_PATTERNS]
     + [re.compile(p, re.IGNORECASE) for p in _DATETIME_PATTERNS]
@@ -139,6 +169,10 @@ _COMPILED = (
     + [re.compile(p, re.IGNORECASE) for p in _REMINDER_PATTERNS]
     + [re.compile(p, re.IGNORECASE) for p in _NOTE_PATTERNS]
     + [re.compile(p, re.IGNORECASE) for p in _CHECKLIST_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _WEB_SEARCH_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _RAG_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _TRANSLATE_PATTERNS]
+    + [re.compile(p, re.IGNORECASE) for p in _IMAGE_PATTERNS]
 )
 
 

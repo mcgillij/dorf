@@ -8,10 +8,12 @@ from time import monotonic
 
 import discord
 
+from bot import voice_ops
 from bot.audio_capture import RingBufferAudioSink
 from bot.config import CAPTURE_PERSONA, CHAT_CHANNEL_ID, GUILD_ID, VOICE_CHANNEL_ID
-from bot.voice_jobs import SpeechRequest, VoiceRoom
+from bot.voice_jobs import SpeechRequest, VoiceRoom, voice_time_us
 from bot.voice_receive import CaptureVoiceClient, failed_reader_parts, patch_voice_recv_opus_decoder
+from bot.workers.stop_flags import record_stop
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +65,34 @@ class VoiceSession:
         self._sink = None
         self._active_playback: tuple[discord.VoiceClient, SpeechRequest] | None = None
         self._stopped_before_us = -1
+        self._paused = False
+        self._resumed = asyncio.Event()
+        self._resumed.set()
+        self._left = False
 
     @property
     def room(self) -> VoiceRoom:
         return VoiceRoom(self.guild_id, self.channel_id)
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    @property
+    def has_left(self) -> bool:
+        return self._left
+
+    @property
+    def active_speech(self) -> SpeechRequest | None:
+        if self._active_playback is None:
+            return None
+        return self._active_playback[1]
+
+    def active_playback_age_s(self) -> float | None:
+        speech = self.active_speech
+        if speech is None or not speech.started_at_us:
+            return None
+        return max(0.0, (voice_time_us() - speech.started_at_us) / 1_000_000)
 
     def channel_for(self, room: VoiceRoom) -> discord.VoiceChannel | None:
         if self._closed or room != self.room:
@@ -82,6 +108,8 @@ class VoiceSession:
         return channel is not None and any(not member.bot for member in channel.members)
 
     def can_relay_text(self, room: VoiceRoom, text_channel_id: int) -> bool:
+        if not voice_ops.get_relay_enabled() or voice_ops.get_muted():
+            return False
         if text_channel_id != CHAT_CHANNEL_ID:
             return False
         voice = self.channel_for(room)
@@ -98,7 +126,13 @@ class VoiceSession:
 
     def start_playback(self, client, source, speech: SpeechRequest, *, after) -> bool:
         # The Redis lookup can race a stop handled by this bot before play().
-        if self._closed or speech.is_expired() or self.speech_cancelled(speech):
+        if (
+            self._closed
+            or self._paused
+            or voice_ops.get_muted()
+            or speech.is_expired()
+            or self.speech_cancelled(speech)
+        ):
             return False
         if speech.text_channel_id is not None and not self.can_relay_text(speech.room, speech.text_channel_id):
             return False
@@ -120,12 +154,69 @@ class VoiceSession:
         if self._active_playback is not None and self._active_playback[1] is speech:
             self._stop_playing(self._active_playback[0])
 
-    def stop_speech(self, room: VoiceRoom, stopped_at_us: int) -> None:
+    def stop_active_playback(self) -> bool:
+        """Stop whatever is currently playing without changing stop cutoffs."""
+        if self._active_playback is None:
+            return False
+        client, _speech = self._active_playback
+        try:
+            self._stop_playing(client)
+            return True
+        except Exception as exc:
+            logger.warning(
+                "voice_session.stop_active_failed error=%s", type(exc).__name__
+            )
+            return False
+
+    def pause(self) -> bool:
+        """Pause playback and hold queued speech until resumed."""
+        self._paused = True
+        self._resumed.clear()
+        if self._active_playback is not None:
+            client, _speech = self._active_playback
+            pause = getattr(client, "pause", None)
+            if callable(pause):
+                try:
+                    pause()
+                except Exception as exc:
+                    logger.warning(
+                        "voice_session.pause_client_failed error=%s",
+                        type(exc).__name__,
+                    )
+        return True
+
+    def resume(self) -> bool:
+        """Resume queued and paused playback."""
+        self._paused = False
+        self._resumed.set()
+        if self._active_playback is not None:
+            client, _speech = self._active_playback
+            resume = getattr(client, "resume", None)
+            is_paused = getattr(client, "is_paused", None)
+            try:
+                paused = is_paused() if callable(is_paused) else True
+            except Exception:
+                paused = True
+            if callable(resume) and paused:
+                try:
+                    resume()
+                except Exception as exc:
+                    logger.warning(
+                        "voice_session.resume_client_failed error=%s",
+                        type(exc).__name__,
+                    )
+        return True
+
+    async def wait_until_resumed(self) -> None:
+        """Block new playback while admin pause is active."""
+        await self._resumed.wait()
+
+    def stop_speech(self, room: VoiceRoom, stopped_at_us: int) -> bool:
         if room != self.room:
-            return
+            return False
         self._stopped_before_us = max(self._stopped_before_us, stopped_at_us)
         if self._active_playback is None:
-            return
+            return False
         client, speech = self._active_playback
         channel = self.channel_for(room)
         if (
@@ -137,6 +228,67 @@ class VoiceSession:
             and client.is_playing()
         ):
             self._stop_playing(client)
+            return True
+        return False
+
+    async def skip(self, *, target: str = "all", stopped_at_us: int | None = None) -> bool:
+        """Stop current playback and cancel older queued speech for this room."""
+        cutoff = stopped_at_us if type(stopped_at_us) is int and stopped_at_us > 0 else voice_time_us()
+        stopped = self.stop_speech(self.room, cutoff)
+        if not stopped and self._active_playback is not None:
+            client, speech = self._active_playback
+            if speech.room == self.room and speech.started_at_us <= cutoff:
+                try:
+                    self._stop_playing(client)
+                    stopped = True
+                except Exception as exc:
+                    logger.warning(
+                        "voice_session.skip_stop_failed error=%s", type(exc).__name__
+                    )
+        try:
+            await record_stop(self.room, target, cutoff)
+        except Exception as exc:
+            logger.warning(
+                "voice_session.skip_record_failed error=%s", type(exc).__name__
+            )
+        return stopped
+
+    async def join(self) -> discord.VoiceClient | None:
+        """Connect to the configured room even after an explicit leave."""
+        if self._closed:
+            return None
+        self._left = False
+        return await self.reconcile(force=True)
+
+    async def leave(self) -> bool:
+        """Detach capture, stop playback and disconnect from the configured guild."""
+        async with self._lock:
+            self._left = True
+            self._paused = False
+            self._resumed.set()
+            self._detach_capture()
+            guild = self.bot.get_guild(self.guild_id)
+            client = getattr(guild, "voice_client", None) if guild is not None else None
+            if self._active_playback is not None:
+                active_client, _speech = self._active_playback
+                try:
+                    self._stop_playing(active_client)
+                except Exception as exc:
+                    logger.warning(
+                        "voice_session.leave_stop_failed error=%s", type(exc).__name__
+                    )
+                self._active_playback = None
+                self.room_playback.finished()
+            if client is None:
+                return False
+            try:
+                await client.disconnect(force=True)
+                return True
+            except Exception as exc:
+                logger.warning(
+                    "voice_session.leave_failed error=%s", type(exc).__name__
+                )
+                return False
 
     def _stop_playing(self, client: discord.VoiceClient) -> None:
         if self.captures_audio:
@@ -178,11 +330,11 @@ class VoiceSession:
         logger.info("%s listening in voice channel %s", self.bot.name, channel.id)
 
     async def reconcile(
-        self, *, occupied_only=False, wait_for_disconnect=False
+        self, *, occupied_only=False, wait_for_disconnect=False, force=False
     ) -> discord.VoiceClient | None:
         """Bring the connection and listener back to the configured room."""
         async with self._lock:
-            if self._closed:
+            if self._closed or (self._left and not force):
                 return None
             guild = self.bot.get_guild(self.guild_id)
             channel = guild.get_channel(self.channel_id) if guild is not None else None
@@ -281,6 +433,8 @@ class VoiceSession:
 
     async def close(self) -> None:
         self._closed = True
+        self._paused = False
+        self._resumed.set()
         async with self._lock:
             self._detach_capture()
             guild = self.bot.get_guild(self.guild_id)
