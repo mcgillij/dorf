@@ -8,9 +8,15 @@ from time import monotonic
 
 import discord
 
-from bot import voice_ops
+from bot import config as config_module
+from bot import server_config, voice_ops
 from bot.audio_capture import RingBufferAudioSink
-from bot.config import CAPTURE_PERSONA, CHAT_CHANNEL_ID, GUILD_ID, VOICE_CHANNEL_ID
+from bot.config import (
+    CAPTURE_PERSONA,
+    CHAT_CHANNEL_ID,
+    GUILD_ID,
+    VOICE_CHANNEL_ID,
+)
 from bot.voice_jobs import SpeechRequest, VoiceRoom, voice_time_us
 from bot.voice_receive import CaptureVoiceClient, failed_reader_parts, patch_voice_recv_opus_decoder
 from bot.workers.stop_flags import record_stop
@@ -46,16 +52,32 @@ class VoiceSession:
         self,
         bot,
         *,
-        guild_id=GUILD_ID,
-        channel_id=VOICE_CHANNEL_ID,
+        guild_id=None,
+        channel_id=None,
         capture_persona=CAPTURE_PERSONA,
         room_playback: RoomPlayback | None = None,
     ):
         self.bot = bot
+        if guild_id is None:
+            guild_id = (
+                GUILD_ID
+                if str(GUILD_ID) not in ("", "0")
+                else config_module.GUILD_ID
+            )
         try:
             self.guild_id = int(guild_id or 0)
-        except ValueError:
+        except (TypeError, ValueError):
             self.guild_id = 0
+        if channel_id is None:
+            default_voice = (
+                VOICE_CHANNEL_ID
+                if str(VOICE_CHANNEL_ID) not in ("", "0")
+                else config_module.VOICE_CHANNEL_ID
+            )
+            channel_id = server_config.get_voice_channel_id(
+                self.guild_id,
+                fallback=default_voice,
+            )
         self.channel_id = channel_id
         self.captures_audio = bot.persona == capture_persona
         self.room_playback = room_playback if room_playback is not None else RoomPlayback()
@@ -110,7 +132,10 @@ class VoiceSession:
     def can_relay_text(self, room: VoiceRoom, text_channel_id: int) -> bool:
         if not voice_ops.get_relay_enabled() or voice_ops.get_muted():
             return False
-        if text_channel_id != CHAT_CHANNEL_ID:
+        effective_chat_channel = server_config.get_chat_channel_id(
+            room.guild_id, fallback=CHAT_CHANNEL_ID
+        )
+        if text_channel_id != effective_chat_channel:
             return False
         voice = self.channel_for(room)
         if voice is None:

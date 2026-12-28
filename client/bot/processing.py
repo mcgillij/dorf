@@ -13,7 +13,7 @@ from bot.utilities import (
     preprocess_mentions,
     postprocess_mentions,
 )
-from bot import language, voice_ops
+from bot import language, server_config, voice_ops
 from bot.redis_client import redis_client
 from bot.config import CHAT_CHANNEL_ID, discord_diagnostics_allowed
 from bot.pipelines.unified import RequestContext, deliver_existing_response
@@ -128,9 +128,12 @@ async def process_response(
         response = await postprocess_mentions(ctx, response, mention_map)
     session = ctx.bot.voice_session
     speech = None
+    effective_chat_channel = server_config.get_chat_channel_id(
+        getattr(ctx.guild, "id", None), fallback=CHAT_CHANNEL_ID
+    )
     if (
         isinstance(ctx.channel, discord.TextChannel)
-        and ctx.channel.id == CHAT_CHANNEL_ID
+        and ctx.channel.id == effective_chat_channel
         and getattr(ctx.guild, "id", None) == session.room.guild_id
         and voice_ops.get_relay_enabled()
         and not voice_ops.get_muted()

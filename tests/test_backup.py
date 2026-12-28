@@ -100,6 +100,33 @@ class BackupTest(unittest.TestCase):
         self.assertIn("chat_history.db", paths)
         self.assertEqual(read_rows(self.dest / "chat_history.db"), ["message"])
 
+    def test_backup_captures_server_config_guild_config(self):
+        path = self.client / "server_config.db"
+        connection = sqlite3.connect(path)
+        try:
+            connection.execute(
+                "CREATE TABLE guild_config (guild_id INTEGER, key TEXT, value TEXT, "
+                "updated_at TEXT, updated_by INTEGER, PRIMARY KEY(guild_id, key))"
+            )
+            connection.execute(
+                "INSERT INTO guild_config(guild_id, key, value) "
+                "VALUES (1, 'features.quotes', 'false')"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        with redirect_stderr(io.StringIO()):
+            manifest = backup.backup(self.client, self.dest)
+        self.assertIn("server_config.db", {entry["path"] for entry in manifest["files"]})
+        restored = sqlite3.connect(self.dest / "server_config.db")
+        try:
+            rows = restored.execute(
+                "SELECT guild_id, key, value FROM guild_config"
+            ).fetchall()
+        finally:
+            restored.close()
+        self.assertEqual(rows, [(1, "features.quotes", "false")])
+
     def test_restore_requires_yes_in_non_interactive_session(self):
         self.make_client_data()
         with redirect_stderr(io.StringIO()):

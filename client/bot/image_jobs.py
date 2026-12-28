@@ -18,7 +18,7 @@ import shlex
 import time
 from dataclasses import dataclass
 
-from bot import constants
+from bot import constants, server_config
 from bot.contract import CONTRACT
 from bot.redis_client import redis_client
 
@@ -61,20 +61,12 @@ def _env_bool(name: str, default: bool) -> bool:
     return default
 
 
-def quota_per_hour() -> int:
-    return _env_int(
-        "IMAGE_QUOTA_PER_HOUR",
-        int(_LIMITS.get("image_quota_per_hour", 10)),
-        minimum=0,
-    )
+def quota_per_hour(guild_id=None) -> int:
+    return server_config.get_image_quota_per_hour(guild_id)
 
 
-def quota_per_day() -> int:
-    return _env_int(
-        "IMAGE_QUOTA_PER_DAY",
-        int(_LIMITS.get("image_quota_per_day", 20)),
-        minimum=0,
-    )
+def quota_per_day(guild_id=None) -> int:
+    return server_config.get_image_quota_per_day(guild_id)
 
 
 def queue_max() -> int:
@@ -165,19 +157,19 @@ def eta_window() -> int:
     )
 
 
-def allow_guild_images() -> bool:
+def allow_guild_images(guild_id=None) -> bool:
     """Guild image commands are opt-in; the safe default preserves DM-only."""
-    return _env_bool("IMAGE_ALLOW_GUILD", False)
+    return server_config.get_image_allow_guild(guild_id)
 
 
-def allow_dm_images() -> bool:
-    return _env_bool("IMAGE_ALLOW_DM", True)
+def allow_dm_images(guild_id=None) -> bool:
+    return server_config.get_image_allow_dm(guild_id)
 
 
-def image_location_error(*, in_guild: bool) -> str | None:
-    if in_guild and not allow_guild_images():
+def image_location_error(*, in_guild: bool, guild_id=None) -> str | None:
+    if in_guild and not allow_guild_images(guild_id):
         return "This command can only be used in DMs."
-    if not in_guild and not allow_dm_images():
+    if not in_guild and not allow_dm_images(guild_id):
         return "Image generation is disabled in direct messages."
     return None
 
@@ -426,17 +418,21 @@ class ImageJobStore:
             ex=max(1, int(ttl if ttl is not None else job_ttl_s())),
         )
 
-    def quota_usage(self, user_id, *, now: float | None = None) -> dict:
+    def quota_usage(
+        self, user_id, *, now: float | None = None, guild_id=None
+    ) -> dict:
         uid = _coerce_user(user_id)
+        hour_limit = quota_per_hour(guild_id)
+        day_limit = quota_per_day(guild_id)
         if uid is None:
             return {
                 "limited": False,
-                "hour_limit": quota_per_hour(),
-                "day_limit": quota_per_day(),
+                "hour_limit": hour_limit,
+                "day_limit": day_limit,
                 "hour_used": 0,
                 "day_used": 0,
-                "hour_remaining": quota_per_hour(),
-                "day_remaining": quota_per_day(),
+                "hour_remaining": hour_limit,
+                "day_remaining": day_limit,
                 "reset_in_seconds": 0,
             }
         timestamp = _now(now)
@@ -444,8 +440,6 @@ class ImageJobStore:
         day_bucket = int(timestamp // 86400)
         hour_used = int(self.redis.get(self._quota_key(uid, "hour", hour_bucket)) or 0)
         day_used = int(self.redis.get(self._quota_key(uid, "day", day_bucket)) or 0)
-        hour_limit = quota_per_hour()
-        day_limit = quota_per_day()
         hour_remaining = (
             max(0, hour_limit - hour_used) if hour_limit > 0 else math.inf
         )
@@ -472,25 +466,27 @@ class ImageJobStore:
             "reset_in_seconds": reset_in,
         }
 
-    def reserve_quota(self, user_id, *, now: float | None = None) -> tuple[bool, dict]:
+    def reserve_quota(
+        self, user_id, *, now: float | None = None, guild_id=None
+    ) -> tuple[bool, dict]:
         """Atomically-ish reserve one hourly and daily quota slot in Redis."""
         uid = _coerce_user(user_id)
         if uid is None:
-            usage = self.quota_usage(None, now=now)
+            usage = self.quota_usage(None, now=now, guild_id=guild_id)
             return True, usage
         timestamp = _now(now)
         hour_bucket = int(timestamp // 3600)
         day_bucket = int(timestamp // 86400)
         hour_key = self._quota_key(uid, "hour", hour_bucket)
         day_key = self._quota_key(uid, "day", day_bucket)
-        hour_limit = quota_per_hour()
-        day_limit = quota_per_day()
+        hour_limit = quota_per_hour(guild_id)
+        day_limit = quota_per_day(guild_id)
         if hour_limit > 0 and int(self.redis.get(hour_key) or 0) >= hour_limit:
-            usage = self.quota_usage(uid, now=timestamp)
+            usage = self.quota_usage(uid, now=timestamp, guild_id=guild_id)
             usage["rejected_window"] = "hour"
             return False, usage
         if day_limit > 0 and int(self.redis.get(day_key) or 0) >= day_limit:
-            usage = self.quota_usage(uid, now=timestamp)
+            usage = self.quota_usage(uid, now=timestamp, guild_id=guild_id)
             usage["rejected_window"] = "day"
             return False, usage
         if hour_limit > 0:
@@ -499,7 +495,7 @@ class ImageJobStore:
         if day_limit > 0:
             self.redis.incr(day_key)
             self.redis.expire(day_key, 86400 + 60)
-        return True, self.quota_usage(uid, now=timestamp)
+        return True, self.quota_usage(uid, now=timestamp, guild_id=guild_id)
 
     def admit_job(
         self,
@@ -527,7 +523,9 @@ class ImageJobStore:
             }
         uid = _coerce_user(user_id)
         if charge_quota and uid is not None:
-            allowed, usage = self.reserve_quota(uid, now=timestamp)
+            allowed, usage = self.reserve_quota(
+                uid, now=timestamp, guild_id=guild_id
+            )
             if not allowed:
                 return {
                     "admitted": False,
@@ -647,8 +645,8 @@ class ImageJobStore:
             "position": position,
             "eta_seconds": eta,
             "queue_depth": depth,
-            "hour_limit": quota_per_hour(),
-            "day_limit": quota_per_day(),
+            "hour_limit": quota_per_hour(job.get("guild_id")),
+            "day_limit": quota_per_day(job.get("guild_id")),
         })
         return result
 

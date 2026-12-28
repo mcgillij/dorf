@@ -498,6 +498,8 @@ class Metrics(GuildCog):
     async def on_message(self, message):
         if not message.author.bot and in_configured_guild(message.guild):
             guild_id = message.guild.id
+            if not server_config.is_feature_enabled(guild_id, "metrics"):
+                return
             channel = getattr(message, "channel", None)
             if server_config.is_feature_ignored(guild_id, channel, "metrics"):
                 return
@@ -509,6 +511,8 @@ class Metrics(GuildCog):
     async def on_command(self, ctx):
         if in_configured_guild(ctx.guild):
             guild_id = ctx.guild.id
+            if not server_config.is_feature_enabled(guild_id, "metrics"):
+                return
             channel = getattr(ctx, "channel", None)
             if server_config.is_feature_ignored(guild_id, channel, "metrics"):
                 return
@@ -521,6 +525,8 @@ class Metrics(GuildCog):
         message = reaction.message
         if not user.bot and in_configured_guild(message.guild):
             guild_id = message.guild.id
+            if not server_config.is_feature_enabled(guild_id, "metrics"):
+                return
             channel = getattr(message, "channel", None)
             if server_config.is_feature_ignored(guild_id, channel, "metrics"):
                 return

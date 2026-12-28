@@ -36,7 +36,7 @@ def test_migrations_register_startup_spec_and_preserve_legacy_tables(tmp_path):
         path, server_config.SERVER_CONFIG_MIGRATIONS, db_name="server_config.db"
     )
     assert status.up_to_date
-    assert [record.version for record in status.applied] == [1, 2, 3, 4]
+    assert [record.version for record in status.applied] == [1, 2, 3, 4, 5]
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute("SELECT body FROM legacy_notes WHERE id = 1").fetchone() == (
             "keep me",
@@ -47,7 +47,14 @@ def test_migrations_register_startup_spec_and_preserve_legacy_tables(tmp_path):
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
-        assert {"ignore_rules", "user_optouts", "retention_settings", "guild_settings"} <= tables
+        assert {
+            "ignore_rules",
+            "user_optouts",
+            "retention_settings",
+            "guild_settings",
+            "guild_config",
+            "config_state",
+        } <= tables
 
     specs = {spec.name: spec for spec in db.startup_database_specs()}
     assert "server_config.db" in specs
