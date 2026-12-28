@@ -51,6 +51,7 @@ for _name, _value in {
     "LLM_MAX_CONCURRENCY": "2",
     "TTS_PROVIDER": "kokoro",
     "TTS_VOICE": "am_adam",
+    "MODEL_TOOL_SELECTION": "0",
 }.items():
     os.environ.setdefault(_name, _value)
 
@@ -106,6 +107,9 @@ def _install_stubs() -> None:
     }
     # Never warm a real TTS provider: the local stub synthesizer replaces it.
     worker.start_tts_readiness = lambda *_args, **_kwargs: None
+    # Keep all model/tool calls on the deterministic stub even if a local
+    # LM Studio server is running on the host.
+    worker.model_tool_selection_enabled = lambda: False
 
 
 async def main() -> int:
