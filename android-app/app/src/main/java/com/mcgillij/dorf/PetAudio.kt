@@ -7,16 +7,14 @@ import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
-import android.media.MediaPlayer
-import android.media.PlaybackParams
 import android.os.Build
 import java.io.File
-import java.io.FileInputStream
 
 /**
- * Small framework-only speech player with pause/resume, seek, speed and audio
- * focus/noisy handling. The caller owns cache eviction; media errors still
- * remove a corrupt cached WAV once.
+ * Speech playback controller with pause/resume, seek, speed, audio focus and
+ * noisy-headphone handling. The playback engine is isolated (Media3 ExoPlayer
+ * at runtime, framework MediaPlayer as fallback/tests), while cache eviction
+ * remains owned by the caller.
  */
 internal class PetAudio(
     context: Context,
@@ -34,19 +32,22 @@ internal class PetAudio(
         .setOnAudioFocusChangeListener { change -> handleFocusChange(change) }
         .build()
     private var ownsFocus = false
-    private var player: MediaPlayer? = null
+    private var engine: PlaybackEngine? = null
+    private var session: PlaybackSession? = null
+    private var activeFlag = false
     private var paused = false
     private var pausedByFocus = false
     private var noisyRegistered = false
+    private var title: String? = null
     var speed: Float = 1.0f
         private set
-    val active: Boolean get() = player != null
-    val isPaused: Boolean get() = player != null && paused
-    val isPlaying: Boolean get() = player != null && !paused
+    val active: Boolean get() = activeFlag
+    val isPaused: Boolean get() = activeFlag && paused
+    val isPlaying: Boolean get() = activeFlag && !paused
     val durationMs: Int
-        get() = runCatching { player?.duration ?: 0 }.getOrDefault(0).coerceAtLeast(0)
+        get() = engine?.durationMs?.coerceAtLeast(0) ?: 0
     val positionMs: Int
-        get() = runCatching { player?.currentPosition ?: 0 }.getOrDefault(0).coerceAtLeast(0)
+        get() = engine?.positionMs?.coerceAtLeast(0) ?: 0
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -54,10 +55,28 @@ internal class PetAudio(
         }
     }
 
+    private val playbackControls = object : PlaybackSession.Controls {
+        override fun togglePlayback() { this@PetAudio.toggle() }
+        override fun stopPlayback() { this@PetAudio.stop() }
+        override fun seekTo(positionMs: Int) { this@PetAudio.seekTo(positionMs) }
+    }
+
     /** Rebind callbacks after a configuration change reuses this controller. */
     fun setCallbacks(onChange: () -> Unit, onError: () -> Unit) {
         this.onChange = onChange
         this.onError = onError
+        session?.let { current ->
+            if (!activeFlag) current.cancel()
+        }
+    }
+
+    fun setTitle(value: String?) {
+        title = value
+        session?.setTitle(value)
+    }
+
+    fun refreshSession() {
+        updateSession()
     }
 
     fun play(file: File) {
@@ -67,38 +86,41 @@ internal class PetAudio(
             return
         }
         ownsFocus = true
-        val voice = MediaPlayer()
-        player = voice
+        activeFlag = true
         paused = false
         pausedByFocus = false
+        val playback = PlaybackEngines.create(appContext, attributes)
+        engine = playback
+        val playbackSession = PlaybackSession(appContext, playbackControls).also {
+            session = it
+            it.setTitle(title)
+            it.start()
+        }
         try {
-            voice.setAudioAttributes(attributes)
-            FileInputStream(file).use { voice.setDataSource(it.fd) }
-            voice.setOnPreparedListener {
-                if (player === voice) {
-                    if (speed != 1.0f) applySpeed(voice)
-                    voice.start()
-                    paused = false
-                    onChange()
-                }
-            }
-            voice.setOnCompletionListener {
-                if (player === voice) {
-                    stop()
-                }
-            }
-            voice.setOnErrorListener { _, _, extra ->
-                if (player === voice) {
-                    stop()
-                    if (extra == MediaPlayer.MEDIA_ERROR_MALFORMED || extra == MediaPlayer.MEDIA_ERROR_UNSUPPORTED ||
-                        extra == MediaPlayer.MEDIA_ERROR_IO
-                    ) file.delete()
-                    onError()
-                }
-                true
-            }
-            voice.prepareAsync()
+            playback.prepare(
+                file = file,
+                speed = speed,
+                onPrepared = {
+                    if (engine === playback) {
+                        paused = false
+                        updateSession()
+                        onChange()
+                    }
+                },
+                onCompletion = {
+                    if (engine === playback) stop()
+                },
+                onError = { deleteFile ->
+                    if (engine === playback) {
+                        stop()
+                        if (deleteFile) file.delete()
+                        onError()
+                    }
+                },
+            )
             registerNoisyReceiver()
+            updateSession()
+            playbackSession.setTitle(title)
             onChange()
         } catch (error: Exception) {
             stop()
@@ -112,29 +134,28 @@ internal class PetAudio(
     }
 
     fun pause() {
-        val voice = player ?: return
-        if (paused) return
-        runCatching { voice.pause() }
+        if (!activeFlag || paused) return
+        engine?.pause()
         paused = true
+        updateSession()
         onChange()
     }
 
     fun resume() {
-        val voice = player ?: return
-        if (!paused) return
+        if (!activeFlag || !paused) return
         pausedByFocus = false
-        runCatching {
-            applySpeed(voice)
-            voice.start()
-        }
+        engine?.applySpeed(speed)
+        engine?.resume()
         paused = false
+        updateSession()
         onChange()
     }
 
     fun seekTo(positionMillis: Int) {
-        val voice = player ?: return
+        if (!activeFlag) return
         val target = positionMillis.coerceIn(0, durationMs.coerceAtLeast(0))
-        runCatching { voice.seekTo(target) }
+        engine?.seekTo(target)
+        updateSession()
         onChange()
     }
 
@@ -142,16 +163,13 @@ internal class PetAudio(
         val bounded = value.coerceIn(0.5f, 3.0f)
         if (bounded == speed) return
         speed = bounded
-        val voice = player
-        if (voice != null && !paused) applySpeed(voice)
+        if (activeFlag && !paused) engine?.applySpeed(speed)
+        updateSession()
         onChange()
     }
 
-    private fun applySpeed(voice: MediaPlayer) {
-        runCatching {
-            val params = PlaybackParams().setSpeed(speed).setPitch(1.0f)
-            voice.playbackParams = params
-        }
+    private fun updateSession() {
+        session?.update(paused, durationMs, positionMs, speed)
     }
 
     private fun handleFocusChange(change: Int) {
@@ -159,10 +177,11 @@ internal class PetAudio(
             change == AudioManager.AUDIOFOCUS_LOSS -> stop()
             change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ||
                 change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                if (player != null && !paused) {
-                    runCatching { player?.pause() }
+                if (activeFlag && !paused) {
+                    engine?.pause()
                     paused = true
                     pausedByFocus = true
+                    updateSession()
                     onChange()
                 }
             }
@@ -198,13 +217,17 @@ internal class PetAudio(
     }
 
     fun stop() {
-        player?.release()
-        player = null
+        val playback = engine
+        engine = null
+        activeFlag = false
         paused = false
         pausedByFocus = false
+        playback?.release()
         unregisterNoisyReceiver()
         if (ownsFocus) manager.abandonAudioFocusRequest(focus)
         ownsFocus = false
+        session?.cancel()
+        session = null
         onChange()
     }
 

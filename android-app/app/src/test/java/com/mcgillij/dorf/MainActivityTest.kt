@@ -22,6 +22,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.junit.Assert.assertEquals
@@ -1082,6 +1083,347 @@ class MainActivityTest {
                 }
                 val paths = List(3) { api.takeRequest(1, TimeUnit.SECONDS)!!.path }
                 assertEquals("/api/requests/ack", paths[2])
+            }
+        }
+    }
+
+    @Test
+    fun `attached image uploads once and result media renders then handles 404`() {
+        MockWebServer().use { api ->
+            val endpoint = Server(api.url("/").toString().trimEnd('/'))
+            val context: Context = RuntimeEnvironment.getApplication()
+            val store = PetStore(context, defaultUrl = "")
+            assertTrue(store.saveServer(endpoint))
+            store.saveCapabilities(endpoint.url, ServerCapabilities.FALLBACK)
+            store.muted = true
+            val attachmentFile = AttachmentProcessor.attachmentFile(context, endpoint.url, "local-a")
+            attachmentFile.parentFile?.mkdirs()
+            attachmentFile.writeBytes("jpegbytes".toByteArray())
+            val draft = PendingAttachment(
+                localId = "local-a", fileName = "photo.jpg", mime = "image/jpeg",
+                bytes = 9, width = 10, height = 10, path = attachmentFile.absolutePath,
+            )
+            assertTrue(store.saveDraftAttachments(listOf(draft)))
+            api.enqueue(MockResponse().setBody("""{"attachment_id":"att-1","media_id":"media-1","kind":"image","mime":"image/jpeg","bytes":9,"width":10,"height":10,"expires_at":${System.currentTimeMillis() / 1000 + 3600},"url":"/api/media/media-1"}"""))
+            api.enqueue(MockResponse().setBody("""{"unique_id":"ack-att"}"""))
+            api.enqueue(MockResponse().setBody("""{"response":"Image answer","media":[{"id":"media-out","url":"/api/media/media-out","kind":"image","mime":"image/png","bytes":4,"width":2,"height":2}]}"""))
+            api.enqueue(MockResponse().setResponseCode(404).setBody("""{"detail":"Not found"}"""))
+            Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+                val activity = controller.setup().get()
+                ReflectionHelpers.setField(activity, "server", endpoint)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.attachment_strip).visibility)
+                assertEquals(1, activity.findViewById<LinearLayout>(R.id.attachments).childCount)
+                activity.findViewById<EditText>(R.id.prompt).setText("Describe this")
+                activity.findViewById<Button>(R.id.send).performClick()
+                awaitUi {
+                    api.requestCount >= 4 && store.answer()?.id == "ack-att" &&
+                        activity.findViewById<TextView>(R.id.answer).text.toString() == "Image answer" &&
+                        activity.findViewById<LinearLayout>(R.id.answer_media).childCount == 1
+                }
+                val mediaView = activity.findViewById<LinearLayout>(R.id.answer_media).getChildAt(0) as ImageView
+                awaitUi { mediaView.contentDescription?.toString() == activity.getString(R.string.media_unavailable) }
+                val requests = List(4) { api.takeRequest(1, TimeUnit.SECONDS)!! }
+                assertEquals(
+                    listOf("/api/attachments", "/api/process_query", "/api/fetch_response", "/api/media/media-out"),
+                    requests.map { it.path },
+                )
+                assertEquals("image/jpeg", requests[0].getHeader("Content-Type"))
+                assertEquals("photo.jpg", requests[0].getHeader("X-File-Name"))
+                assertEquals("jpegbytes", requests[0].body.readUtf8())
+                val body = org.json.JSONObject(requests[1].body.readUtf8())
+                assertEquals("Describe this", body.getString("query"))
+                assertEquals("att-1", body.getJSONArray("attachments").getString(0))
+                assertEquals(1, store.answer()?.media?.size)
+                assertEquals("media-out", store.answer()?.media?.first()?.id)
+                assertEquals(1, store.answer()?.promptAttachmentCount)
+                assertTrue(store.outbox().isEmpty())
+                assertTrue(store.draftAttachments().isEmpty())
+                assertEquals(View.GONE, activity.findViewById<View>(R.id.attachment_strip).visibility)
+            }
+        }
+    }
+
+    @Test
+    fun `attachment chips can be previewed removed and camera requests permission`() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val store = PetStore(context, defaultUrl = "")
+        val endpoint = Server.fromInput("https://attach-ui.example")
+        assertTrue(store.saveServer(endpoint))
+        store.saveCapabilities(endpoint.url, ServerCapabilities.FALLBACK)
+        val file = AttachmentProcessor.attachmentFile(context, endpoint.url, "local-b")
+        file.parentFile?.mkdirs()
+        file.writeBytes("image".toByteArray())
+        val item = PendingAttachment(
+            localId = "local-b", fileName = "shot.jpg", bytes = 5, width = 2, height = 2,
+            path = file.absolutePath,
+        )
+        assertTrue(store.saveDraftAttachments(listOf(item)))
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            shadowOf(Looper.getMainLooper()).idle()
+            val chip = activity.findViewById<LinearLayout>(R.id.attachments).getChildAt(0) as ViewGroup
+            (chip.getChildAt(0) as ImageView).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val preview = ShadowAlertDialog.getLatestAlertDialog()
+            assertTrue(preview.isShowing)
+            preview.dismiss()
+            (chip.getChildAt(2) as Button).performClick()
+            assertTrue(store.draftAttachments().isEmpty())
+            assertTrue(activity.findViewById<View>(R.id.attachment_strip).visibility == View.GONE)
+            activity.findViewById<Button>(R.id.attach_image).performClick()
+            val picked = shadowOf(activity).nextStartedActivityForResult
+            assertNotNull(picked)
+            assertTrue(picked.intent.action == Intent.ACTION_OPEN_DOCUMENT || picked.intent.action == Intent.ACTION_GET_CONTENT)
+            activity.findViewById<Button>(R.id.camera_image).performClick()
+            val permission = shadowOf(activity).lastRequestedPermission
+            assertNotNull(permission)
+            assertTrue(permission.requestedPermissions.contains(android.Manifest.permission.CAMERA))
+        }
+    }
+
+    @Test
+    fun `conversation threads use per thread sessions render a timeline and follow up`() {
+        MockWebServer().use { api ->
+            val endpoint = Server(api.url("/").toString().trimEnd('/'))
+            val context: Context = RuntimeEnvironment.getApplication()
+            val store = PetStore(context, defaultUrl = "")
+            assertTrue(store.saveServer(endpoint))
+            store.saveCapabilities(endpoint.url, ServerCapabilities.FALLBACK)
+            store.muted = true
+            val mainId = store.activeThreadId()
+            val mainSession = store.memorySessionId()
+            api.enqueue(MockResponse().setBody("""{"unique_id":"t-new"}"""))
+            api.enqueue(MockResponse().setBody("""{"response":"Answer in new thread"}"""))
+            api.enqueue(MockResponse().setBody("""{"unique_id":"t-main"}"""))
+            api.enqueue(MockResponse().setBody("""{"response":"Answer in main thread"}"""))
+            Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+                val activity = controller.setup().get()
+                ReflectionHelpers.setField(activity, "server", endpoint)
+                shadowOf(Looper.getMainLooper()).idle()
+                activity.findViewById<Button>(R.id.thread_new).performClick()
+                assertEquals(2, store.threads().size)
+                val newId = store.activeThreadId()
+                val newSession = store.memorySessionId()
+                assertTrue(newId != mainId && newSession != mainSession)
+                activity.findViewById<EditText>(R.id.prompt).setText("New thread question")
+                activity.findViewById<Button>(R.id.send).performClick()
+                awaitUi { store.answer()?.id == "t-new" && store.answer()?.text == "Answer in new thread" }
+                val first = api.takeRequest(1, TimeUnit.SECONDS)!!
+                assertEquals(newSession, org.json.JSONObject(first.body.readUtf8()).getString("session_id"))
+                val firstAnswerRequest = api.takeRequest(1, TimeUnit.SECONDS)!!
+                assertEquals("/api/fetch_response", firstAnswerRequest.path)
+                assertTrue(activity.findViewById<LinearLayout>(R.id.thread_timeline).childCount > 0)
+                assertTrue(store.messagesForThread(newId).any { it.text == "Answer in new thread" })
+
+                // Switch back to the original thread from the conversation list.
+                activity.findViewById<Button>(R.id.thread_title).performClick()
+                shadowOf(Looper.getMainLooper()).idle()
+                val picker = ShadowAlertDialog.getLatestAlertDialog()
+                val threads = store.threads()
+                val mainIndex = threads.indexOfFirst { it.id == mainId }
+                picker.listView.performItemClick(null, mainIndex, mainIndex.toLong())
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(mainId, store.activeThreadId())
+                assertEquals(mainSession, store.memorySessionId())
+                activity.findViewById<EditText>(R.id.prompt).setText("Main thread question")
+                activity.findViewById<Button>(R.id.send).performClick()
+                awaitUi { store.answer()?.id == "t-main" }
+                val second = api.takeRequest(1, TimeUnit.SECONDS)!!
+                assertEquals("/api/process_query", second.path)
+                assertEquals(mainSession, org.json.JSONObject(second.body.readUtf8()).getString("session_id"))
+                assertEquals("/api/fetch_response", api.takeRequest(1, TimeUnit.SECONDS)!!.path)
+
+                // Follow up on an older turn from the new thread.
+                activity.findViewById<Button>(R.id.thread_title).performClick()
+                shadowOf(Looper.getMainLooper()).idle()
+                val again = ShadowAlertDialog.getLatestAlertDialog()
+                val newIndex = store.threads().indexOfFirst { it.id == newId }
+                again.listView.performItemClick(null, newIndex, newIndex.toLong())
+                shadowOf(Looper.getMainLooper()).idle()
+                val timeline = activity.findViewById<LinearLayout>(R.id.thread_timeline)
+                val follow = findButton(timeline, activity.getString(R.string.follow_up))
+                assertNotNull(follow)
+                follow!!.performClick()
+                assertEquals("Answer in new thread", store.reference?.answer)
+            }
+        }
+    }
+
+    @Test
+    fun `recovered pending request switches to its bound thread`() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val store = PetStore(context, defaultUrl = "")
+        val endpoint = Server.fromInput("https://pending-thread.example")
+        assertTrue(store.saveServer(endpoint))
+        store.saveCapabilities(endpoint.url, ServerCapabilities.FALLBACK)
+        val thread = store.createThread("Bound thread")
+        store.switchThread(store.threads().first().id)
+        val request = PendingRequest(
+            "Queued", "bound-key", System.currentTimeMillis(), serverUrl = endpoint.url,
+            resume = false, retryable = true, threadId = thread.id, sessionId = thread.sessionId,
+        )
+        assertTrue(store.savePending(request))
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(thread.id, store.activeThreadId())
+            assertEquals(thread.id, ReflectionHelpers.getField<PendingRequest>(activity, "pending")?.threadId)
+        }
+    }
+
+    @Test
+    fun `outbox panel lists queued prompts and supports resume remove and retry`() {
+        MockWebServer().use { api ->
+            val endpoint = Server(api.url("/").toString().trimEnd('/'))
+            val context: Context = RuntimeEnvironment.getApplication()
+            val store = PetStore(context, defaultUrl = "")
+            assertTrue(store.saveServer(endpoint))
+            store.saveCapabilities(endpoint.url, ServerCapabilities.FALLBACK)
+            store.muted = true
+            val now = System.currentTimeMillis()
+            val first = PendingRequest(
+                "First queued", "queue-1", now, id = "qid-1",
+                resume = false, retryable = true, serverUrl = endpoint.url,
+            )
+            val second = PendingRequest(
+                "Second queued", "queue-2", now + 1, resume = false, retryable = true,
+                serverUrl = endpoint.url,
+            )
+            assertTrue(store.savePending(first))
+            assertTrue(store.enqueuePending(second))
+            Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+                val activity = controller.setup().get()
+                ReflectionHelpers.setField(activity, "server", endpoint)
+                shadowOf(Looper.getMainLooper()).idle()
+                val section = activity.findViewById<View>(R.id.outbox_section)
+                assertEquals(View.VISIBLE, section.visibility)
+                assertTrue(activity.findViewById<TextView>(R.id.outbox_count).text.toString().contains("2"))
+                val items = activity.findViewById<LinearLayout>(R.id.outbox_items)
+                assertEquals(2, items.childCount)
+                val secondRow = items.getChildAt(1) as ViewGroup
+                val secondActions = secondRow.getChildAt(2) as ViewGroup
+                val resume = findButtonWithText(secondActions, activity.getString(R.string.outbox_resume))
+                assertNotNull(resume)
+                resume!!.performClick()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertTrue(store.outbox()[1].resume)
+                assertEquals(0, api.requestCount)
+                val refreshed = activity.findViewById<LinearLayout>(R.id.outbox_items)
+                val pausedSecondActions = (refreshed.getChildAt(1) as ViewGroup).getChildAt(2) as ViewGroup
+                val pause = findButtonWithText(pausedSecondActions, activity.getString(R.string.outbox_pause))
+                assertNotNull(pause)
+                pause!!.performClick()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertFalse(store.outbox()[1].resume)
+
+                val firstRow = (activity.findViewById<LinearLayout>(R.id.outbox_items)).getChildAt(0) as ViewGroup
+                val firstActions = firstRow.getChildAt(2) as ViewGroup
+                val remove = findButtonWithText(firstActions, activity.getString(R.string.outbox_remove))
+                assertNotNull(remove)
+                remove!!.performClick()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(listOf("queue-2"), store.outbox().map { it.key })
+                assertTrue(activity.findViewById<TextView>(R.id.outbox_count).text.toString().contains("1"))
+
+                api.enqueue(MockResponse().setBody("""{"unique_id":"retry-id"}"""))
+                api.enqueue(MockResponse().setBody("""{"response":"Retried answer"}"""))
+                val row = activity.findViewById<LinearLayout>(R.id.outbox_items).getChildAt(0) as ViewGroup
+                val actions = row.getChildAt(2) as ViewGroup
+                val retry = findButtonWithText(actions, activity.getString(R.string.outbox_retry))
+                assertNotNull(retry)
+                retry!!.performClick()
+                awaitUi {
+                    store.answer()?.text == "Retried answer" &&
+                        activity.findViewById<View>(R.id.outbox_section).visibility == View.GONE
+                }
+                val request = api.takeRequest(1, TimeUnit.SECONDS)!!
+                assertEquals("Second queued", org.json.JSONObject(request.body.readUtf8()).getString("query"))
+                assertTrue(store.outbox().isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun `connection scan qr launches scanner and prefills a validated server`() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val store = PetStore(context, defaultUrl = "")
+        store.saveServer(Server.fromInput("https://existing.example"))
+        store.saveCapabilities(store.serverUrl, ServerCapabilities.FALLBACK)
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            shadowOf(Looper.getMainLooper()).idle()
+            activity.findViewById<Button>(R.id.settings).performClick()
+            val dialog = ShadowAlertDialog.getLatestAlertDialog()
+            dialog.findViewById<Button>(R.id.scan_qr).performClick()
+            val started = shadowOf(activity).nextStartedActivityForResult
+            assertNotNull(started)
+            assertEquals(QrScannerActivity::class.java.name, started.intent.component?.className)
+            activity.handleScannedServer(null, "  <https://scan.example/dorf/>  ")
+            assertEquals("https://scan.example/dorf", dialog.findViewById<EditText>(R.id.url).text.toString())
+            assertTrue(
+                dialog.findViewById<TextView>(R.id.url_preview).text.toString()
+                    .contains("https://scan.example/dorf")
+            )
+            activity.handleScannedServer(null, "http://insecure.example")
+            assertEquals("https://scan.example/dorf", dialog.findViewById<EditText>(R.id.url).text.toString())
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            assertTrue(store.savedServers().contains("https://scan.example/dorf"))
+        }
+    }
+
+    private fun findButton(root: ViewGroup, text: String): Button? {
+        for (i in 0 until root.childCount) {
+            val child = root.getChildAt(i)
+            if (child is Button && child.text.toString() == text && child.visibility == View.VISIBLE) return child
+            if (child is ViewGroup) findButton(child, text)?.let { return it }
+        }
+        return null
+    }
+
+    private fun findButtonWithText(root: ViewGroup, text: String): Button? = findButton(root, text)
+
+    @Test
+    fun `retrying after submission failure reuses the uploaded attachment id`() {
+        MockWebServer().use { api ->
+            val endpoint = Server(api.url("/").toString().trimEnd('/'))
+            val context: Context = RuntimeEnvironment.getApplication()
+            val store = PetStore(context, defaultUrl = "")
+            assertTrue(store.saveServer(endpoint))
+            store.saveCapabilities(endpoint.url, ServerCapabilities.FALLBACK)
+            store.muted = true
+            val attachmentFile = AttachmentProcessor.attachmentFile(context, endpoint.url, "local-retry")
+            attachmentFile.parentFile?.mkdirs()
+            attachmentFile.writeBytes("jpegbytes".toByteArray())
+            val draft = PendingAttachment(
+                localId = "local-retry", fileName = "retry.jpg", mime = "image/jpeg",
+                bytes = 9, width = 10, height = 10, path = attachmentFile.absolutePath,
+            )
+            assertTrue(store.saveDraftAttachments(listOf(draft)))
+            api.enqueue(MockResponse().setBody("""{"attachment_id":"att-retry","media_id":"media-retry","kind":"image","mime":"image/jpeg","bytes":9,"width":10,"height":10,"expires_at":${System.currentTimeMillis() / 1000 + 3600},"url":"/api/media/media-retry"}"""))
+            api.enqueue(MockResponse().setResponseCode(503).setBody("""{"detail":"Queue full","code":"queue_full"}"""))
+            api.enqueue(MockResponse().setBody("""{"unique_id":"ack-retry"}"""))
+            api.enqueue(MockResponse().setBody("""{"response":"Recovered after upload"}"""))
+            Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+                val activity = controller.setup().get()
+                ReflectionHelpers.setField(activity, "server", endpoint)
+                shadowOf(Looper.getMainLooper()).idle()
+                activity.findViewById<EditText>(R.id.prompt).setText("Retry this image")
+                activity.findViewById<Button>(R.id.send).performClick()
+                awaitUi { store.pending()?.canRetry == true && store.pending()?.attachmentIds == listOf("att-retry") }
+                assertEquals(2, api.requestCount)
+                assertEquals("att-retry", store.draftAttachments().first().remoteId)
+                activity.findViewById<Button>(R.id.send).performClick()
+                awaitUi { store.answer()?.text == "Recovered after upload" }
+                val requests = List(4) { api.takeRequest(1, TimeUnit.SECONDS)!! }
+                assertEquals(
+                    listOf("/api/attachments", "/api/process_query", "/api/process_query", "/api/fetch_response"),
+                    requests.map { it.path },
+                )
+                for (index in listOf(1, 2)) {
+                    val body = org.json.JSONObject(requests[index].body.readUtf8())
+                    assertEquals("att-retry", body.getJSONArray("attachments").getString(0))
+                }
             }
         }
     }

@@ -18,8 +18,10 @@ import java.util.concurrent.Executors
 internal object ReplyNotifier {
     const val CHANNEL_REPLY = "reply_ready"
     const val CHANNEL_WAITING = "reply_waiting"
+    const val CHANNEL_PLAYBACK = "playback"
     const val NOTIFICATION_WAITING = 1001
     const val NOTIFICATION_REPLY = 1002
+    const val NOTIFICATION_PLAYBACK = 1003
 
     fun ensureChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -42,6 +44,18 @@ internal object ReplyNotifier {
                     NotificationManager.IMPORTANCE_LOW,
                 ).apply {
                     description = context.getString(R.string.notification_channel_waiting_description)
+                    setShowBadge(false)
+                }
+            )
+        }
+        if (manager.getNotificationChannel(CHANNEL_PLAYBACK) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_PLAYBACK,
+                    context.getString(R.string.notification_channel_playback),
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    description = context.getString(R.string.notification_channel_playback_description)
                     setShowBadge(false)
                 }
             )
@@ -133,8 +147,8 @@ internal object BackgroundReplyPoller {
     fun pollOnce(context: Context, serverUrl: String, requestKey: String, call: ApiCall): BackgroundPollResult {
         val store = PetStore(context)
         if (store.serverUrl != serverUrl) return BackgroundPollResult.NoPending
-        val request = store.pending() ?: return BackgroundPollResult.NoPending
-        if (request.key != requestKey || !request.resume || request.id == null || request.expiresNow()) {
+        val request = store.pendingByKey(requestKey) ?: return BackgroundPollResult.NoPending
+        if (!request.resume || request.id == null || request.expiresNow()) {
             return BackgroundPollResult.NoPending
         }
         val server = runCatching { store.server() }.getOrNull() ?: Server(serverUrl)
@@ -159,11 +173,25 @@ internal object BackgroundReplyPoller {
             if (failure != null && !failure.retryable) return BackgroundPollResult.Finished
             return BackgroundPollResult.Waiting
         }
-        val reply = answer.copy(prompt = request.prompt, savedAt = System.currentTimeMillis())
+        val reply = answer.copy(
+            prompt = request.prompt,
+            savedAt = System.currentTimeMillis(),
+            threadId = request.threadId?.takeUnless { it == "main" },
+            promptAttachmentCount = request.attachments.size,
+        )
         return if (store.saveAnswer(reply, request)) {
             BackgroundPollResult.Ready(reply)
         } else {
             BackgroundPollResult.Finished
+        }
+    }
+
+    /** First accepted request in the outbox that can still be polled in the background. */
+    fun nextResumable(context: Context, serverUrl: String): PendingRequest? {
+        val store = PetStore(context)
+        if (store.serverUrl != serverUrl) return null
+        return store.outbox().firstOrNull { request ->
+            request.resume && request.id != null && !request.expiresNow() && request.serverUrl == serverUrl
         }
     }
 }
@@ -210,14 +238,19 @@ class ReplyMonitorService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun pollLoop(serverUrl: String, key: String, activeCall: ApiCall, activeGeneration: Int) {
+    private fun pollLoop(serverUrl: String, initialKey: String, activeCall: ApiCall, activeGeneration: Int) {
+        var key = initialKey
         var delayMs = 1_500L
         try {
             while (!destroyed && !activeCall.cancelled) {
                 when (val result = BackgroundReplyPoller.pollOnce(this, serverUrl, key, activeCall)) {
                     is BackgroundPollResult.Ready -> {
                         ReplyNotifier.notifyReply(this, result.answer, serverUrl)
-                        break
+                        val next = BackgroundReplyPoller.nextResumable(this, serverUrl)
+                        if (next == null || next.key == key) break
+                        key = next.key
+                        delayMs = 1_500L
+                        updateWaitingNotification(next.prompt, PetStore(this).outbox().size)
                     }
                     BackgroundPollResult.NoPending, BackgroundPollResult.Finished -> break
                     BackgroundPollResult.Waiting -> {
@@ -230,6 +263,23 @@ class ReplyMonitorService : Service() {
             // Service is stopping.
         } finally {
             main.post { if (activeGeneration == generation) finish() }
+        }
+    }
+
+    private fun updateWaitingNotification(prompt: String, queued: Int) {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val text = if (queued > 1) getString(R.string.notification_waiting_queue, queued, prompt.trim()) else prompt.trim()
+        val notification = ReplyNotifier.waitingNotification(this, text)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(
+                    ReplyNotifier.NOTIFICATION_WAITING, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(ReplyNotifier.NOTIFICATION_WAITING, notification)
+            }
+            manager.notify(ReplyNotifier.NOTIFICATION_WAITING, notification)
         }
     }
 

@@ -35,6 +35,32 @@ internal object PinCatalog {
     }
 }
 
+internal data class ConversationThread(
+    val id: String,
+    val title: String,
+    val sessionId: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+) {
+    fun json(): JSONObject = JSONObject()
+        .put("id", id).put("title", title).put("session_id", sessionId)
+        .put("created_at", createdAt).put("updated_at", updatedAt)
+
+    companion object {
+        fun read(value: JSONObject?): ConversationThread? {
+            value ?: return null
+            val id = value.optString("id").takeIf { it.matches(DorfApi.LOCAL_ID) } ?: return null
+            val session = value.optString("session_id").takeIf { it.matches(DorfApi.SESSION_ID) } ?: return null
+            val title = value.optString("title").trim().ifBlank { "New conversation" }.take(80)
+            val created = value.optLong("created_at", 0L).coerceAtLeast(0L)
+            return ConversationThread(
+                id = id, title = title, sessionId = session,
+                createdAt = created, updatedAt = maxOf(created, value.optLong("updated_at", created)),
+            )
+        }
+    }
+}
+
 internal class PetStore(
     context: Context,
     defaultUrl: String = context.getString(R.string.default_server_url),
@@ -52,7 +78,11 @@ internal class PetStore(
         private set
     private val draftKey get() = "draft:$serverUrl"
     private val pendingKey get() = "pending:$serverUrl"
+    private val outboxKey get() = "outbox:$serverUrl"
     private val memorySessionKey get() = "memory_session:$serverUrl"
+    private val threadsKey get() = "threads:$serverUrl"
+    private val activeThreadKey get() = "active_thread:$serverUrl"
+    private val draftAttachmentsKey get() = "attachments_draft:$serverUrl"
 
     init {
         // Only an explicitly saved connection identifies a legacy draft's owner.
@@ -115,7 +145,7 @@ internal class PetStore(
         return true
     }
 
-    /** Remove one saved server and its local data. Returns the remaining active URL. */
+    /** Remove one saved server and its local data. Returns whether the change was saved. */
     fun removeServer(url: String): Boolean = synchronized(lock) {
         val normalized = runCatching { Server.fromInput(url).url }.getOrDefault(url)
         val remaining = savedServers().filter { it != normalized }
@@ -136,6 +166,8 @@ internal class PetStore(
             for (file in appContext.cacheDir?.listFiles().orEmpty()) {
                 if (file.name.startsWith(prefix)) file.delete()
             }
+            MediaCache.mediaDir(appContext, normalized).deleteRecursively()
+            AttachmentProcessor.attachmentDir(appContext, normalized).deleteRecursively()
         }
         committed
     }
@@ -146,13 +178,182 @@ internal class PetStore(
             preferences.edit().putString("reply_context:$serverUrl", value?.json()?.toString()).apply()
         }
 
-    fun memorySessionId(): String = synchronized(lock) {
-        val stored = preferences.getString(memorySessionKey, null)
-        if (stored != null && stored.matches(DorfApi.SESSION_ID)) return@synchronized stored
-        val generated = UUID.randomUUID().toString().replace("-", "")
-        preferences.edit().putString(memorySessionKey, generated).commit()
-        generated
+    // ---------------------------------------------------------------------
+    // Conversation threads (per server, each with its own server session_id)
+    // ---------------------------------------------------------------------
+
+    private fun newSessionId(): String = UUID.randomUUID().toString().replace("-", "")
+
+    private fun defaultThreadTitle(): String = appContext.getString(R.string.thread_default_title)
+
+    private fun readThreads(url: String): List<ConversationThread> {
+        val raw = preferences.getString("threads:$url", null) ?: return emptyList()
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        return buildList {
+            for (i in 0 until array.length()) ConversationThread.read(array.optJSONObject(i))?.let(::add)
+        }.distinctBy { it.id }
     }
+
+    private fun ensureThreads(url: String): List<ConversationThread> {
+        val stored = readThreads(url)
+        if (stored.isNotEmpty()) return stored
+        val legacySession = preferences.getString("memory_session:$url", null)
+            ?.takeIf { it.matches(DorfApi.SESSION_ID) }
+        val session = legacySession ?: newSessionId()
+        val now = System.currentTimeMillis()
+        val default = ConversationThread(
+            id = DEFAULT_THREAD_ID, title = defaultThreadTitle(), sessionId = session,
+            createdAt = now, updatedAt = now,
+        )
+        preferences.edit()
+            .putString("threads:$url", JSONArray().put(default.json()).toString())
+            .putString("active_thread:$url", default.id)
+            .putString("memory_session:$url", session)
+            .commit()
+        return listOf(default)
+    }
+
+    private fun writeThreads(url: String, threads: List<ConversationThread>, activeId: String): Boolean {
+        val active = threads.firstOrNull { it.id == activeId } ?: threads.firstOrNull()
+            ?: return false
+        val array = JSONArray()
+        for (thread in threads) array.put(thread.json())
+        return preferences.edit()
+            .putString("threads:$url", array.toString())
+            .putString("active_thread:$url", active.id)
+            .putString("memory_session:$url", active.sessionId)
+            .commit()
+    }
+
+    fun threads(): List<ConversationThread> = synchronized(lock) {
+        ensureThreads(serverUrl)
+    }
+
+    private fun activeThreadIdFor(url: String): String {
+        val threads = ensureThreads(url)
+        val stored = preferences.getString("active_thread:$url", null)
+        return stored?.takeIf { id -> threads.any { it.id == id } } ?: threads.first().id
+    }
+
+    fun activeThreadId(): String = synchronized(lock) { activeThreadIdFor(serverUrl) }
+
+    fun activeThread(): ConversationThread = synchronized(lock) {
+        val threads = ensureThreads(serverUrl)
+        val id = activeThreadIdFor(serverUrl)
+        threads.firstOrNull { it.id == id } ?: threads.first()
+    }
+
+    fun createThread(title: String = ""): ConversationThread = synchronized(lock) {
+        val current = ensureThreads(serverUrl).toMutableList()
+        val now = System.currentTimeMillis()
+        var id = "t" + UUID.randomUUID().toString().replace("-", "").take(24)
+        while (current.any { it.id == id }) id = "t" + UUID.randomUUID().toString().replace("-", "").take(24)
+        val thread = ConversationThread(
+            id = id,
+            title = title.trim().ifEmpty { defaultThreadTitle() }.take(80),
+            sessionId = newSessionId(),
+            createdAt = now,
+            updatedAt = now,
+        )
+        current.add(thread)
+        writeThreads(serverUrl, current, thread.id)
+        thread
+    }
+
+    fun switchThread(id: String): Boolean = synchronized(lock) {
+        val threads = ensureThreads(serverUrl)
+        if (threads.none { it.id == id }) return false
+        writeThreads(serverUrl, threads, id)
+    }
+
+    fun renameThread(id: String, title: String): Boolean = synchronized(lock) {
+        val trimmed = title.trim().take(80)
+        if (trimmed.isEmpty()) return false
+        val threads = ensureThreads(serverUrl)
+        if (threads.none { it.id == id }) return false
+        val updated = threads.map { thread ->
+            if (thread.id == id) thread.copy(title = trimmed, updatedAt = System.currentTimeMillis()) else thread
+        }
+        writeThreads(serverUrl, updated, activeThreadIdFor(serverUrl))
+        true
+    }
+
+    fun deleteThread(id: String): Boolean = synchronized(lock) {
+        val threads = ensureThreads(serverUrl)
+        if (threads.none { it.id == id }) return false
+        var remaining = threads.filter { it.id != id }
+        if (remaining.isEmpty()) {
+            val now = System.currentTimeMillis()
+            remaining = listOf(
+                ConversationThread(
+                    id = DEFAULT_THREAD_ID, title = defaultThreadTitle(),
+                    sessionId = newSessionId(), createdAt = now, updatedAt = now,
+                )
+            )
+        }
+        val active = preferences.getString(activeThreadKey, null)
+            ?.takeIf { candidate -> remaining.any { it.id == candidate } }
+            ?: remaining.first().id
+        val remainingReplies = recentReplies().filter { !belongsToThread(it, id) }
+        val array = JSONArray()
+        for (thread in remaining) array.put(thread.json())
+        val committed = preferences.edit()
+            .putString(historyKey, encodeHistory(remainingReplies))
+            .putString(threadsKey, array.toString())
+            .putString(activeThreadKey, active)
+            .putString(memorySessionKey, remaining.first { it.id == active }.sessionId)
+            .commit()
+        if (committed) {
+            pruneAudioCache()
+            pruneMediaCache()
+        }
+        committed
+    }
+
+    private fun belongsToThread(reply: Answer, id: String): Boolean =
+        if (id == DEFAULT_THREAD_ID) reply.threadId == null || reply.threadId == id else reply.threadId == id
+
+    /** Chronological (oldest first) turns for one thread, used by the chat timeline. */
+    fun messagesForThread(threadId: String? = null): List<Answer> = synchronized(lock) {
+        val id = threadId ?: activeThreadIdFor(serverUrl)
+        recentReplies().filter { belongsToThread(it, id) }.reversed()
+    }
+
+    fun memorySessionId(): String = synchronized(lock) {
+        val threads = ensureThreads(serverUrl)
+        val id = activeThreadIdFor(serverUrl)
+        (threads.firstOrNull { it.id == id } ?: threads.first()).sessionId
+    }
+
+    // ---------------------------------------------------------------------
+    // Draft attachments (per server, bounded to the contract's maximum)
+    // ---------------------------------------------------------------------
+
+    private fun readDraftAttachments(url: String): List<PendingAttachment> {
+        val raw = preferences.getString("attachments_draft:$url", null) ?: return emptyList()
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        return PendingAttachment.readList(array)
+    }
+
+    fun draftAttachments(): List<PendingAttachment> = readDraftAttachments(serverUrl)
+
+    fun saveDraftAttachments(items: List<PendingAttachment>): Boolean = synchronized(lock) {
+        val array = JSONArray()
+        for (item in items.take(DorfApi.MAX_ATTACHMENTS)) array.put(item.json())
+        val committed = preferences.edit().putString(draftAttachmentsKey, array.toString()).commit()
+        if (committed) pruneAttachmentFiles()
+        committed
+    }
+
+    fun clearDraftAttachments(): Boolean = synchronized(lock) {
+        val committed = preferences.edit().remove(draftAttachmentsKey).commit()
+        if (committed) pruneAttachmentFiles()
+        committed
+    }
+
+    // ---------------------------------------------------------------------
+    // Pins
+    // ---------------------------------------------------------------------
 
     /** Canonical pin IDs, with localized labels presented separately. */
     fun pinnedIds(): List<String> {
@@ -177,34 +378,135 @@ internal class PetStore(
         preferences.edit().putString("pins:$serverUrl", JSONArray(ids).toString()).apply()
     }
 
-    fun pending(): PendingRequest? = runCatching {
-        val encoded = preferences.getString(pendingKey, null) ?: preferences.getString("pending", null)
-        encoded?.let(PendingRequest::decode)?.let { request ->
-            when (request.serverUrl) {
-                serverUrl -> request
-                null -> request.copy(resume = false)
-                else -> null
+    // ---------------------------------------------------------------------
+    // Outbox (bounded per-server queue with legacy single-pending migration)
+    // ---------------------------------------------------------------------
+
+    private fun decodePending(encoded: String?): PendingRequest? =
+        encoded?.let { runCatching { PendingRequest.decode(it) }.getOrNull() }
+
+    private fun readOutboxFor(url: String): List<PendingRequest> {
+        val encoded = preferences.getString("outbox:$url", null)
+        if (encoded != null) {
+            val array = runCatching { JSONArray(encoded) }.getOrNull() ?: return emptyList()
+            return buildList {
+                for (i in 0 until minOf(array.length(), OUTBOX_LIMIT)) {
+                    val item = array.optString(i)
+                    decodePending(item)?.let { request ->
+                        when (request.serverUrl) {
+                            url -> add(request)
+                            null -> add(request.copy(resume = false))
+                            else -> Unit
+                        }
+                    }
+                }
+            }.distinctBy { it.key }.take(OUTBOX_LIMIT)
+        }
+        // Migrate the legacy single pending slot lazily.
+        val legacy = decodePending(preferences.getString("pending:$url", null))
+        if (legacy != null) {
+            return when (legacy.serverUrl) {
+                url -> listOf(legacy)
+                null -> listOf(legacy.copy(resume = false))
+                else -> emptyList()
             }
         }
-    }.getOrNull()
+        val global = preferences.getString("pending", null)
+        if (global != null && url == serverUrl) {
+            val request = decodePending(global) ?: return emptyList()
+            return when (request.serverUrl) {
+                url -> listOf(request)
+                null -> listOf(request.copy(resume = false))
+                else -> emptyList()
+            }
+        }
+        return emptyList()
+    }
+
+    private fun putOutbox(editor: SharedPreferences.Editor, url: String, requests: List<PendingRequest>) {
+        val limited = requests.take(OUTBOX_LIMIT)
+        if (limited.isEmpty()) {
+            editor.remove("outbox:$url")
+        } else {
+            val array = JSONArray()
+            for (request in limited) array.put(request.encode())
+            editor.putString("outbox:$url", array.toString())
+        }
+        // Drop the legacy single-pending slots after migrating their work into the outbox.
+        editor.remove("pending:$url").remove("pending")
+    }
+
+    private fun commitOutbox(url: String, requests: List<PendingRequest>): Boolean = synchronized(lock) {
+        val editor = preferences.edit()
+        putOutbox(editor, url, requests)
+        editor.commit()
+    }
+
+    /** Ordered pending prompts for the current server. */
+    fun outbox(): List<PendingRequest> = synchronized(lock) { readOutboxFor(serverUrl) }
+
+    fun outboxCount(): Int = outbox().size
+
+    fun pending(): PendingRequest? = synchronized(lock) { readOutboxFor(serverUrl).firstOrNull() }
+
+    fun pendingByKey(key: String): PendingRequest? = synchronized(lock) {
+        readOutboxFor(serverUrl).firstOrNull { it.key == key }
+    }
 
     fun savePending(request: PendingRequest, replace: Boolean = true): Boolean = synchronized(lock) {
         if (request.serverUrl != serverUrl) return false
-        val current = pending()
-        if (!replace && current?.key != request.key) return false
-        val updated = if (current?.key == request.key && current.id != null) request.copy(id = current.id) else request
-        return preferences.edit().putString(pendingKey, updated.encode()).remove("pending").commit()
+        val current = readOutboxFor(serverUrl)
+        val index = current.indexOfFirst { it.key == request.key }
+        if (!replace && index < 0) return false
+        val existing = current.getOrNull(index)
+        val updated = if (existing?.id != null) request.copy(id = existing.id) else request
+        val next = when {
+            index >= 0 -> current.toMutableList().apply { set(index, updated) }
+            replace -> listOf(updated)
+            else -> return false
+        }
+        commitOutbox(serverUrl, next)
     }
 
+    /** Append a new prompt to the per-server outbox without discarding queued work. */
+    fun enqueuePending(request: PendingRequest): Boolean = synchronized(lock) {
+        if (request.serverUrl != serverUrl) return false
+        val current = readOutboxFor(serverUrl)
+        val index = current.indexOfFirst { it.key == request.key }
+        if (index >= 0) {
+            val existing = current[index]
+            val updated = if (existing.id != null) request.copy(id = existing.id) else request
+            return commitOutbox(serverUrl, current.toMutableList().apply { set(index, updated) })
+        }
+        if (current.size >= OUTBOX_LIMIT) return false
+        commitOutbox(serverUrl, current + request)
+    }
+
+    fun updatePending(request: PendingRequest): Boolean = savePending(request, replace = false)
+
     fun clearPending(request: PendingRequest? = null): Boolean = synchronized(lock) {
+        val current = readOutboxFor(serverUrl)
         val editor = preferences.edit()
-        if (request == null || pending()?.key == request.key) {
-            editor.remove(pendingKey).remove("pending")
-            if (request != null && draft == request.prompt && reference == request.reference) {
-                editor.remove(draftKey).remove("reply_context:$serverUrl")
+        if (request == null) {
+            putOutbox(editor, serverUrl, emptyList())
+        } else {
+            if (current.none { it.key == request.key }) return true
+            putOutbox(editor, serverUrl, current.filter { it.key != request.key })
+            if (draft == request.prompt && reference == request.reference) {
+                editor.remove(draftKey).remove("reply_context:$serverUrl").remove(draftAttachmentsKey)
             }
         }
-        editor.commit()
+        val committed = editor.commit()
+        if (committed) pruneAttachmentFiles()
+        committed
+    }
+
+    fun removePending(key: String): Boolean = synchronized(lock) {
+        val current = readOutboxFor(serverUrl)
+        if (current.none { it.key == key }) return false
+        val committed = commitOutbox(serverUrl, current.filter { it.key != key })
+        if (committed) pruneAttachmentFiles()
+        committed
     }
 
     fun capabilities(url: String = serverUrl): ServerCapabilities? =
@@ -213,6 +515,10 @@ internal class PetStore(
     fun saveCapabilities(url: String, capabilities: ServerCapabilities): Boolean = synchronized(lock) {
         preferences.edit().putString("capabilities:$url", capabilities.json().toString()).commit()
     }
+
+    // ---------------------------------------------------------------------
+    // Reply history
+    // ---------------------------------------------------------------------
 
     private val historyKey: String get() = "reply_history:$serverUrl"
 
@@ -252,6 +558,9 @@ internal class PetStore(
             entry.optBoolean("speech_on_demand"),
             parseLinks(entry.optJSONArray("links")),
             entry.optLong("saved_at", 0L),
+            MediaRef.readList(entry.optJSONArray("media")),
+            (entry.opt("thread_id") as? String)?.takeIf { it.matches(DorfApi.LOCAL_ID) },
+            entry.optInt("prompt_attachments", 0).coerceIn(0, DorfApi.MAX_ATTACHMENTS),
         )
     }
 
@@ -278,9 +587,15 @@ internal class PetStore(
     private fun answerJson(entry: Answer): JSONObject {
         val links = JSONArray()
         for (link in entry.links) links.put(link)
-        return JSONObject().put("id", entry.id).put("text", entry.text).put("prompt", entry.prompt)
+        val media = JSONArray()
+        for (item in entry.media) media.put(item.json())
+        val json = JSONObject().put("id", entry.id).put("text", entry.text).put("prompt", entry.prompt)
             .put("card", entry.card?.json()).put("speech_on_demand", entry.speechOnDemand)
             .put("links", links).put("saved_at", entry.savedAt)
+            .put("media", media)
+        entry.threadId?.let { json.put("thread_id", it) }
+        if (entry.promptAttachmentCount > 0) json.put("prompt_attachments", entry.promptAttachmentCount)
+        return json
     }
 
     private fun SharedPreferences.Editor.removeLegacyAnswer() =
@@ -290,30 +605,75 @@ internal class PetStore(
 
     fun saveAnswer(answer: Answer, request: PendingRequest? = null): Boolean = synchronized(lock) {
         if (request != null && request.serverUrl != serverUrl) return false
-        val recent = listOf(answer) + recentReplies().filter { it.id != answer.id }.take(HISTORY_LIMIT - 1)
+        val threads = ensureThreads(serverUrl).toMutableList()
+        val activeId = activeThreadIdFor(serverUrl)
+        val targetThreadId = request?.threadId?.takeIf { tid -> threads.any { it.id == tid } }
+            ?: answer.threadId?.takeIf { tid -> threads.any { it.id == tid } }
+            ?: activeId
+        val storedThreadId = targetThreadId.takeUnless { it == DEFAULT_THREAD_ID }
+        val entry = answer.copy(
+            threadId = storedThreadId,
+            promptAttachmentCount = maxOf(
+                answer.promptAttachmentCount,
+                request?.attachments?.size ?: 0,
+            ),
+        )
+        val updatedThreads = threads.map { thread ->
+            if (thread.id == targetThreadId) {
+                val now = System.currentTimeMillis()
+                val stamp = maxOf(now, entry.savedAt.takeIf { it > 0L } ?: now)
+                val currentTitle = thread.title.trim()
+                val newTitle = if (currentTitle.isEmpty() || currentTitle == defaultThreadTitle()) {
+                    entry.prompt?.trim()?.take(60)?.ifEmpty { null } ?: thread.title
+                } else {
+                    thread.title
+                }
+                thread.copy(title = newTitle.take(80), updatedAt = maxOf(thread.updatedAt, stamp))
+            } else {
+                thread
+            }
+        }
+        val recent = listOf(entry) + recentReplies().filter { it.id != entry.id }.take(HISTORY_LIMIT - 1)
         val editor = preferences.edit().putString(historyKey, encodeHistory(recent)).removeLegacyAnswer()
-        if (request != null && pending()?.key == request.key) {
-            editor.remove(pendingKey)
-            if (request.prompt == draft && request.reference == reference) {
-                editor.remove(draftKey).remove("reply_context:$serverUrl")
+        // Save threads inline with the history transaction.
+        val threadArray = JSONArray()
+        for (thread in updatedThreads) threadArray.put(thread.json())
+        editor.putString(threadsKey, threadArray.toString())
+        if (request != null) {
+            val outbox = readOutboxFor(serverUrl)
+            if (outbox.any { it.key == request.key }) {
+                putOutbox(editor, serverUrl, outbox.filter { it.key != request.key })
+                if (request.prompt == draft && request.reference == reference) {
+                    editor.remove(draftKey).remove("reply_context:$serverUrl").remove(draftAttachmentsKey)
+                }
             }
         }
         val committed = editor.commit()
-        if (committed) pruneAudioCache()
+        if (committed) {
+            pruneAudioCache()
+            pruneMediaCache()
+            pruneAttachmentFiles()
+        }
         committed
     }
 
     fun deleteReply(id: String): Boolean = synchronized(lock) {
         val remaining = recentReplies().filter { it.id != id }
         val committed = preferences.edit().putString(historyKey, encodeHistory(remaining)).commit()
-        if (committed) pruneAudioCache()
+        if (committed) {
+            pruneAudioCache()
+            pruneMediaCache()
+        }
         committed
     }
 
     fun clearHistory(): Boolean = synchronized(lock) {
         val committed = preferences.edit().remove(historyKey).remove("reply_context:$serverUrl")
-            .remove(memorySessionKey).removeLegacyAnswer().commit()
-        if (committed) pruneAudioCache()
+            .remove(memorySessionKey).remove(threadsKey).remove(activeThreadKey).removeLegacyAnswer().commit()
+        if (committed) {
+            pruneAudioCache()
+            pruneMediaCache()
+        }
         committed
     }
 
@@ -339,6 +699,23 @@ internal class PetStore(
             if (file.name !in active && file.delete()) removed++
         }
         return removed
+    }
+
+    private fun pruneMediaCache(): Int {
+        val active = recentReplies().flatMap { reply -> reply.media.map { it.id } }.toSet()
+        return MediaCache.prune(appContext, serverUrl, active)
+    }
+
+    private fun pruneAttachmentFiles(): Int {
+        val active = buildSet {
+            for (url in savedServers() + serverUrl) {
+                for (item in readDraftAttachments(url)) item.path?.let(::add)
+                for (request in readOutboxFor(url)) {
+                    for (item in request.attachments) item.path?.let(::add)
+                }
+            }
+        }
+        return AttachmentFiles.prune(appContext, active)
     }
 
     fun audioCacheFiles(): List<File> = appContext.cacheDir?.listFiles().orEmpty()
@@ -375,6 +752,10 @@ internal class PetStore(
         for (file in directory.listFiles().orEmpty()) {
             if (file.isFile && file.name.startsWith("speech-") && file.name.endsWith(".tmp") && file.delete()) removed++
         }
+        for (url in savedServers()) {
+            val ids = recentRepliesFor(url).flatMap { reply -> reply.media.map { it.id } }.toSet()
+            removed += MediaCache.prune(appContext, url, ids)
+        }
         return removed
     }
 
@@ -383,6 +764,8 @@ internal class PetStore(
         if (!cleared) return false
         serverUrl = initialDefaultUrl
         for (file in audioCacheFiles()) file.delete()
+        MediaCache.clearAll(appContext)
+        AttachmentFiles.clearAll(appContext)
         true
     }
 
@@ -392,6 +775,7 @@ internal class PetStore(
                 key.startsWith("reply_history:") -> key.removePrefix("reply_history:")
                 key.startsWith("draft:") -> key.removePrefix("draft:")
                 key.startsWith("pins:") -> key.removePrefix("pins:")
+                key.startsWith("threads:") -> key.removePrefix("threads:")
                 else -> null
             }
         }).filter { it.isNotBlank() }.distinct()
@@ -405,6 +789,15 @@ internal class PetStore(
             val pins = runCatching { JSONArray(preferences.getString("pins:$url", "[]")) }.getOrNull() ?: JSONArray()
             entry.put("pins", pins)
             entry.put("history", encodeHistoryArray(recentRepliesFor(url)))
+            val threads = readThreads(url)
+            if (threads.isNotEmpty()) {
+                val array = JSONArray()
+                for (thread in threads) array.put(thread.json())
+                entry.put("threads", array)
+                preferences.getString("active_thread:$url", null)?.let { active ->
+                    if (threads.any { it.id == active }) entry.put("active_thread", active)
+                }
+            }
             preferences.getString("capabilities:$url", null)?.let { encoded ->
                 runCatching { entry.put("capabilities", JSONObject(encoded)) }
             }
@@ -451,6 +844,13 @@ internal class PetStore(
                 }
                 val session = (entry.opt("memory_session") as? String)
                     ?.takeIf { it.matches(DorfApi.SESSION_ID) }
+                val threads = buildList {
+                    val array = entry.optJSONArray("threads") ?: return@buildList
+                    for (i in 0 until array.length()) ConversationThread.read(array.optJSONObject(i))?.let(::add)
+                }.distinctBy { it.id }
+                val activeThread = (entry.opt("active_thread") as? String)
+                    ?.takeIf { active -> threads.any { it.id == active } }
+                    ?: threads.firstOrNull()?.id
                 add(
                     ImportedServer(
                         normalized,
@@ -459,7 +859,9 @@ internal class PetStore(
                         pins,
                         history,
                         capabilities,
-                        session,
+                        threads.firstOrNull { it.id == activeThread }?.sessionId ?: session,
+                        threads,
+                        activeThread,
                     )
                 )
             }
@@ -475,7 +877,9 @@ internal class PetStore(
                 if (key.startsWith("reply_history:") || key.startsWith("draft:") ||
                     key.startsWith("pins:") || key.startsWith("reply_context:") ||
                     key.startsWith("capabilities:") || key.startsWith("memory_session:") ||
-                    key.startsWith("pending:")
+                    key.startsWith("pending:") || key.startsWith("outbox:") ||
+                    key.startsWith("threads:") || key.startsWith("active_thread:") ||
+                    key.startsWith("attachments_draft:")
                 ) editor.remove(key)
             }
             editor.remove("pending").remove("answer_id").remove("answer_text").remove("answer_prompt")
@@ -492,6 +896,12 @@ internal class PetStore(
                 server.reference?.let { editor.putString("reply_context:${server.url}", it) }
                 editor.putString("pins:${server.url}", JSONArray(server.pins).toString())
                 editor.putString("reply_history:${server.url}", encodeHistory(server.history))
+                if (server.threads.isNotEmpty()) {
+                    val array = JSONArray()
+                    for (thread in server.threads) array.put(thread.json())
+                    editor.putString("threads:${server.url}", array.toString())
+                    server.activeThread?.let { editor.putString("active_thread:${server.url}", it) }
+                }
                 server.capabilities?.let { editor.putString("capabilities:${server.url}", it) }
                 server.session?.let { editor.putString("memory_session:${server.url}", it) }
             }
@@ -535,6 +945,8 @@ internal class PetStore(
         // Stores for multiple windows share the same preferences and transaction lock.
         val lock = Any()
         const val SAVED_SERVER_LIMIT = 10
+        const val OUTBOX_LIMIT = 20
+        const val DEFAULT_THREAD_ID = "main"
     }
 }
 
@@ -546,6 +958,8 @@ private data class ImportedServer(
     val history: List<Answer>,
     val capabilities: String?,
     val session: String?,
+    val threads: List<ConversationThread>,
+    val activeThread: String?,
 )
 
 internal data class LocalDataSummary(

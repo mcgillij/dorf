@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
@@ -36,6 +37,7 @@ import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -46,21 +48,34 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.HorizontalScrollView
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import java.io.File
 import java.io.InterruptedIOException
+import java.text.DateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 
-class MainActivity : Activity() {
+internal class DorfAudioViewModel : ViewModel() {
+    var audio: PetAudio? = null
+}
+
+class MainActivity : ComponentActivity() {
     private val main = Handler(Looper.getMainLooper())
     private val workers = Executors.newFixedThreadPool(4)
     private lateinit var store: PetStore
     private lateinit var audio: PetAudio
+    private lateinit var audioModel: DorfAudioViewModel
     private lateinit var prompt: EditText
     private lateinit var promptCounter: TextView
     private lateinit var promptAction: Button
@@ -87,6 +102,14 @@ class MainActivity : Activity() {
     private lateinit var playbackTime: TextView
     private lateinit var seekBar: SeekBar
     private lateinit var undoDelete: Button
+    private lateinit var attachmentsStrip: View
+    private lateinit var attachmentsRow: LinearLayout
+    private lateinit var answerMedia: LinearLayout
+    private lateinit var threadTitle: Button
+    private lateinit var timeline: LinearLayout
+    private lateinit var outboxSection: View
+    private lateinit var outboxCount: TextView
+    private lateinit var outboxItems: LinearLayout
     private val sprites by lazy {
         listOf(R.drawable.dorf, R.drawable.dorf_thinking, R.drawable.dorf_talking).map { sprite ->
             BitmapFactory.decodeResource(
@@ -137,6 +160,19 @@ class MainActivity : Activity() {
     private var speechRecognizer: SpeechRecognizer? = null
     private var inAppListening = false
     private var dictationBase = ""
+    private var draftAttachments: List<PendingAttachment> = emptyList()
+    private var renderedAttachmentsKey: String? = null
+    private var renderedAnswerMediaKey: String? = null
+    private var renderedTimelineKey: String? = null
+    private var renderedOutboxKey: String? = null
+    private val mediaFiles = mutableMapOf<String, File>()
+    private val mediaMissing = mutableSetOf<String>()
+    private val mediaLoading = mutableSetOf<String>()
+    private val mediaWaiters = mutableMapOf<String, MutableList<(File?) -> Unit>>()
+    private val mediaCalls = mutableMapOf<String, ApiCall>()
+    private var pendingCameraFile: File? = null
+    private var pendingSaveMedia: File? = null
+    private var pendingQrTargetDialog = false
     internal var canUseInAppDictation: () -> Boolean = {
         SpeechRecognizer.isRecognitionAvailable(this)
     }
@@ -309,6 +345,49 @@ class MainActivity : Activity() {
         }
     }
 
+    private val pickImageLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) processAttachmentUri(uri)
+    }
+    private val takePictureLauncher = registerForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+        handleCameraCaptureResult(saved)
+    }
+    private val cameraPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) launchCameraCapture() else setError(getString(R.string.camera_permission), null)
+    }
+    private val microphonePermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            startInAppDictation()
+        } else {
+            setError(getString(R.string.dictation_permission), null)
+            startExternalDictation(permissionFallback = true)
+        }
+    }
+    private val notificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+    private val externalDictationLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        handleExternalDictationResult(result.resultCode, result.data)
+    }
+    private val exportDataLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) performExport(uri)
+    }
+    private val importDataLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) performImport(uri)
+    }
+    private val qrScanLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) handleScannedServer(QrScannerActivity.resultFrom(result.data), result.data?.getStringExtra(QrScannerActivity.EXTRA_RESULT))
+    }
+    private val saveMediaLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("image/*")) { uri ->
+        val source = pendingSaveMedia
+        pendingSaveMedia = null
+        if (uri != null && source != null) {
+            val saved = runCatching {
+                contentResolver.openOutputStream(uri, "w")?.use { output -> source.inputStream().use { it.copyTo(output) } }
+                    ?: error("no stream")
+            }.isSuccess
+            if (saved) Toast.makeText(this, R.string.media_saved, Toast.LENGTH_SHORT).show()
+            else setError(getString(R.string.media_save_failed), null)
+        }
+    }
+
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppearanceMode.wrap(newBase))
     }
@@ -364,10 +443,21 @@ class MainActivity : Activity() {
         playbackTime = findViewById(R.id.playback_time)
         seekBar = findViewById(R.id.seek)
         undoDelete = findViewById(R.id.undo_delete)
-        val retainedAudio = lastNonConfigurationInstance as? PetAudio
-        audio = retainedAudio?.also {
+        attachmentsStrip = findViewById(R.id.attachment_strip)
+        attachmentsRow = findViewById(R.id.attachments)
+        answerMedia = findViewById(R.id.answer_media)
+        threadTitle = findViewById(R.id.thread_title)
+        timeline = findViewById(R.id.thread_timeline)
+        outboxSection = findViewById(R.id.outbox_section)
+        outboxCount = findViewById(R.id.outbox_count)
+        outboxItems = findViewById(R.id.outbox_items)
+        draftAttachments = store.draftAttachments()
+        audioModel = ViewModelProvider(this)[DorfAudioViewModel::class.java]
+        audio = audioModel.audio?.also {
             it.setCallbacks(::render, ::onAudioPlaybackError)
-        } ?: PetAudio(this, ::render, ::onAudioPlaybackError)
+        } ?: PetAudio(this, ::render, ::onAudioPlaybackError).also {
+            audioModel.audio = it
+        }
         // Android's default EditText restoration is not scoped to the saved server.
         prompt.isSaveEnabled = false
         prompt.filters = arrayOf(InputFilter.LengthFilter(maxPromptChars))
@@ -398,6 +488,11 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.about).setOnClickListener { showAbout() }
         findViewById<Button>(R.id.local_data).setOnClickListener { showLocalData() }
         dictate.setOnClickListener { dictatePrompt() }
+        findViewById<Button>(R.id.attach_image).setOnClickListener { attachImageFromPicker() }
+        findViewById<Button>(R.id.camera_image).setOnClickListener { requestCameraCapture() }
+        threadTitle.setOnClickListener { showThreadsDialog() }
+        findViewById<Button>(R.id.thread_new).setOnClickListener { createNewThread() }
+        findViewById<Button>(R.id.thread_menu).setOnClickListener { showThreadMenu() }
         playPause.setOnClickListener { handlePlayPause() }
         speedButton.setOnClickListener { cyclePlaybackSpeed() }
         undoDelete.setOnClickListener { undoDeleteReply() }
@@ -470,6 +565,7 @@ class MainActivity : Activity() {
         server?.let { connection ->
             if (store.capabilities(connection.url) == null) loadCapabilities(connection)
         }
+        state?.getString(CAMERA_FILE)?.let { pendingCameraFile = File(it) }
         if (state == null) handleIntent(intent)
         state?.getString(CONNECTION_URL)?.let { showSettings(it) } ?: offerLegacyDraft()
     }
@@ -528,26 +624,42 @@ class MainActivity : Activity() {
 
     private fun reloadRequest() {
         if (!draftDirty && store.draft != prompt.text.toString()) prompt.setText(store.draft)
-        pending = restoredPending()
+        val restored = restoredPending()
+        if (restored != null) {
+            val threadId = restored.threadId
+            if (!threadId.isNullOrBlank() && store.activeThreadId() != threadId &&
+                store.threads().any { it.id == threadId }
+            ) {
+                store.switchThread(threadId)
+            }
+        }
+        pending = restored
+        draftAttachments = store.draftAttachments()
         answer = store.answer()
         reference = store.reference
+        renderedAnswerKey = null
+        renderedLinksKey = null
+        renderedCard = null
+        renderedAnswerMediaKey = null
+        renderedTimelineKey = null
+        renderedOutboxKey = null
+        renderedAttachmentsKey = null
         render()
-        val restored = pending
         if (restored?.resume == true) {
             runRequest(restored)
         } else if (restored?.autoRetry == true && restored.canRetry && visible) {
-            scheduleAutoRetry(restored, 2_000L)
+            val delay = (restored.nextAttemptAt - System.currentTimeMillis()).coerceAtLeast(0L)
+            scheduleAutoRetry(restored, if (delay == 0L) 2_000L else delay)
         }
     }
 
     private fun startBackgroundMonitorIfWaiting() {
-        val request = pending
         val activeUrl = server?.url.orEmpty()
-        if (request?.resume == true && request.id != null && request.serverUrl == activeUrl &&
-            activeUrl.isNotEmpty() && !saving
-        ) {
-            ReplyMonitorService.start(this, activeUrl, request.key, request.prompt)
-        }
+        if (activeUrl.isEmpty() || saving) return
+        val request = store.outbox().firstOrNull {
+            it.resume && it.id != null && !it.expiresNow() && it.serverUrl == activeUrl
+        } ?: return
+        ReplyMonitorService.start(this, activeUrl, request.key, request.prompt)
     }
 
     override fun onPause() {
@@ -571,15 +683,13 @@ class MainActivity : Activity() {
         super.onStop()
     }
 
-    override fun onRetainNonConfigurationInstance(): Any? =
-        if (::audio.isInitialized) audio else null
-
     override fun onSaveInstanceState(state: Bundle) {
         super.onSaveInstanceState(state)
         flushDraft()
         settingsDialog?.findViewById<EditText>(R.id.url)?.let {
             state.putString(CONNECTION_URL, it.text.toString())
         }
+        pendingCameraFile?.let { state.putString(CAMERA_FILE, it.absolutePath) }
     }
 
     override fun onDestroy() {
@@ -596,9 +706,13 @@ class MainActivity : Activity() {
         settingsDialog?.dismiss()
         localDataDialog?.dismiss()
         cancelInAppDictation(keepPrompt = true)
+        cancelMediaCalls()
         if (!isChangingConfigurations) {
+            pendingCameraFile?.delete()
+            pendingCameraFile = null
             audio.setCallbacks({}, {})
             audio.release()
+            audioModel.audio = null
         } else {
             audio.setCallbacks({}, {})
         }
@@ -648,7 +762,7 @@ class MainActivity : Activity() {
 
     private fun startInAppDictation() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_RECORD_AUDIO)
+            microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
         val recognizer = try {
@@ -762,8 +876,7 @@ class MainActivity : Activity() {
             putExtra(RecognizerIntent.EXTRA_PROMPT, getString(R.string.prompt_hint))
         }
         try {
-            @Suppress("DEPRECATION")
-            startActivityForResult(intent, DICTATE_PROMPT)
+            externalDictationLauncher.launch(intent)
         } catch (_: ActivityNotFoundException) {
             setError(getString(if (permissionFallback) R.string.dictation_permission else R.string.dictation_no_app), null)
         } catch (_: SecurityException) {
@@ -771,19 +884,15 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        when (requestCode) {
-            REQUEST_RECORD_AUDIO -> {
-                if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-                    startInAppDictation()
-                } else {
-                    setError(getString(R.string.dictation_permission), null)
-                    startExternalDictation(permissionFallback = true)
-                }
-            }
-            REQUEST_NOTIFICATIONS -> Unit
+    private fun handleExternalDictationResult(resultCode: Int, data: Intent?) {
+        if (resultCode == RESULT_CANCELED) return
+        if (resultCode != RESULT_OK) {
+            setError(getString(R.string.dictation_failed), null)
+            return
         }
+        val words = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()
+        if (words.isNullOrEmpty()) return
+        applyDictationResult(prompt.text.toString(), words)
     }
 
     internal fun applyDictationResult(base: String, words: String) {
@@ -802,74 +911,152 @@ class MainActivity : Activity() {
         if (prompt.text.toString() != before) offerUndo(before)
     }
 
+    private fun performExport(uri: Uri) {
+        val saved = runCatching {
+            contentResolver.openOutputStream(uri, "w")?.use { output ->
+                output.write(store.exportData().toString(2).toByteArray(Charsets.UTF_8))
+            } ?: error("no stream")
+        }.isSuccess
+        if (saved) Toast.makeText(this, R.string.export_done, Toast.LENGTH_SHORT).show()
+        else setError(getString(R.string.export_failed), null)
+    }
+
+    private fun performImport(uri: Uri) {
+        val imported = runCatching {
+            val encoded = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+                val builder = StringBuilder()
+                val buffer = CharArray(4096)
+                var total = 0
+                while (true) {
+                    val count = reader.read(buffer)
+                    if (count < 0) break
+                    total += count
+                    if (total > MAX_BACKUP_CHARS) error("backup too large")
+                    builder.append(buffer, 0, count)
+                }
+                builder.toString()
+            } ?: error("no stream")
+            store.importData(encoded)
+        }.getOrDefault(false)
+        if (imported) {
+            val previousAppearance = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
+            reloadAfterLocalDataChange()
+            setStatus(getString(R.string.import_done))
+            val nextNight = if (store.appearance == AppearanceMode.DARK) {
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+            } else if (store.appearance == AppearanceMode.LIGHT) {
+                android.content.res.Configuration.UI_MODE_NIGHT_NO
+            } else {
+                previousAppearance
+            }
+            if (nextNight != previousAppearance && store.appearance != AppearanceMode.SYSTEM) recreate()
+        } else {
+            setError(getString(R.string.import_failed), null)
+        }
+    }
+
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        // Compatibility for the legacy request codes still exercised by older callers/tests.
         when (requestCode) {
-            DICTATE_PROMPT -> {
-                if (resultCode == RESULT_CANCELED) return
-                if (resultCode != RESULT_OK) {
-                    setError(getString(R.string.dictation_failed), null)
-                    return
-                }
-                val words = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()
-                if (words.isNullOrEmpty()) return
-                applyDictationResult(prompt.text.toString(), words)
-            }
-            REQUEST_EXPORT_DATA -> {
-                if (resultCode != RESULT_OK) return
-                val uri = data?.data ?: return
-                val saved = runCatching {
-                    contentResolver.openOutputStream(uri, "w")?.use { output ->
-                        output.write(store.exportData().toString(2).toByteArray(Charsets.UTF_8))
-                    } ?: error("no stream")
-                }.isSuccess
-                if (saved) Toast.makeText(this, R.string.export_done, Toast.LENGTH_SHORT).show()
-                else setError(getString(R.string.export_failed), null)
-            }
-            REQUEST_IMPORT_DATA -> {
-                if (resultCode != RESULT_OK) return
-                val uri = data?.data ?: return
-                val imported = runCatching {
-                    val encoded = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
-                        val builder = StringBuilder()
-                        val buffer = CharArray(4096)
-                        var total = 0
-                        while (true) {
-                            val count = reader.read(buffer)
-                            if (count < 0) break
-                            total += count
-                            if (total > MAX_BACKUP_CHARS) error("backup too large")
-                            builder.append(buffer, 0, count)
-                        }
-                        builder.toString()
-                    } ?: error("no stream")
-                    store.importData(encoded)
-                }.getOrDefault(false)
-                if (imported) {
-                    val previousAppearance = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
-                    reloadAfterLocalDataChange()
-                    setStatus(getString(R.string.import_done))
-                    val nextNight = if (store.appearance == AppearanceMode.DARK) {
-                        android.content.res.Configuration.UI_MODE_NIGHT_YES
-                    } else if (store.appearance == AppearanceMode.LIGHT) {
-                        android.content.res.Configuration.UI_MODE_NIGHT_NO
-                    } else {
-                        previousAppearance
-                    }
-                    if (nextNight != previousAppearance && store.appearance != AppearanceMode.SYSTEM) recreate()
-                } else {
-                    setError(getString(R.string.import_failed), null)
-                }
-            }
+            DICTATE_PROMPT -> handleExternalDictationResult(resultCode, data)
+            REQUEST_EXPORT_DATA -> if (resultCode == RESULT_OK) data?.data?.let(::performExport)
+            REQUEST_IMPORT_DATA -> if (resultCode == RESULT_OK) data?.data?.let(::performImport)
+        }
+    }
+
+    internal fun handleScannedServer(normalized: String?, raw: String?) {
+        val server = normalized?.let { runCatching { Server.fromInput(it).url }.getOrNull() }
+            ?: QrPayload.serverFromScan(raw)?.url
+        if (server == null) {
+            if (!raw.isNullOrBlank()) setError(getString(R.string.qr_invalid_payload), null)
+            return
+        }
+        val dialog = settingsDialog
+        val urlField = dialog?.findViewById<EditText>(R.id.url)
+        if (urlField != null) {
+            urlField.setText(server)
+            setStatus(getString(R.string.qr_prefilled))
+        } else {
+            showSettings(server)
         }
     }
 
     private fun sendNewPrompt() {
         val text = prompt.text.toString()
-        if (text.isNotBlank() && text.length <= maxPromptChars) {
+        if ((text.isNotBlank() || draftAttachments.isNotEmpty()) && text.length <= maxPromptChars) {
             cancelAutoRetry()
-            submitFromScreen(PendingRequest(text, UUID.randomUUID().toString(), System.currentTimeMillis(), reference = reference, serverUrl = server?.url, sessionId = store.memorySessionId()), replace = true)
+            val request = PendingRequest(
+                text, UUID.randomUUID().toString(), System.currentTimeMillis(),
+                reference = reference, serverUrl = server?.url,
+                sessionId = store.memorySessionId(),
+                threadId = store.activeThreadId(),
+                attachments = draftAttachments.take(DorfApi.MAX_ATTACHMENTS),
+            )
+            submitNewPrompt(request)
+        }
+    }
+
+    private fun submitNewPrompt(request: PendingRequest) {
+        if (requestCall != null) return
+        val connection = server
+        if (connection == null) {
+            showSettings()
+            return
+        }
+        if (request.serverUrl == null) {
+            val preview = listOfNotNull(request.prompt, request.reference?.question, request.reference?.answer)
+            AlertDialog.Builder(this)
+                .setTitle(R.string.confirm_server_title)
+                .setMessage(getString(R.string.confirm_server_message, connection.url, preview.joinToString("\n\n")))
+                .setPositiveButton(R.string.retry) { _, _ ->
+                    if (visible && connection == server) submitNewPrompt(request.copy(serverUrl = connection.url))
+                }
+                .setNegativeButton(android.R.string.cancel, null).show()
+            return
+        }
+        clearUndo()
+        flushDraft()
+        audioCall?.cancel()
+        audioCall = null
+        audio.stop()
+        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(prompt.windowToken, 0)
+        playWhenReady = !muted
+        runNewRequest(request)
+    }
+
+    private fun runNewRequest(request: PendingRequest) {
+        val connection = server ?: return
+        if (requestCall != null || !request.retryable || request.serverUrl != connection.url) return
+        cancelAutoRetry()
+        setProgress(getString(R.string.sending))
+        val call = ApiCall()
+        requestCall = call
+        saving = true
+        writesInFlight++
+        render()
+        writer.execute {
+            val saved = runCatching { store.enqueuePending(request) }.getOrDefault(false)
+            main.post {
+                writesInFlight--
+                if (visible && requestCall === call) {
+                    requestCall = null
+                    saving = false
+                    if (saved) {
+                        val current = store.pending()
+                        pending = current
+                        if (current?.key == request.key && current.resume) {
+                            startNetwork(connection, current)
+                        } else {
+                            setStatus(getString(R.string.outbox_queued_count, store.outboxCount()))
+                            render()
+                        }
+                    } else {
+                        showRequestSaveFailure(request)
+                    }
+                }
+            }
         }
     }
 
@@ -952,10 +1139,85 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT < 33 || askedNotificationPermission) return
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
         askedNotificationPermission = true
-        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun syncDraftAttachments(request: PendingRequest) {
+        if (draftAttachments.isEmpty()) return
+        val uploaded = request.attachments.associateBy { it.localId }
+        val next = draftAttachments.map { draft -> uploaded[draft.localId] ?: draft }
+        if (next != draftAttachments) {
+            draftAttachments = next
+            store.saveDraftAttachments(draftAttachments)
+            renderedAttachmentsKey = null
+        }
+    }
+
+    private fun uploadAttachmentsThenStart(connection: Server, request: PendingRequest) {
+        if (requestCall != null) return
+        val call = ApiCall()
+        requestCall = call
+        pending = request
+        setProgress(getString(R.string.uploading_attachment))
+        render()
+        runIo(call, {
+            val api = DorfApi(connection)
+            var working = request
+            val now = System.currentTimeMillis()
+            for (index in working.attachments.indices) {
+                val attachment = working.attachments[index]
+                val expired = attachment.expiresAt?.let { it * 1000L <= now + 30_000L } == true
+                if (attachment.remoteId != null && !expired) continue
+                val path = attachment.path ?: throw ApiFailure(
+                    "The attached image is missing on this phone.", false, category = FailureCategory.CLIENT,
+                )
+                val file = File(path)
+                if (!file.isFile) throw ApiFailure(
+                    "The attached image is missing on this phone.", false, category = FailureCategory.CLIENT,
+                )
+                val uploaded = api.uploadAttachment(call, file, attachment.mime, attachment.fileName)
+                val updatedAttachment = attachment.copy(
+                    remoteId = uploaded.attachmentId,
+                    mediaId = uploaded.mediaId,
+                    remoteUrl = uploaded.url,
+                    mime = uploaded.mime,
+                    bytes = uploaded.bytes,
+                    width = uploaded.width.takeIf { it > 0 } ?: attachment.width,
+                    height = uploaded.height.takeIf { it > 0 } ?: attachment.height,
+                    expiresAt = uploaded.expiresAt,
+                )
+                working = working.copy(
+                    attachments = working.attachments.toMutableList().apply { set(index, updatedAttachment) }
+                )
+                if (!store.savePending(working, replace = false)) {
+                    throw ApiFailure("Couldn't save the uploaded attachment.", false, category = FailureCategory.CLIENT)
+                }
+            }
+            working
+        }) { result ->
+            if (requestCall !== call) return@runIo
+            requestCall = null
+            result.fold(
+                onSuccess = { updated ->
+                    pending = updated
+                    syncDraftAttachments(updated)
+                    startNetwork(connection, updated)
+                },
+                onFailure = { error ->
+                    val latest = store.pendingByKey(request.key) ?: request
+                    pending = latest
+                    syncDraftAttachments(latest)
+                    failRequest(latest, error)
+                },
+            )
+        }
     }
 
     private fun startNetwork(connection: Server, request: PendingRequest) {
+        if (request.id == null && request.uploadsPending()) {
+            uploadAttachmentsThenStart(connection, request)
+            return
+        }
         pending = request
         if (request.id != null) ensureNotificationPermission()
         val call = ApiCall()
@@ -978,6 +1240,8 @@ class MainActivity : Activity() {
                             val reply = progress.answer.copy(
                                 prompt = request.prompt,
                                 savedAt = System.currentTimeMillis(),
+                                threadId = request.threadId?.takeUnless { it == "main" },
+                                promptAttachmentCount = request.attachments.size,
                             )
                             flushDraft()
                             persist({ store.saveAnswer(reply, request) }) { saved ->
@@ -1022,10 +1286,15 @@ class MainActivity : Activity() {
             FailureCategory.RATE_LIMITED, FailureCategory.QUEUE_FULL,
             FailureCategory.WORKER_OFFLINE, FailureCategory.SERVER,
         ) && request.retryAttempt < MAX_AUTO_RETRIES
+        val attempt = if (autoRetryCapable) request.retryAttempt + 1 else request.retryAttempt
+        val baseDelay = minOf(2_000L shl minOf((attempt - 1).coerceAtLeast(0), 4), 30_000L)
+        val retryAfter = (failure?.retryAfterSeconds ?: 0) * 1_000L
+        val delay = minOf(maxOf(baseDelay, retryAfter), 30_000L)
         val failed = request.copy(
             resume = false, retryable = retryable,
             autoRetry = autoRetryCapable,
-            retryAttempt = if (autoRetryCapable) request.retryAttempt + 1 else request.retryAttempt,
+            retryAttempt = attempt,
+            nextAttemptAt = if (autoRetryCapable) System.currentTimeMillis() + delay else 0L,
         )
         persist({ store.savePending(failed, replace = false) }) { saved ->
             pending = if (saved) failed else restoredPending()
@@ -1033,9 +1302,7 @@ class MainActivity : Activity() {
             setError(message, error)
             render()
             if (saved && failed.autoRetry && failed.canRetry) {
-                val baseDelay = minOf(2_000L shl minOf(failed.retryAttempt - 1, 4), 30_000L)
-                val retryAfter = (failure?.retryAfterSeconds ?: 0) * 1_000L
-                scheduleAutoRetry(failed, minOf(maxOf(baseDelay, retryAfter), 30_000L))
+                scheduleAutoRetry(failed, delay)
             }
         }
     }
@@ -1048,6 +1315,9 @@ class MainActivity : Activity() {
         answer?.takeIf { it.id != reply.id }?.let { wav(it).delete() }
         answer = reply
         pending = restoredPending()
+        draftAttachments = store.draftAttachments()
+        renderedAnswerMediaKey = null
+        renderedTimelineKey = null
         if (saved) setStatus("") else setError(getString(R.string.reply_save_failed), null)
         if (saved && pending == null && !draftDirty && reply.prompt == prompt.text.toString()) {
             reference = store.reference
@@ -1061,6 +1331,14 @@ class MainActivity : Activity() {
         refreshHistoryDialogs()
         render()
         if (playWhenReady && !muted && pending == null) playReply(reply)
+        val next = pending
+        if (saved && next != null && requestCall == null && visible) {
+            if (next.resume) {
+                runRequest(next)
+            } else if (next.autoRetry && next.canRetry) {
+                scheduleAutoRetry(next, (next.nextAttemptAt - System.currentTimeMillis()).coerceAtLeast(0L))
+            }
+        }
     }
 
     private fun refreshHistoryDialogs() {
@@ -1069,6 +1347,7 @@ class MainActivity : Activity() {
     }
 
     private fun playReply(reply: Answer) {
+        audio.setTitle(reply.prompt?.takeIf { it.isNotBlank() } ?: getString(R.string.reply))
         if (wav(reply).isFile) {
             playWhenReady = false
             audio.play(wav(reply))
@@ -1387,7 +1666,12 @@ class MainActivity : Activity() {
             answer = store.answer()
             if (answer == null) stopSpeech()
             if (reference != null && reference == answer?.reference()) reference = store.reference
+            renderedAnswerKey = null
+            renderedLinksKey = null
+            renderedCard = null
+            renderedAnswerMediaKey = null
         }
+        renderedTimelineKey = null
         refreshHistoryDialogs()
         render()
         return true
@@ -1420,6 +1704,11 @@ class MainActivity : Activity() {
         answer?.let { wav(it).delete() }
         answer = null
         reference = null
+        renderedAnswerKey = null
+        renderedLinksKey = null
+        renderedCard = null
+        renderedAnswerMediaKey = null
+        renderedTimelineKey = null
         refreshHistoryDialogs()
         render()
         return true
@@ -1636,6 +1925,812 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun decodeThumbnail(file: File, sampleSize: Int = 2): Bitmap? = runCatching {
+        if (!file.isFile) return@runCatching null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        var sample = 1
+        while (sample < sampleSize && bounds.outWidth / (sample * 2) > 0 && bounds.outHeight / (sample * 2) > 0) sample *= 2
+        BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+    }.getOrNull()
+
+    private fun renderAttachments() {
+        val key = draftAttachments.joinToString("|") { "${it.localId}:${it.remoteId}" }
+        if (key == renderedAttachmentsKey) return
+        renderedAttachmentsKey = key
+        attachmentsStrip.visibility = if (draftAttachments.isEmpty()) View.GONE else View.VISIBLE
+        attachmentsRow.removeAllViews()
+        for (item in draftAttachments) {
+            val chip = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+            }
+            val thumb = ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                contentDescription = getString(R.string.attachment_preview_description, item.fileName)
+                item.path?.let { path -> decodeThumbnail(File(path))?.let(::setImageBitmap) }
+                setOnClickListener { showAttachmentPreview(item) }
+            }
+            val label = TextView(this, null, 0, R.style.Detail).apply {
+                text = getString(
+                    R.string.attachment_chip, item.fileName,
+                    Formatter.formatShortFileSize(this@MainActivity, item.bytes),
+                )
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(dp(6), 0, dp(4), 0)
+            }
+            val remove = Button(this, null, 0, R.style.Action).apply {
+                text = getString(R.string.unpin_symbol)
+                contentDescription = getString(R.string.remove_attachment, item.fileName)
+                minWidth = dp(48)
+                minHeight = dp(48)
+                setOnClickListener { removeDraftAttachment(item.localId) }
+            }
+            chip.addView(thumb)
+            chip.addView(label)
+            chip.addView(remove)
+            attachmentsRow.addView(chip)
+        }
+        val canAdd = draftAttachments.size < DorfApi.MAX_ATTACHMENTS
+        if (::attachmentsRow.isInitialized) {
+            val attach = findViewById<Button?>(R.id.attach_image)
+            val camera = findViewById<Button?>(R.id.camera_image)
+            attach?.isEnabled = canAdd
+            camera?.isEnabled = canAdd
+        }
+    }
+
+    private fun showAttachmentPreview(item: PendingAttachment) {
+        val image = ImageView(this).apply {
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            item.path?.let { decodeThumbnail(File(it), 1) }?.let(::setImageBitmap)
+            contentDescription = getString(R.string.attachment_preview_description, item.fileName)
+        }
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            addView(image, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(280)))
+        }
+        AlertDialog.Builder(this)
+            .setTitle(item.fileName)
+            .setView(wrap)
+            .setPositiveButton(R.string.close, null)
+            .show()
+    }
+
+    private fun attachImageFromPicker() {
+        if (server == null) {
+            showSettings()
+            return
+        }
+        if (draftAttachments.size >= DorfApi.MAX_ATTACHMENTS) {
+            setError(getString(R.string.attachment_limit, DorfApi.MAX_ATTACHMENTS), null)
+            return
+        }
+        try {
+            pickImageLauncher.launch(arrayOf("image/*"))
+        } catch (_: ActivityNotFoundException) {
+            setError(getString(R.string.attachment_picker_unavailable), null)
+        }
+    }
+
+    private fun requestCameraCapture() {
+        if (server == null) {
+            showSettings()
+            return
+        }
+        if (draftAttachments.size >= DorfApi.MAX_ATTACHMENTS) {
+            setError(getString(R.string.attachment_limit, DorfApi.MAX_ATTACHMENTS), null)
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            launchCameraCapture()
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun launchCameraCapture() {
+        if (draftAttachments.size >= DorfApi.MAX_ATTACHMENTS) {
+            setError(getString(R.string.attachment_limit, DorfApi.MAX_ATTACHMENTS), null)
+            return
+        }
+        val file = File(cacheDir, "capture-${UUID.randomUUID()}.jpg")
+        pendingCameraFile = file
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            takePictureLauncher.launch(uri)
+        } catch (_: Exception) {
+            pendingCameraFile?.delete()
+            pendingCameraFile = null
+            setError(getString(R.string.camera_unavailable), null)
+        }
+    }
+
+    private fun handleCameraCaptureResult(saved: Boolean) {
+        val file = pendingCameraFile
+        pendingCameraFile = null
+        if (file == null) return
+        if (!saved || !file.isFile || file.length() <= 0L) {
+            file.delete()
+            return
+        }
+        processAttachmentUri(Uri.fromFile(file), deleteSource = true)
+    }
+
+    private fun processAttachmentUri(uri: Uri, deleteSource: Boolean = false) {
+        val targetServer = server?.url
+        if (targetServer == null) {
+            if (deleteSource) runCatching { contentResolver.delete(uri, null, null) }
+            showSettings()
+            return
+        }
+        if (draftAttachments.size >= DorfApi.MAX_ATTACHMENTS) {
+            setError(getString(R.string.attachment_limit, DorfApi.MAX_ATTACHMENTS), null)
+            return
+        }
+        setProgress(getString(R.string.attachment_processing))
+        val appContext = applicationContext
+        workers.execute {
+            val result = runCatching { AttachmentProcessor.process(appContext, uri, targetServer) }
+            if (deleteSource) runCatching { uri.path?.let { File(it).delete() } }
+            main.post {
+                if (server?.url != targetServer) {
+                    result.getOrNull()?.path?.let { File(it).delete() }
+                    return@post
+                }
+                result.fold(
+                    onSuccess = { processed ->
+                        if (draftAttachments.size >= DorfApi.MAX_ATTACHMENTS) {
+                            processed.path?.let { File(it).delete() }
+                            setError(getString(R.string.attachment_limit, DorfApi.MAX_ATTACHMENTS), null)
+                        } else {
+                            draftAttachments = draftAttachments + processed
+                            store.saveDraftAttachments(draftAttachments)
+                            renderedAttachmentsKey = null
+                            setProgress("")
+                            render()
+                        }
+                    },
+                    onFailure = { error ->
+                        setError(error.message ?: getString(R.string.attachment_failed), null)
+                        render()
+                    },
+                )
+            }
+        }
+    }
+
+    private fun removeDraftAttachment(localId: String) {
+        val removed = draftAttachments.firstOrNull { it.localId == localId }
+        draftAttachments = draftAttachments.filter { it.localId != localId }
+        store.saveDraftAttachments(draftAttachments)
+        removed?.path?.let { path ->
+            val inUse = store.outbox().any { request -> request.attachments.any { it.path == path } }
+            if (!inUse) File(path).delete()
+        }
+        renderedAttachmentsKey = null
+        render()
+    }
+
+    private fun renderAnswerMedia(reply: Answer?) {
+        val media = reply?.media.orEmpty()
+        val key = media.joinToString("|") { "${it.id}:${it.mime}" }
+        if (key == renderedAnswerMediaKey) return
+        renderedAnswerMediaKey = key
+        answerMedia.removeAllViews()
+        answerMedia.visibility = if (media.isEmpty()) View.GONE else View.VISIBLE
+        for (item in media) {
+            val image = ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(220))
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                adjustViewBounds = true
+                contentDescription = getString(R.string.media_image_description, item.id)
+                setOnClickListener { showMediaPreview(item) }
+            }
+            answerMedia.addView(image)
+            loadMediaImage(image, item)
+        }
+    }
+
+    private fun mediaKey(media: MediaRef): String? {
+        val url = server?.url ?: return null
+        return "$url:${media.id}"
+    }
+
+    private fun loadMediaImage(view: ImageView, media: MediaRef, force: Boolean = false) {
+        val connection = server ?: return
+        val key = "${connection.url}:${media.id}"
+        val cached = MediaCache.fileFor(this, connection.url, media)
+        if (!force && MediaCache.isFresh(cached)) {
+            mediaFiles[key] = cached
+            decodeThumbnail(cached)?.let(view::setImageBitmap)
+            return
+        }
+        loadMediaFile(media, force) { file ->
+            if (server?.url != connection.url) return@loadMediaFile
+            if (file != null) {
+                decodeThumbnail(file)?.let(view::setImageBitmap)
+            } else {
+                view.setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
+                view.contentDescription = getString(R.string.media_unavailable)
+            }
+        }
+    }
+
+    private fun loadMediaFile(media: MediaRef, force: Boolean, complete: (File?) -> Unit) {
+        val connection = server ?: run { complete(null); return }
+        val key = "${connection.url}:${media.id}"
+        val cached = MediaCache.fileFor(this, connection.url, media)
+        if (!force && MediaCache.isFresh(cached)) {
+            mediaFiles[key] = cached
+            complete(cached)
+            return
+        }
+        if (!force && mediaMissing.contains(key)) {
+            complete(null)
+            return
+        }
+        if (mediaLoading.contains(key)) {
+            mediaWaiters.getOrPut(key) { mutableListOf() }.add(complete)
+            return
+        }
+        mediaLoading.add(key)
+        mediaWaiters[key] = mutableListOf(complete)
+        val call = ApiCall()
+        mediaCalls[key] = call
+        val appContext = applicationContext
+        workers.execute {
+            val result = runCatching {
+                val api = DorfApi(connection)
+                if (force && cached.exists()) cached.delete()
+                MediaCache.ensure(appContext, connection.url, api, call, media)
+            }
+            main.post {
+                mediaLoading.remove(key)
+                if (mediaCalls[key] === call) mediaCalls.remove(key)
+                val waiters = mediaWaiters.remove(key).orEmpty()
+                if (call.cancelled || server?.url != connection.url) return@post
+                result.fold(
+                    onSuccess = { file ->
+                        mediaFiles[key] = file
+                        mediaMissing.remove(key)
+                        for (waiter in waiters) waiter(file)
+                    },
+                    onFailure = { error ->
+                        val failure = error as? ApiFailure
+                        if (failure?.status == 404) {
+                            mediaMissing.add(key)
+                            mediaFiles.remove(key)
+                            for (waiter in waiters) waiter(null)
+                        } else {
+                            if (force) setError(errorText(error), error)
+                            for (waiter in waiters) waiter(null)
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    private fun showMediaPreview(media: MediaRef) {
+        val image = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(300))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = getString(R.string.media_image_description, media.id)
+        }
+        val message = TextView(this, null, 0, R.style.Detail).apply {
+            text = getString(R.string.media_loading)
+        }
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            addView(image)
+            addView(message)
+        }
+        fun refresh(force: Boolean) {
+            val key = mediaKey(media)
+            val ready = key?.let { mediaFiles[it] }?.takeIf { it.isFile }
+            if (ready != null && !force) {
+                decodeThumbnail(ready, 1)?.let(image::setImageBitmap)
+                message.text = ""
+            } else {
+                message.text = getString(R.string.media_loading)
+                loadMediaFile(media, force) { file ->
+                    if (file != null) {
+                        decodeThumbnail(file, 1)?.let(image::setImageBitmap)
+                        message.text = ""
+                    } else {
+                        message.text = getString(R.string.media_unavailable)
+                    }
+                }
+            }
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.media_preview_title)
+            .setView(wrap)
+            .setPositiveButton(R.string.media_share, null)
+            .setNeutralButton(R.string.media_download, null)
+            .setNegativeButton(R.string.close, null)
+            .create()
+        dialog.show()
+        applyDialogSizing(dialog)
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val key = mediaKey(media)
+            val file = key?.let { mediaFiles[it] }?.takeIf { it.isFile }
+                ?: MediaCache.fileFor(this, server?.url.orEmpty(), media).takeIf { MediaCache.isFresh(it) }
+            if (file != null) shareMediaFile(file, media) else setError(getString(R.string.media_not_ready), null)
+        }
+        dialog.setButton(AlertDialog.BUTTON_NEUTRAL, getString(R.string.media_save)) { _, _ ->
+            val key = mediaKey(media)
+            val file = key?.let { mediaFiles[it] }?.takeIf { it.isFile }
+                ?: MediaCache.fileFor(this, server?.url.orEmpty(), media).takeIf { MediaCache.isFresh(it) }
+            if (file != null) {
+                pendingSaveMedia = file
+                try {
+                    saveMediaLauncher.launch("${media.id}.${MediaCache.extensionFor(media.mime)}")
+                } catch (_: ActivityNotFoundException) {
+                    pendingSaveMedia = null
+                    setError(getString(R.string.media_save_failed), null)
+                }
+            } else {
+                setError(getString(R.string.media_not_ready), null)
+            }
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            refresh(force = true)
+        }
+        refresh(force = false)
+    }
+
+    private fun shareMediaFile(file: File, media: MediaRef) {
+        runCatching {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = media.mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newUri(contentResolver, media.id, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, getString(R.string.media_share_chooser)))
+        }.onFailure {
+            setError(getString(R.string.media_share_failed), null)
+        }
+    }
+
+    private fun formatTurnTime(stamp: Long): String {
+        if (stamp <= 0L) return ""
+        return DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(stamp))
+    }
+
+    private fun renderThreadPanel() {
+        val active = store.activeThread()
+        val messages = store.messagesForThread(active.id)
+        val key = buildString {
+            append(active.id).append('|').append(active.title).append('|').append(messages.size)
+            for (reply in messages) {
+                append('|').append(reply.id).append(':').append(reply.text.hashCode())
+                append(':').append(reply.prompt?.hashCode()).append(':').append(reply.savedAt)
+                append(':').append(reply.media.joinToString(",") { it.id })
+                append(':').append(reply.promptAttachmentCount)
+            }
+        }
+        if (key == renderedTimelineKey) return
+        renderedTimelineKey = key
+        threadTitle.text = active.title
+        threadTitle.contentDescription = getString(R.string.thread_current_description, active.title)
+        timeline.removeAllViews()
+        if (messages.isEmpty()) {
+            timeline.addView(TextView(this, null, 0, R.style.Detail).apply {
+                text = getString(R.string.thread_empty)
+                setPadding(0, dp(8), 0, dp(8))
+            })
+            return
+        }
+        for (reply in messages) {
+            val turn = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(6), 0, dp(6))
+            }
+            val stamp = formatTurnTime(reply.savedAt)
+            val prompt = reply.prompt
+            if (!prompt.isNullOrBlank()) {
+                turn.addView(TextView(this, null, 0, R.style.Detail).apply {
+                    text = if (stamp.isEmpty()) getString(R.string.timeline_you) else
+                        getString(R.string.timeline_turn_time, getString(R.string.timeline_you), stamp)
+                    setTypeface(typeface, Typeface.BOLD)
+                })
+                turn.addView(TextView(this).apply {
+                    text = prompt
+                    setTextColor(getColor(R.color.gold))
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+                })
+                if (reply.promptAttachmentCount > 0) {
+                    turn.addView(TextView(this, null, 0, R.style.Detail).apply {
+                        text = getString(R.string.timeline_attachments, reply.promptAttachmentCount)
+                    })
+                }
+            }
+            turn.addView(TextView(this, null, 0, R.style.Detail).apply {
+                text = if (stamp.isEmpty()) getString(R.string.timeline_dorf) else
+                    getString(R.string.timeline_turn_time, getString(R.string.timeline_dorf), stamp)
+                setTypeface(typeface, Typeface.BOLD)
+            })
+            turn.addView(TextView(this).apply {
+                text = reply.text
+                setTextColor(getColor(R.color.ink))
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+            })
+            for (item in reply.media) {
+                val image = ImageView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(140))
+                    scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    adjustViewBounds = true
+                    contentDescription = getString(R.string.media_image_description, item.id)
+                    setOnClickListener { showMediaPreview(item) }
+                }
+                turn.addView(image)
+                loadMediaImage(image, item)
+            }
+            val follow = Button(this, null, 0, R.style.Action).apply {
+                text = getString(R.string.follow_up)
+                contentDescription = getString(R.string.follow_up_turn_description, reply.prompt ?: reply.text.take(40))
+                setOnClickListener { followUpFromTurn(reply) }
+            }
+            turn.addView(follow)
+            timeline.addView(turn)
+        }
+    }
+
+    private fun showThreadsDialog() {
+        val threads = store.threads()
+        val activeId = store.activeThreadId()
+        val labels = threads.map { thread ->
+            val count = store.messagesForThread(thread.id).size
+            val title = if (thread.id == activeId) getString(R.string.thread_current_item, thread.title) else thread.title
+            getString(R.string.thread_list_item, title, count)
+        }.toTypedArray()
+        var dialog: AlertDialog? = null
+        dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.threads_title)
+            .setItems(labels) { _, which ->
+                threads.getOrNull(which)?.let { thread ->
+                    dialog?.dismiss()
+                    switchToThread(thread.id)
+                }
+            }
+            .setNeutralButton(R.string.thread_new) { _, _ -> createNewThread() }
+            .setPositiveButton(R.string.thread_rename) { _, _ -> showRenameThreadDialog() }
+            .setNegativeButton(R.string.thread_delete) { _, _ -> confirmDeleteThread() }
+            .create()
+        dialog.show()
+        applyDialogSizing(dialog)
+    }
+
+    private fun showThreadMenu() {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.thread_menu)
+            .setItems(arrayOf(getString(R.string.thread_rename), getString(R.string.thread_delete))) { _, which ->
+                when (which) {
+                    0 -> showRenameThreadDialog()
+                    1 -> confirmDeleteThread()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun showRenameThreadDialog() {
+        val thread = store.activeThread()
+        val input = EditText(this).apply {
+            hint = getString(R.string.thread_title_hint)
+            contentDescription = getString(R.string.thread_title_hint)
+            setText(thread.title)
+            setSelection(thread.title.length)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.thread_rename)
+            .setView(input)
+            .setPositiveButton(R.string.save) { _, _ ->
+                if (store.renameThread(thread.id, input.text.toString())) {
+                    renderedTimelineKey = null
+                    render()
+                } else {
+                    setError(getString(R.string.thread_rename_failed), null)
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun confirmDeleteThread() {
+        val thread = store.activeThread()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.thread_delete_title)
+            .setMessage(getString(R.string.thread_delete_message, thread.title))
+            .setPositiveButton(R.string.thread_delete) { _, _ ->
+                if (store.deleteThread(thread.id)) {
+                    mediaFiles.clear()
+                    mediaMissing.clear()
+                    answer = store.messagesForThread().lastOrNull()
+                    renderedAnswerKey = null
+                    renderedLinksKey = null
+                    renderedCard = null
+                    renderedAnswerMediaKey = null
+                    renderedTimelineKey = null
+                    refreshHistoryDialogs()
+                    render()
+                } else {
+                    setError(getString(R.string.thread_delete_failed), null)
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun createNewThread() {
+        store.createThread()
+        answer = store.messagesForThread().lastOrNull()
+        renderedAnswerKey = null
+        renderedLinksKey = null
+        renderedCard = null
+        renderedAnswerMediaKey = null
+        renderedTimelineKey = null
+        render()
+    }
+
+    private fun switchToThreadSilently(id: String) {
+        store.switchThread(id)
+    }
+
+    private fun switchToThread(id: String) {
+        if (!store.switchThread(id)) return
+        answer = store.messagesForThread(id).lastOrNull()
+        renderedAnswerKey = null
+        renderedLinksKey = null
+        renderedCard = null
+        renderedAnswerMediaKey = null
+        renderedTimelineKey = null
+        render()
+    }
+
+    private fun followUpFromTurn(reply: Answer) {
+        val target = reply.threadId ?: "main"
+        if (store.activeThreadId() != target && store.threads().any { it.id == target }) {
+            store.switchThread(target)
+        }
+        answer = reply
+        renderedAnswerKey = null
+        renderedLinksKey = null
+        renderedCard = null
+        renderedAnswerMediaKey = null
+        renderedTimelineKey = null
+        followUp(reply)
+        render()
+    }
+
+    private fun outboxStatus(request: PendingRequest): String = buildString {
+        val labels = buildList {
+            when {
+                request.id == null && request.resume -> add(getString(R.string.outbox_sending))
+                request.id != null && request.resume -> add(getString(R.string.outbox_waiting_server))
+                request.autoRetry -> add(getString(R.string.outbox_retry_pending, request.retryAttempt))
+                request.retryable && !request.resume -> add(getString(R.string.outbox_paused))
+                else -> add(getString(R.string.outbox_queued))
+            }
+            if (request.attachments.isNotEmpty()) add(getString(R.string.timeline_attachments, request.attachments.size))
+        }
+        append(labels.joinToString(" · "))
+    }
+
+    private fun renderOutbox() {
+        val items = store.outbox()
+        val key = items.joinToString("|") {
+            "${it.key}:${it.id}:${it.resume}:${it.retryable}:${it.autoRetry}:${it.retryAttempt}:${it.attachments.size}"
+        } + ":" + (requestCall != null) + ":" + (pending?.key ?: "")
+        if (key == renderedOutboxKey) return
+        renderedOutboxKey = key
+        outboxSection.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+        outboxCount.text = getString(R.string.outbox_count, items.size)
+        outboxItems.removeAllViews()
+        for ((index, item) in items.withIndex()) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(4), 0, dp(4))
+            }
+            row.addView(TextView(this).apply {
+                text = getString(R.string.outbox_item_position, index + 1, item.prompt.take(80))
+                setTextColor(getColor(R.color.ink))
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            row.addView(TextView(this, null, 0, R.style.Detail).apply {
+                text = outboxStatus(item)
+            })
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val pause = Button(this, null, 0, R.style.Action).apply {
+                text = getString(if (item.resume) R.string.outbox_pause else R.string.outbox_resume)
+                contentDescription = getString(
+                    if (item.resume) R.string.outbox_pause_description else R.string.outbox_resume_description,
+                    item.prompt.take(40),
+                )
+                setOnClickListener { toggleOutboxItem(item) }
+            }
+            val retry = Button(this, null, 0, R.style.Action).apply {
+                text = getString(R.string.outbox_retry)
+                contentDescription = getString(R.string.outbox_retry_description, item.prompt.take(40))
+                visibility = if (item.canRetry || item.autoRetry) View.VISIBLE else View.GONE
+                setOnClickListener { retryOutboxItem(item) }
+            }
+            val cancel = Button(this, null, 0, R.style.Action).apply {
+                text = getString(R.string.outbox_cancel)
+                contentDescription = getString(R.string.outbox_cancel_description, item.prompt.take(40))
+                visibility = if (item.id != null && capabilities.requestCancel) View.VISIBLE else View.GONE
+                setOnClickListener { cancelOutboxItem(item) }
+            }
+            val remove = Button(this, null, 0, R.style.Action).apply {
+                text = getString(R.string.outbox_remove)
+                contentDescription = getString(R.string.outbox_remove_description, item.prompt.take(40))
+                setOnClickListener { removeOutboxItem(item) }
+            }
+            actions.addView(pause)
+            actions.addView(retry)
+            actions.addView(cancel)
+            actions.addView(remove)
+            row.addView(actions)
+            outboxItems.addView(row)
+        }
+    }
+
+    private fun toggleOutboxItem(item: PendingRequest) {
+        val latest = store.pendingByKey(item.key) ?: item
+        if (latest.resume) {
+            if (latest.serverUrl != server?.url && latest.serverUrl != null) return
+            val paused = latest.copy(resume = false, autoRetry = false, nextAttemptAt = 0L)
+            if (pending?.key == latest.key && requestCall != null) {
+                cancelAutoRetry()
+                requestCall?.cancel()
+                requestCall = null
+                saving = false
+                cancelStage()
+                playWhenReady = false
+            }
+            store.savePending(paused, replace = false)
+            pending = restoredPending()
+            setStatus(getString(R.string.waiting_paused))
+            render()
+        } else {
+            val resumed = latest.copy(resume = true, autoRetry = false, nextAttemptAt = 0L)
+            store.savePending(resumed, replace = false)
+            pending = restoredPending()
+            if (store.pending()?.key == resumed.key && requestCall == null && visible) {
+                runRequest(resumed, replace = false)
+            } else {
+                render()
+            }
+        }
+    }
+
+    private fun retryOutboxItem(item: PendingRequest) {
+        val latest = store.pendingByKey(item.key) ?: item
+        val retried = latest.copy(
+            resume = true, retryable = true, autoRetry = false, retryAttempt = 0,
+            nextAttemptAt = 0L,
+        )
+        store.savePending(retried, replace = false)
+        pending = restoredPending()
+        if (store.pending()?.key == retried.key && requestCall == null && visible) {
+            runRequest(retried, replace = false)
+        } else {
+            setStatus(getString(R.string.outbox_queued_count, store.outboxCount()))
+            render()
+        }
+    }
+
+    private fun removeOutboxItem(item: PendingRequest) {
+        val latest = store.pendingByKey(item.key) ?: item
+        if (pending?.key == latest.key && requestCall != null) {
+            cancelAutoRetry()
+            requestCall?.cancel()
+            requestCall = null
+            saving = false
+            cancelStage()
+            playWhenReady = false
+        }
+        if (store.clearPending(latest)) {
+            pending = restoredPending()
+            setStatus(getString(R.string.outbox_removed))
+            render()
+            val next = pending
+            if (next?.resume == true && requestCall == null && visible) runRequest(next)
+        } else {
+            setError(getString(R.string.outbox_update_failed), null)
+            render()
+        }
+    }
+
+    private fun cancelOutboxItem(item: PendingRequest) {
+        val connection = server ?: return
+        val request = store.pendingByKey(item.key) ?: item
+        val id = request.id
+        if (!capabilities.requestCancel || id == null || request.serverUrl != connection.url) {
+            removeOutboxItem(request)
+            return
+        }
+        val call = ApiCall()
+        cancelCall = call
+        setProgress(getString(R.string.cancelling_request))
+        render()
+        runIo(call, { DorfApi(connection).cancelRequest(call, id) }) { result ->
+            if (cancelCall === call) cancelCall = null
+            result.fold(
+                onSuccess = { outcome ->
+                    when (outcome) {
+                        is CancelOutcome.Cancelled, is CancelOutcome.Unknown -> {
+                            if (pending?.key == request.key && requestCall != null) {
+                                requestCall?.cancel()
+                                requestCall = null
+                                saving = false
+                                cancelStage()
+                            }
+                            store.clearPending(request)
+                            pending = restoredPending()
+                            setStatus(
+                                getString(
+                                    if (outcome is CancelOutcome.Cancelled) R.string.cancel_request_done
+                                    else R.string.cancel_request_expired
+                                )
+                            )
+                            render()
+                        }
+                        is CancelOutcome.AlreadyFinished -> {
+                            val finished = request.copy(
+                                resume = false, retryable = true, autoRetry = false,
+                                retryAttempt = 0, nextAttemptAt = 0L,
+                            )
+                            store.savePending(finished, replace = false)
+                            pending = restoredPending()
+                            setStatus(getString(R.string.cancel_request_finished))
+                            render()
+                        }
+                    }
+                },
+                onFailure = { error ->
+                    setError(errorText(error), error)
+                    render()
+                },
+            )
+        }
+    }
+
+    private fun cancelMediaCalls() {
+        for (call in mediaCalls.values) call.cancel()
+        mediaCalls.clear()
+        mediaLoading.clear()
+        mediaWaiters.clear()
+    }
+
+    private fun resetPerServerUiState() {
+        cancelMediaCalls()
+        mediaFiles.clear()
+        mediaMissing.clear()
+        renderedAttachmentsKey = null
+        renderedAnswerMediaKey = null
+        renderedTimelineKey = null
+        renderedOutboxKey = null
+        renderedAnswerKey = null
+        renderedLinksKey = null
+        renderedCard = null
+        draftAttachments = store.draftAttachments()
+    }
+
     private fun render() {
         val context = reference
         findViewById<View>(R.id.reference_panel).visibility = if (context == null) View.GONE else View.VISIBLE
@@ -1649,6 +2744,10 @@ class MainActivity : Activity() {
         renderCard(answer)
         renderAnswer(answer)
         renderLinks(answer)
+        renderAnswerMedia(answer)
+        renderAttachments()
+        renderThreadPanel()
+        renderOutbox()
         promptCounter.text = getString(R.string.prompt_counter, prompt.length(), maxPromptChars)
         val undo = undoSnapshot
         promptAction.setText(if (undo != null) R.string.undo_prompt else R.string.clear_prompt)
@@ -1665,7 +2764,10 @@ class MainActivity : Activity() {
             else -> R.string.ask_again
         }
         send.setText(action)
-        send.isEnabled = requestCall == null && prompt.text.isNotBlank() && prompt.length() <= maxPromptChars
+        send.isEnabled = requestCall == null &&
+            (prompt.text.isNotBlank() || draftAttachments.isNotEmpty()) &&
+            prompt.length() <= maxPromptChars &&
+            (request?.canRetry != true || draftAttachments.isEmpty() || request.attachments.isNotEmpty())
         retry.setText(when {
             samePrompt -> R.string.ask_again
             request?.id != null -> R.string.check_reply
@@ -1773,17 +2875,17 @@ class MainActivity : Activity() {
                 cancelAutoRetry()
                 cancelCalls()
                 stopSpeech()
+                server = connection
+                resetPerServerUiState()
                 answer = store.answer()
                 reference = store.reference
                 pending = restoredPending()
+                pending?.threadId?.takeIf { tid -> store.threads().any { it.id == tid } }?.let(::switchToThreadSilently)
                 prompt.setText(store.draft)
                 refreshPins()
-                server = connection
                 restoreFailed = false
                 val cached = store.capabilities(connection.url)
                 applyCapabilities(cached ?: ServerCapabilities.FALLBACK)
-                renderedAnswerKey = null
-                renderedLinksKey = null
             }
             server = connection
             restoreFailed = false
@@ -1804,6 +2906,13 @@ class MainActivity : Activity() {
             showSavedServersDialog { picked ->
                 val connection = runCatching { Server.fromInput(picked) }.getOrNull() ?: return@showSavedServersDialog
                 if (applyConnection(connection) { report(it) }) dialog.dismiss()
+            }
+        }
+        fields.findViewById<Button>(R.id.scan_qr).setOnClickListener {
+            try {
+                qrScanLauncher.launch(Intent(this, QrScannerActivity::class.java))
+            } catch (_: ActivityNotFoundException) {
+                report(getString(R.string.qr_camera_unavailable))
             }
         }
 
@@ -1888,12 +2997,14 @@ class MainActivity : Activity() {
                 .setPositiveButton(R.string.delete_server) { _, _ ->
                     if (store.removeServer(target)) {
                         stopSpeech()
+                        cancelCalls()
+                        server = runCatching { store.server() }.getOrNull()
+                        resetPerServerUiState()
                         answer = store.answer()
                         reference = store.reference
                         pending = restoredPending()
                         prompt.setText(store.draft)
                         refreshPins()
-                        server = runCatching { store.server() }.getOrNull()
                         if (server == null) restoreFailed = false
                         render()
                         setStatus(getString(R.string.server_removed, target))
@@ -2114,27 +3225,15 @@ class MainActivity : Activity() {
             recreate()
         }
         fields.findViewById<Button>(R.id.local_data_export).setOnClickListener {
-            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "application/json"
-                putExtra(Intent.EXTRA_TITLE, "dorf-backup-${System.currentTimeMillis()}.json")
-            }
             try {
-                @Suppress("DEPRECATION")
-                startActivityForResult(intent, REQUEST_EXPORT_DATA)
+                exportDataLauncher.launch("dorf-backup-${System.currentTimeMillis()}.json")
             } catch (_: ActivityNotFoundException) {
                 setError(getString(R.string.export_failed), null)
             }
         }
         fields.findViewById<Button>(R.id.local_data_import).setOnClickListener {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "application/json"
-                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain"))
-            }
             try {
-                @Suppress("DEPRECATION")
-                startActivityForResult(intent, REQUEST_IMPORT_DATA)
+                importDataLauncher.launch(arrayOf("application/json", "text/plain"))
             } catch (_: ActivityNotFoundException) {
                 setError(getString(R.string.import_failed), null)
             }
@@ -2178,6 +3277,7 @@ class MainActivity : Activity() {
         flushDraft()
         server = runCatching { store.server() }.getOrNull()
         restoreFailed = false
+        resetPerServerUiState()
         pending = runCatching { restoredPending() }.getOrNull()
         answer = store.answer()
         reference = store.reference
@@ -2188,9 +3288,6 @@ class MainActivity : Activity() {
         prompt.setSelection(prompt.length())
         internalEdit = false
         draftDirty = false
-        renderedAnswerKey = null
-        renderedLinksKey = null
-        renderedCard = null
         refreshPins()
         applyCapabilities(server?.let { store.capabilities(it.url) } ?: ServerCapabilities.FALLBACK)
         render()
@@ -2243,15 +3340,13 @@ class MainActivity : Activity() {
                         stopSpeech()
                         runCatching { store.saveServer(Server.fromInput(targetServer)) }
                         server = runCatching { store.server() }.getOrNull()
+                        resetPerServerUiState()
                         pending = restoredPending()
                         answer = store.answer()
                         reference = store.reference
                         internalEdit = true
                         prompt.setText(store.draft)
                         internalEdit = false
-                        renderedAnswerKey = null
-                        renderedLinksKey = null
-                        renderedCard = null
                         refreshPins()
                         applyCapabilities(server?.let { store.capabilities(it.url) } ?: ServerCapabilities.FALLBACK)
                     }
@@ -2280,10 +3375,8 @@ class MainActivity : Activity() {
                 main.post {
                     online = true
                     updateOfflineBanner()
-                    val request = pending
-                    if (request != null && request.autoRetry && request.canRetry) {
-                        scheduleAutoRetry(request, 0L)
-                    }
+                    val retry = store.outbox().firstOrNull { it.autoRetry && it.canRetry }
+                    if (retry != null) scheduleAutoRetry(retry, 0L)
                 }
             }
 
@@ -2322,10 +3415,15 @@ class MainActivity : Activity() {
         val runnable = Runnable {
             retryRunnable = null
             if (!visible) return@Runnable
-            val current = pending ?: return@Runnable
-            if (current.key != request.key || !current.autoRetry || !current.canRetry) return@Runnable
+            val current = store.pendingByKey(request.key)
+            if (current == null || !current.autoRetry || !current.canRetry) {
+                render()
+                return@Runnable
+            }
             if (current.expiresNow()) {
-                pending = current.copy(autoRetry = false)
+                val expired = current.copy(autoRetry = false, nextAttemptAt = 0L)
+                store.savePending(expired, replace = false)
+                pending = restoredPending()
                 setError(getString(R.string.request_failed), null)
                 render()
                 return@Runnable
@@ -2333,8 +3431,20 @@ class MainActivity : Activity() {
             if (online == false) return@Runnable
             val connection = server ?: return@Runnable
             if (current.serverUrl != connection.url) return@Runnable
+            val front = store.pending()
+            if (front?.key != current.key || front.id != null) {
+                // Waiting behind another request: mark it ready to send when it reaches the front.
+                val ready = current.copy(
+                    resume = true, autoRetry = false, nextAttemptAt = 0L,
+                )
+                store.savePending(ready, replace = false)
+                pending = restoredPending()
+                render()
+                return@Runnable
+            }
             setProgress(getString(R.string.retrying_request))
-            runRequest(current.copy(resume = true), replace = false)
+            pending = current
+            runRequest(current.copy(resume = true, autoRetry = false, nextAttemptAt = 0L), replace = false)
         }
         retryRunnable = runnable
         if (delayMs <= 0L) main.post(runnable) else main.postDelayed(runnable, delayMs)
@@ -2345,6 +3455,7 @@ class MainActivity : Activity() {
         audioCall?.cancel()
         cancelCall?.cancel()
         capabilitiesCall?.cancel()
+        cancelMediaCalls()
         cancelStage()
         requestCall = null
         audioCall = null
@@ -2452,6 +3563,7 @@ class MainActivity : Activity() {
         val writer = Executors.newSingleThreadExecutor()
         var writesInFlight = 0 // main thread only
         const val CONNECTION_URL = "connection_url"
+        const val CAMERA_FILE = "camera_file"
         const val DICTATE_PROMPT = 1
         const val REQUEST_RECORD_AUDIO = 2
         const val REQUEST_NOTIFICATIONS = 3

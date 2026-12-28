@@ -96,7 +96,7 @@ class ReplyMonitorTest {
             assertTrue(store.savePending(request))
             api.enqueue(MockResponse().setBody("""{"response":"Legacy answer"}"""))
             val result = BackgroundReplyPoller.pollOnce(context, endpoint.url, request.key, ApiCall())
-            assertTrue(result is BackgroundPollResult.Ready)
+            assertTrue("result=$result", result is BackgroundPollResult.Ready)
             assertEquals("Legacy answer", PetStore(context).answer()?.text)
             assertTrue(PetStore(context).pending() == null)
             assertEquals("/api/fetch_response", api.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS)!!.path)
@@ -119,4 +119,41 @@ class ReplyMonitorTest {
         )
         assertFalse(store.answer() != null)
     }
+    @Test
+    fun `background poller handles a queued outbox item without losing earlier work`() {
+        MockWebServer().use { api ->
+            val endpoint = Server(api.url("/").toString().trimEnd('/'))
+            val store = PetStore(context, defaultUrl = "")
+            assertTrue(store.saveServer(endpoint))
+            val now = System.currentTimeMillis()
+            val first = PendingRequest(
+                "First", "monitor-1", now, id = "req-1", serverUrl = endpoint.url,
+            )
+            val second = PendingRequest(
+                "Second", "monitor-2", now, id = "req-2", serverUrl = endpoint.url,
+            )
+            assertTrue(store.savePending(first))
+            assertTrue(store.enqueuePending(second))
+            api.enqueue(MockResponse().setBody("""{"response":"Second answer"}"""))
+            val result = BackgroundReplyPoller.pollOnce(context, endpoint.url, second.key, ApiCall())
+            assertTrue("result=$result", result is BackgroundPollResult.Ready)
+            assertEquals("Second answer", PetStore(context).answer()?.text)
+            assertEquals(listOf("monitor-1"), PetStore(context).outbox().map { it.key })
+            assertEquals("/api/fetch_response", api.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS)!!.path)
+            assertEquals(first.key, BackgroundReplyPoller.nextResumable(context, endpoint.url)?.key)
+        }
+    }
+
+    @Test
+    fun `background poller next resumable skips paused and expired queue entries`() {
+        val endpoint = Server("https://queue-monitor.example")
+        val store = PetStore(context, defaultUrl = "")
+        assertTrue(store.saveServer(endpoint))
+        val now = System.currentTimeMillis()
+        assertTrue(store.savePending(PendingRequest("Paused", "paused", now, id = "p1", resume = false, serverUrl = endpoint.url)))
+        assertTrue(store.enqueuePending(PendingRequest("Expired", "expired", now - 3_600_001, id = "e1", serverUrl = endpoint.url)))
+        assertTrue(store.enqueuePending(PendingRequest("Ready", "ready", now, id = "r1", serverUrl = endpoint.url)))
+        assertEquals("ready", BackgroundReplyPoller.nextResumable(context, endpoint.url)?.key)
+    }
+
 }

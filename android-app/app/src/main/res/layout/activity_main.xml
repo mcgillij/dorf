@@ -81,6 +81,8 @@
             android:textColor="@color/gold"
             android:visibility="gone" />
 
+        <include layout="@layout/outbox_panel" />
+        <include layout="@layout/pane_threads" />
         <include layout="@layout/pane_prompt" />
         <include layout="@layout/pane_answer" />
     </LinearLayout>
