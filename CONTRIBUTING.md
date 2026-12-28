@@ -50,11 +50,25 @@ Run the same wrappers CI uses:
 ```sh
 just lint          # Ruff (client/API/root), bash -n, optional shellcheck, version + deps checks
 just test          # client + API pytest (with coverage) and root script tests
+just test-client   # client pytest suite only (with coverage)
+just test-api      # API pytest suite only (with coverage)
 just verify        # all of the above plus Godot; Android when ANDROID_HOME is set
 just deps-check    # dependency pins / shared bounds / lock drift
 just version-check # VERSION vs pyproject/contract/Godot/Android metadata
-just doctor        # environment + prerequisites + optional Kokoro import check
+just doctor        # environment + prerequisites + launcher/systemd log command
 ```
+
+## UI development without the full stack
+
+For desktop or Android UI work, `just mock-api` runs `api/mock_app.py` on
+`127.0.0.1:8100` with pure in-memory state: deterministic echo replies, fake
+request stages/queue positions, quick-check cards and links, cancellation,
+history, valid generated WAV speech, and SSE events. It needs no Discord
+credentials, Redis/Docker, or LM Studio and never contacts external services.
+Use `just api-watch` for the real API with uvicorn auto-reload on the same
+port; the desktop pet and Android app can point at either server. Logs for
+the real stack come from `just logs [component] [--lines N] [--since VALUE]`,
+which detects launcher vs systemd user units automatically.
 
 Targeted commands:
 

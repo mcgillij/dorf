@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-exec python scripts/manage_stack.py start "$@"
+echo "warning: ./startup is deprecated; use 'just up' or 'python -m scripts.manage_stack start'" >&2
+exec python3 -m scripts.manage_stack start "$@"

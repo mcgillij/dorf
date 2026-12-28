@@ -131,12 +131,22 @@ resolve that container from its original deployment before using Compose.
 The background launcher tracks the processes it starts in `.stack/`. If a
 foreground, systemd, or legacy process from this checkout is running, stop it
 from its original session before switching to the launcher. `just restart`
-restarts the app processes while Redis and Whisper keep running. `just stop`
-also stops the Compose containers from this checkout and keeps the Redis volume.
+stops and starts the full stack (Compose containers included); use
+`just restart --apps-only` to restart only the bot, worker, and API while
+Redis and Whisper keep running. `just stop` also stops the Compose containers
+from this checkout and keeps the Redis volume; `just stop --apps-only` stops
+only the app processes. `just up`, `just stop`, `just restart`, `just status`,
+and `just logs` all accept component selectors (`all`, `apps`, `bot`, `worker`,
+`api`, `redis`, `whisper`, `containers`).
 
-Use `just up-logs` for routine bot, worker and container output. The background
-bot writes its normal logs to the rotating `bot.log`. `just bot-logs` shows
-the separate stdout and stderr capture, including startup errors.
+Use `just logs` for routine bot, worker, and container output. It detects
+whether the checkout runs under the launcher or systemd user units and selects
+`tail` files, `journalctl --user`, or `docker compose logs` accordingly, with
+`--lines N` and `--since "30 min ago"` options:
+`just logs bot --lines 200 --since "30 min ago"`. The background bot writes
+its normal logs to the rotating `bot.log`; the launcher capture file
+`bot.nohup.log` is included for startup errors. `just up-logs`, `bot-logs`,
+`worker-logs`, and `docker-logs` remain thin aliases for `just logs` selectors.
 
 The launcher starts a small log reader for each app and container log
 follower. It rotates each `*.nohup.log` and the Redis and Whisper mirrors
@@ -155,9 +165,26 @@ endpoint to respond. `just status` also verifies the local API, bot and worker
 processes belong to this checkout.
 
 For the optional systemd workflow, run `just install-services` from `client/`.
-It renders the three user units with this checkout's paths and the Poetry
-executable on your PATH. It leaves the services disabled on first install.
-Run it again after moving the checkout or changing the Poetry executable.
+It renders three hardened user units with this checkout's paths and the Poetry
+executable on your PATH; paths with spaces or `%` are quoted/escaped safely.
+It leaves the services disabled on first install. The units set
+`UMask=0077`, `ProtectSystem=strict` with write access limited to the checkout
+runtime data and Poetry/Python caches, `PrivateTmp=true`,
+`NoNewPrivileges=true`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`,
+and `TimeoutStopSec=35`, and load the matching `.env` file when present
+(`EnvironmentFile=-...`; the applications still load dotenv themselves).
+Follow logs with `just logs` (or `journalctl --user -u <unit> -f` /
+`docker compose logs` for Redis and Whisper). Add optional limits such as
+`MemoryMax=2G` with `systemctl --user edit <unit>` instead of editing the
+rendered files. Do not mix systemd user units with `just up`; stop one
+workflow first. Re-run `just install-services` after moving the checkout or
+changing the Poetry executable.
+
+For UI work without the real stack, `just mock-api` (or
+`cd api && poetry run uvicorn mock_app:app --host 127.0.0.1 --port 8100 --reload`)
+serves the pet contract from pure memory with deterministic replies, stage
+progression, cancellation, quick-check cards/links, speech WAVs, and SSE
+events. No Discord credentials, Redis, Docker, or LM Studio are needed.
 
 ## Kokoro TTS on Arch and ROCm
 

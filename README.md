@@ -50,29 +50,69 @@ just check
 
 Redis listens on `127.0.0.1:6379`, Whisper on `127.0.0.1:9191`, and the pet API
 on `127.0.0.1:8100`. `just check` returns a failure if a dependency is unhealthy
-or an expected process or model is missing. From `client/`, `just up-logs`
-shows the stack logs.
+or an expected process or model is missing. `just logs` detects whether the
+stack is running under systemd user units or the manage_stack launcher and
+follows the right source. Component selectors are `all` (default), `apps`,
+`bot`, `worker`, `api`, `redis`, and `whisper` (plus `containers` for Redis +
+Whisper); pass `--lines N` and `--since "30 min ago"` for journal/Compose
+history, e.g. `just logs bot --lines 200 --since "30 min ago"`. Legacy aliases
+`client/just up-logs`, `bot-logs`, `worker-logs`, and `docker-logs` still work.
 
-From this top level, `just up` starts every service (the Redis and Whisper
-containers, the whisper worker, the bot, and the API), waits for the
-endpoints, and prints each component's status. `just status` prints that
-status on its own, and `just restart` stops and starts everything, containers
-included. Note that `just restart` from `client/` is narrower: it restarts
-only the app processes and leaves the Redis and Whisper containers as they
-are, so it cannot recover a stopped container.
+Both root and client `just up`, `just stop`/`just down`, `just restart`,
+`just status`, and `just logs` delegate to the single implementation in
+`client/scripts/manage_stack.py` with the same semantics. `just restart` is a
+full stop and start (containers included) from either directory; pass
+`--apps-only` to restart or stop only the bot, worker, and API while keeping
+Redis and Whisper running. Selectors such as `just stop bot` or `just up bot`
+narrow the action. The old `client/startup`, `client/kill`, and
+`client/restart` scripts remain as deprecated shims that warn and delegate to
+the launcher.
 
 Other root tasks: `just setup` installs both Poetry projects and creates any
 missing `.env` files with generated shared secrets (run `just init-env` on its
 own to fill only empty `.env` files); `just validate-env` checks required keys,
 permissions and matching Redis/API settings; `just doctor` also checks Docker,
-FFmpeg, the Whisper model and optional TTS; `just backup` writes a consistent
+FFmpeg, the Whisper model and optional TTS and reports the launcher-vs-systemd
+workflow with the matching log command; `just backup` writes a consistent
 SQLite/Chroma/Redis snapshot and `just restore <dir>` restores it. `just lint`
 and `just test` cover the client, API and root scripts, and `just verify` runs
 the same checks as CI (including Godot and, with `ANDROID_HOME` set, Android).
+Use `just test-client` or `just test-api` for narrower test loops.
 
-`just down` stops this checkout's background processes and Compose containers.
-Redis data stays in its volume. Run `./kill --apps-only` from `client/` to
-stop the bot, worker, and API while leaving Redis and Whisper available.
+`just stop`/`just down` stops this checkout's background processes and Compose
+containers; Redis data stays in its volume. Use `just stop --apps-only` to stop
+only the bot, worker, and API while leaving Redis and Whisper available.
+
+The optional systemd user units installed by `client/just install-services`
+are hardened (`UMask=0077`, `ProtectSystem=strict` with checkout/cache write
+paths, `PrivateTmp`, `NoNewPrivileges`, `RestrictAddressFamilies=AF_UNIX
+AF_INET AF_INET6`, `TimeoutStopSec=35`, optional `.env` loading). Do not mix
+systemd and the launcher; stop one workflow before switching. Follow logs with
+`just logs` (which uses `journalctl --user`/Compose in systemd mode) and add
+optional resource caps such as `MemoryMax=2G` with `systemctl --user edit
+<unit>`.
+
+## Mock API for UI development
+
+For desktop or Android UI work without Discord credentials, Redis/Docker, or
+LM Studio, run the self-contained in-memory mock API:
+
+```sh
+just mock-api
+# or from api/: poetry run uvicorn mock_app:app --host 127.0.0.1 --port 8100 --reload
+```
+
+`api/mock_app.py` serves the pet endpoints the clients use (`/api/health`,
+`/api/status`, `/api/pet/status`, `/api/capabilities`, `/api/version`,
+`/api/avatar_state`, `/api/process_query`, `/api/fetch_response`,
+`/api/requests` and `/api/requests/{id}`, cancel/purge, `/api/pet/requests/{id}`,
+`/api/pet/requests/{id}/speech`, `/api/tts/voices`, `/api/tts/{id}` with a valid
+generated WAV, and the SSE `/api/requests/{id}/events` stream). Replies are a
+deterministic echo/stub with simulated stage progression, queue positions,
+quick-check cards, links, cancellation, and in-memory history; state resets
+when the process restarts. The mock accepts requests without credentials and
+never contacts Redis, Discord, Docker, LM Studio, or the network. Use
+`just api-watch` for the real API with auto-reload on the same port.
 
 ## Run the desktop pet
 
@@ -120,6 +160,8 @@ client suite no longer needs dummy credentials exported.
 
 ```sh
 just test
+just test-client
+just test-api
 just lint
 bash scripts/verify.sh godot
 ```

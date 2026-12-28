@@ -217,3 +217,111 @@ def test_full_stop_targets_only_local_dependency_ids(monkeypatch, tmp_path):
 
     stop_processes.assert_called_once_with(apps_only=False)
     assert docker.call_args.args == ("docker", "stop", "our-redis")
+
+
+def test_component_selection_and_apps_only_rules():
+    assert manage_stack.select_components("all", False) == (
+        {"api", "worker", "bot"},
+        {"redis", "whisper"},
+    )
+    assert manage_stack.select_components("all", True) == (
+        {"api", "worker", "bot"},
+        set(),
+    )
+    assert manage_stack.select_components("apps", False) == (
+        {"api", "worker", "bot"},
+        set(),
+    )
+    assert manage_stack.select_components("derf", False) == ({"bot"}, set())
+    assert manage_stack.select_components("redis", False) == (set(), {"redis"})
+    assert manage_stack.select_components("containers", False) == (
+        set(),
+        {"redis", "whisper"},
+    )
+    with pytest.raises(manage_stack.StackError, match="--apps-only"):
+        manage_stack.select_components("redis", True)
+    with pytest.raises(manage_stack.StackError, match="--apps-only"):
+        manage_stack.select_components("containers", True)
+    with pytest.raises(ValueError, match="unknown component"):
+        manage_stack.select_components("bogus", False)
+
+
+def test_start_component_only_launches_selected_app(monkeypatch, tmp_path):
+    stack = manage_stack.Stack(tmp_path)
+    launched = []
+    monkeypatch.setattr(stack, "ensure_apps_are_managed", lambda: None)
+    monkeypatch.setattr(stack, "start_dependencies", Mock())
+    monkeypatch.setattr(
+        stack,
+        "launch",
+        lambda name, args, cwd, log: launched.append((name, args, cwd, log)),
+    )
+    stack.start(apps_only=False, component="bot")
+    assert [entry[0] for entry in launched] == ["bot"]
+    assert launched[0][1] == ("poetry", "run", "python", "derfbot.py")
+    stack.start_dependencies.assert_not_called()
+
+    launched.clear()
+    stack.start(apps_only=False, component="redis")
+    assert not launched
+    stack.start_dependencies.assert_called_once_with(("redis",))
+
+
+def test_stop_component_filters_processes_and_dependencies(monkeypatch, tmp_path):
+    stack = manage_stack.Stack(tmp_path)
+    monkeypatch.setattr(manage_stack, "checkout_app_pids", lambda _: {})
+    stack.stop_processes = Mock()
+    stack.stop_dependencies = Mock()
+    stack.stop(apps_only=False, component="api")
+    stack.stop_processes.assert_called_once_with(apps_only=False, names={"api"})
+    stack.stop_dependencies.assert_not_called()
+
+    stack.stop_processes.reset_mock()
+    stack.stop(apps_only=False, component="whisper")
+    stack.stop_processes.assert_not_called()
+    stack.stop_dependencies.assert_called_once_with(("whisper",))
+
+
+def test_restart_uses_full_semantics_by_default_and_apps_only_opt_in(monkeypatch, tmp_path):
+    stack = manage_stack.Stack(tmp_path)
+    stack.stop = Mock()
+    stack.start = Mock()
+    stack.restart()
+    stack.stop.assert_called_once_with(apps_only=False, component="all")
+    stack.start.assert_called_once_with(apps_only=False, component="all")
+
+    stack.stop.reset_mock()
+    stack.start.reset_mock()
+    stack.restart(apps_only=True)
+    stack.stop.assert_called_once_with(apps_only=True, component="all")
+    stack.start.assert_called_once_with(apps_only=True, component="all")
+
+
+def test_status_component_reports_workflow_and_process(monkeypatch, capsys, tmp_path):
+    class FakeLogs:
+        UNIT_BY_COMPONENT = {"bot": "derfbot.service"}
+
+        @staticmethod
+        def detect_workflow(_):
+            return type(
+                "Status",
+                (),
+                {
+                    "mode": "launcher",
+                    "systemd_units": {},
+                    "launcher_processes": {"bot": 4321},
+                    "unmanaged_processes": {},
+                    "units_installed": False,
+                },
+            )()
+
+        @staticmethod
+        def expand_components(value):
+            return (value,)
+
+    monkeypatch.setattr(manage_stack, "CLIENT_DIR", tmp_path)
+    monkeypatch.setattr(manage_stack, "_logs_module", lambda: FakeLogs)
+    assert manage_stack.main(["status", "bot"]) == 0
+    output = capsys.readouterr().out
+    assert "Stack workflow: launcher" in output
+    assert "bot          OK (launcher PID 4321)" in output

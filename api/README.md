@@ -170,6 +170,26 @@ poetry install
 poetry run uvicorn main:app --host 127.0.0.1 --port 8100
 ```
 
-From `client/`, `just api` runs the same command. `just install-services`
-renders the systemd user units with the local checkout and Poetry paths. See the
+From `client/`, `just api` runs the same command and `just logs api` follows
+the API log (launcher files or `journalctl --user` depending on the detected
+workflow). `just install-services` renders the hardened systemd user units with
+the local checkout and Poetry paths. See the
 [checkout setup](../README.md#set-up-a-checkout) for the full stack.
+
+## Mock sandbox
+
+For UI development without Redis, Discord, Docker, or LM Studio:
+
+```sh
+just mock-api
+# or: cd api && poetry run uvicorn mock_app:app --host 127.0.0.1 --port 8100 --reload
+```
+
+`mock_app.py` mirrors the pet endpoints (health/status, capabilities/version,
+avatar state, process_query/fetch_response, request state/history/cancel/purge,
+mobile status/speech, TTS voices and WAV download, and SSE events) from pure
+in-memory state. It returns deterministic echo/stub replies, simulates stages
+and queue positions, produces quick-check cards and links, generates a valid
+WAV for speech requests, requires no credentials by default, and performs no
+network or filesystem I/O. State resets on restart. `just api-watch` runs the
+real `main:app` with reload on the same port.

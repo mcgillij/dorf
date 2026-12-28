@@ -2,6 +2,7 @@
 # The bot stack lives in client/ (see client/Justfile).
 
 set shell := ["bash", "-uc"]
+set positional-arguments
 
 # Must match export_presets.cfg preset.0.name
 preset := "Linux"
@@ -32,27 +33,34 @@ export_path := "dist/dorf.x86_64"
 
 # Start the whole stack (redis + whisper containers, worker, bot, api),
 # wait for the endpoints, and print the status of every component.
-@up:
+# Pass a component selector or --apps-only as needed, e.g. `just up bot`.
+@up *args:
     python3 scripts/preflight.py validate
-    cd client && ./startup
+    (cd client && poetry run python -m scripts.manage_stack start "$@")
     just ready
     just status
 
-# Stop everything, including the redis and whisper containers
-@down:
-    cd client && ./kill
+# Stop everything, including the redis and whisper containers.
+# Use `just down --apps-only` to keep Redis and Whisper running.
+@down *args:
+    (cd client && poetry run python -m scripts.manage_stack stop "$@")
 
-# Full restart: stop and start every service, then show status.
-# Use this instead of client/'s `just restart`, which only restarts the
-# app processes and leaves redis/whisper containers as they are.
-@restart:
-    just down
-    just up
+# Alias for `just down`.
+@stop *args:
+    just down "$@"
+
+# Full restart: stop and start every selected service, then show status.
+# Both root and client `just restart` now use the same full-stack semantics;
+# pass --apps-only to restart only the app processes.
+@restart *args:
+    (cd client && poetry run python -m scripts.manage_stack restart "$@")
+    just status
 
 # Component status (redis, whisper, model, bot, worker, api).
-# Exits non-zero when something is unhealthy.
-@status:
-    cd client && poetry run python -m scripts.check_stack
+# Exits non-zero when something is unhealthy. Optional selectors:
+# all/apps/bot/worker/api/redis/whisper.
+@status *args:
+    (cd client && poetry run python -m scripts.manage_stack status "$@")
 
 # Wait for the API's Redis check and configured Whisper endpoint.
 @ready timeout="30":
@@ -92,6 +100,14 @@ export_path := "dist/dorf.x86_64"
 @test:
     bash scripts/verify.sh client-test api-test script-test
 
+# Run only the client pytest suite with coverage.
+@test-client:
+    bash scripts/verify.sh client-test
+
+# Run only the API pytest suite with coverage.
+@test-api:
+    bash scripts/verify.sh api-test
+
 # Lint client, API, root scripts/tests, shell scripts, version and dependency drift.
 @lint:
     bash scripts/verify.sh client-lint
@@ -128,6 +144,11 @@ export_path := "dist/dorf.x86_64"
 @api-watch:
     cd api && poetry run uvicorn main:app --host 127.0.0.1 --port 8100 --reload
 
-# Tail every stack log (redis, whisper server, worker, bot).
-@logs:
-    cd client && just up-logs
+# Run the in-memory mock API (no Discord/Redis/LM Studio) on :8100.
+@mock-api:
+    cd api && poetry run uvicorn mock_app:app --host 127.0.0.1 --port 8100 --reload
+
+# Tail logs for the running stack; detects systemd user units vs manage_stack.
+# Usage: just logs [all|apps|bot|worker|api|redis|whisper] [--lines N] [--since VALUE]
+@logs *args:
+    (cd client && poetry run python -m scripts.manage_stack logs "$@")

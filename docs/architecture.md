@@ -122,6 +122,23 @@ Whisper/LM Studio probes, optional Discord heartbeats, and component status;
 `GET /api/pet/status` checks auth, Redis, and the two pet queues. `just
 status`/`just check` combines these with local process discovery
 (`client/scripts/manage_stack.py`, `client/scripts/check_stack.py`).
+`manage_stack.py` is the single lifecycle implementation for
+start/stop/restart/status/logs with component selectors and `--apps-only`;
+root and client Justfiles and the deprecated `startup`/`kill`/`restart` shims
+delegate to it. `client/scripts/logs.py` detects launcher vs systemd user
+units (journal/Compose in systemd mode) and `scripts/preflight.py` reports the
+same workflow/log guidance. Optional hardened systemd user units live in
+`client/deploy/systemd/` and are rendered for the local checkout by
+`client/scripts/install_services.py`.
+
+### Development sandbox
+
+`api/mock_app.py` is a standalone FastAPI app for desktop/Android UI work
+without Discord credentials, Redis/Docker, or LM Studio. It keeps requests,
+history, cancellation, fake stage/queue progression, quick-check cards/links,
+speech state, valid generated WAV bytes, and SSE events in memory with a
+deterministic echo/stub model. It does not modify `api/main.py` or connect to
+external services; run it with `just mock-api` (`uvicorn mock_app:app`).
 
 ## Redis contract
 

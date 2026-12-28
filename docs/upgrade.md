@@ -47,13 +47,21 @@ environment values see [environment.md](environment.md).
 Stop producers/consumers before replacing code or changing payload formats.
 Use the workflow that owns the processes:
 
-- **Launcher:** from the repository root, `just down` (stops checkout
-  processes and this checkout's Compose containers; Redis volume stays).
-  `client/just stop` is equivalent; `client/just kill --apps-only` leaves
-  Redis/Whisper containers running if you intentionally preserve them.
+- **Launcher:** from the repository root or `client/`, `just stop` (or
+  `just down` in the root) stops checkout processes and this checkout's Compose
+  containers; Redis volume stays. Use `just stop --apps-only` to leave
+  Redis/Whisper running if you intentionally preserve them. Root and client
+  `just` recipes now call the same `client/scripts/manage_stack.py`
+  implementation; `just restart` is a full restart from either directory
+  (use `just restart --apps-only` for app-only restarts). The legacy
+  `client/startup`/`client/kill`/`client/restart` scripts warn and delegate.
 - **systemd user units:** `systemctl --user stop derfbot.service
   derf-whisper-worker.service dorf-api.service`. Do not mix systemd and the
-  launcher. Confirm no leftover processes before upgrade.
+  launcher. Confirm no leftover processes before upgrade. Re-run
+  `client/just install-services` after upgrading to refresh hardened unit
+  templates; follow logs with `just logs [component]` (or `journalctl --user
+  -u <unit>` in systemd mode) and add optional caps like `MemoryMax=2G` via
+  `systemctl --user edit <unit>`.
 
 Queue/format notes:
 
@@ -149,7 +157,7 @@ Decide before upgrading which boundary applies:
 
 Restore procedure (when restoring SQLite/Chroma from a backup):
 
-1. Stop all services (`just down` or systemd stop) and confirm no writers.
+1. Stop all services (`just stop`/`just down` or systemd stop) and confirm no writers. `just doctor` reports the active workflow and matching log command; `just logs` follows the correct source.
 2. `just restore <backup-dir>`; confirm the printed restored file list.
    Redis restore: stop Redis, deploy the backup RDB/volume as instructed by
    `scripts/backup.py`, then start Redis. This forfeits queue state since the

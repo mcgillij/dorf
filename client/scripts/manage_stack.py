@@ -18,10 +18,69 @@ WORKING_DIR_LABEL = "com.docker.compose.project.working_dir"
 SERVICE_LABEL = "com.docker.compose.service"
 SHUTDOWN_TIMEOUT_S = 35
 LAUNCH_LOG_MAX_BYTES = 50 * 1024 * 1024
+APP_COMPONENTS = ("api", "worker", "bot")
+COMPONENT_ALIASES = {
+    "all": "all",
+    "apps": "apps",
+    "app": "apps",
+    "bot": "bot",
+    "derf": "bot",
+    "derfbot": "bot",
+    "worker": "worker",
+    "stt": "worker",
+    "whisper-worker": "worker",
+    "whisper_worker": "worker",
+    "api": "api",
+    "dorf-api": "api",
+    "redis": "redis",
+    "whisper": "whisper",
+    "whisper-server": "whisper",
+    "whisper_server": "whisper",
+    "docker": "containers",
+    "containers": "containers",
+}
+APP_LAUNCHES = (
+    (
+        "api",
+        ("poetry", "run", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8100"),
+    ),
+    ("worker", ("poetry", "run", "python", "whisper_worker.py")),
+    ("bot", ("poetry", "run", "python", "derfbot.py")),
+)
 
 
 class StackError(Exception):
     pass
+
+
+def normalize_component(value: str | None) -> str:
+    key = (value or "all").strip().lower()
+    canonical = COMPONENT_ALIASES.get(key)
+    if canonical is None:
+        choices = ", ".join(("all", "apps", *APP_COMPONENTS, "redis", "whisper", "containers"))
+        raise ValueError(f"unknown component '{value}'; choose one of: {choices}")
+    return canonical
+
+
+def select_components(component: str | None, apps_only: bool) -> tuple[set[str], set[str]]:
+    canonical = normalize_component(component)
+    if canonical == "all":
+        if apps_only:
+            return set(APP_COMPONENTS), set()
+        return set(APP_COMPONENTS), set(DEPENDENCIES)
+    if canonical == "apps":
+        return set(APP_COMPONENTS), set()
+    if canonical == "containers":
+        if apps_only:
+            raise StackError("--apps-only cannot be combined with a container selector")
+        return set(), set(DEPENDENCIES)
+    if canonical in APP_COMPONENTS:
+        return {canonical}, set()
+    if apps_only:
+        raise StackError(
+            f"--apps-only cannot be combined with the {canonical} dependency selector"
+        )
+    return set(), {canonical}
 
 
 def checkout_app_pids(client_dir: Path) -> dict[str, set[int]]:
@@ -230,11 +289,15 @@ class Stack:
         self.save()
         print(f"Started {name} (PID {process.pid})")
 
-    def start(self, *, apps_only: bool) -> None:
-        self.ensure_apps_are_managed()
-        if not apps_only:
-            self.start_dependencies()
+    def start(self, *, apps_only: bool, component: str = "all") -> None:
+        app_names, dep_names = select_components(component, apps_only)
+        if app_names:
+            self.ensure_apps_are_managed()
+        if dep_names:
+            self.start_dependencies(tuple(dep_names))
             for service, container_id in self.owned_dependencies().items():
+                if service not in dep_names:
+                    continue
                 filename = "redis.log" if service == "redis" else "whisper_server.log"
                 self.launch(
                     f"{service}-logs",
@@ -243,26 +306,23 @@ class Stack:
                     f"logs/{filename}",
                 )
 
-        self.launch(
-            "api",
-            ("poetry", "run", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8100"),
-            self.client_dir.parent / "api",
-            "api.nohup.log",
-        )
-        self.launch(
-            "worker",
-            ("poetry", "run", "python", "whisper_worker.py"),
-            self.client_dir,
-            "whisper_worker.nohup.log",
-        )
-        self.launch(
-            "bot", ("poetry", "run", "python", "derfbot.py"), self.client_dir, "bot.nohup.log"
-        )
+        for name, args in APP_LAUNCHES:
+            if name not in app_names:
+                continue
+            cwd = self.client_dir.parent / "api" if name == "api" else self.client_dir
+            log = {
+                "api": "api.nohup.log",
+                "worker": "whisper_worker.nohup.log",
+                "bot": "bot.nohup.log",
+            }[name]
+            self.launch(name, args, cwd, log)
 
-    def stop_processes(self, *, apps_only: bool) -> None:
+    def stop_processes(self, *, apps_only: bool, names: set[str] | None = None) -> None:
         with ExitStack() as cleanup, selectors.DefaultSelector() as waiting:
             for name, record in tuple(self.processes.items()):
                 if apps_only and name.endswith("-logs"):
+                    continue
+                if names is not None and name not in names:
                     continue
                 fd = open_owned_process(record)
                 if fd is None:
@@ -288,11 +348,31 @@ class Stack:
                     print(f"Stopped {key.data}")
             self.save()
 
-    def stop(self, *, apps_only: bool) -> None:
-        self.ensure_apps_are_managed()
-        self.stop_processes(apps_only=apps_only)
-        if not apps_only:
-            self.stop_dependencies()
+    def stop(self, *, apps_only: bool, component: str = "all") -> None:
+        canonical = normalize_component(component)
+        app_names, dep_names = select_components(canonical, apps_only)
+        if canonical == "all":
+            self.ensure_apps_are_managed()
+            self.stop_processes(apps_only=apps_only)
+            if not apps_only:
+                self.stop_dependencies()
+            return
+        if app_names:
+            self.ensure_apps_are_managed()
+            if canonical == "apps":
+                self.stop_processes(apps_only=True)
+            else:
+                self.stop_processes(apps_only=False, names=app_names)
+            return
+        if dep_names:
+            followers = {f"{name}-logs" for name in dep_names}
+            if any(name in self.processes for name in followers):
+                self.stop_processes(apps_only=False, names=followers)
+            self.stop_dependencies(tuple(dep_names))
+
+    def restart(self, *, apps_only: bool = False, component: str = "all") -> None:
+        self.stop(apps_only=apps_only, component=component)
+        self.start(apps_only=apps_only, component=component)
 
     def stop_dependencies(self, services=DEPENDENCIES) -> None:
         containers = self.owned_dependencies()
@@ -301,18 +381,124 @@ class Stack:
             self.command("docker", "stop", *ids)
 
 
-def main() -> int:
+def _logs_module():
+    try:
+        from . import logs
+    except ImportError:
+        sibling = str(Path(__file__).resolve().parent)
+        if sibling not in sys.path:
+            sys.path.insert(0, sibling)
+        import logs
+    return logs
+
+
+def _run_logs(args, parser) -> int:
+    logs = _logs_module()
+    component = args.service or "all"
+    if args.apps_only:
+        if component == "all":
+            component = "apps"
+        else:
+            try:
+                canonical = normalize_component(component)
+            except ValueError as error:
+                parser.error(str(error))
+            if canonical not in ("apps", *APP_COMPONENTS):
+                parser.error("--apps-only only applies to app components or all/apps")
+    log_argv = [component]
+    if args.lines is not None:
+        log_argv.extend(["--lines", str(args.lines)])
+    if args.since is not None:
+        log_argv.extend(["--since", args.since])
+    if args.no_follow:
+        log_argv.append("--no-follow")
+    if args.print_command:
+        log_argv.append("--print-command")
+    return logs.main(log_argv)
+
+
+def _run_status(component: str) -> int:
+    logs = _logs_module()
+    workflow = logs.detect_workflow(CLIENT_DIR)
+    print(f"Stack workflow: {workflow.mode}")
+    if component == "all":
+        try:
+            from . import check_stack
+        except ImportError:
+            import check_stack
+        return check_stack.main()
+    selected = logs.expand_components(component)
+    healthy = True
+    for name in selected:
+        if name in APP_COMPONENTS:
+            if name in workflow.systemd_units:
+                ok, detail = True, (
+                    f"systemd {logs.UNIT_BY_COMPONENT[name]} ({workflow.systemd_units[name]})"
+                )
+            elif name in workflow.launcher_processes:
+                ok, detail = True, f"launcher PID {workflow.launcher_processes[name]}"
+            elif name in workflow.unmanaged_processes:
+                pids = ", ".join(str(pid) for pid in workflow.unmanaged_processes[name])
+                ok, detail = True, f"unmanaged PID {pids}"
+            else:
+                ok, detail = False, "not running"
+        else:
+            ok, detail = False, "not running"
+            try:
+                containers = Stack(CLIENT_DIR).owned_dependencies()
+                if name in containers:
+                    ok, detail = True, f"container {containers[name][:12]}"
+            except (StackError, OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+                detail = f"container check unavailable ({type(error).__name__})"
+        print(f"{name:<12} {'OK' if ok else 'FAIL'} ({detail})")
+        healthy = healthy and ok
+    return 0 if healthy else 1
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=("start", "stop", "restart", "dependency-up", "dependency-down")
+        "action",
+        choices=(
+            "start", "stop", "restart", "status", "logs", "dependency-up", "dependency-down"
+        ),
     )
-    parser.add_argument("service", nargs="?", choices=DEPENDENCIES)
+    parser.add_argument(
+        "service",
+        nargs="?",
+        help="component selector (all, apps, bot, worker, api, redis, whisper, containers)",
+    )
     parser.add_argument(
         "--apps-only", action="store_true", help="Leave Redis, Whisper, and log followers running"
     )
-    args = parser.parse_args()
-    if args.action.startswith("dependency-") != (args.service is not None):
-        parser.error("Specify a service only with dependency-up or dependency-down")
+    parser.add_argument("--lines", type=int, default=None, help="log lines (logs action)")
+    parser.add_argument("--since", default=None, help="journalctl/Compose --since (logs action)")
+    parser.add_argument(
+        "--no-follow", action="store_true", help="print recent logs and exit (logs action)"
+    )
+    parser.add_argument(
+        "--print-command",
+        "--dry-run",
+        dest="print_command",
+        action="store_true",
+        help="print the selected log command without running it",
+    )
+    args = parser.parse_args(argv)
+    if args.action == "logs":
+        return _run_logs(args, parser)
+    if args.action in ("dependency-up", "dependency-down"):
+        if args.service is None:
+            parser.error("Specify a service (redis or whisper) with dependency-up or dependency-down")
+        if args.service not in DEPENDENCIES:
+            parser.error("dependency actions require redis or whisper")
+        component = args.service
+    else:
+        try:
+            component = normalize_component(args.service)
+        except ValueError as error:
+            parser.error(str(error))
+        if args.action == "status":
+            return _run_status(component)
     try:
         stack = Stack(CLIENT_DIR)
         stack.runtime.mkdir(mode=0o700, exist_ok=True)
@@ -320,21 +506,19 @@ def main() -> int:
             fcntl.flock(lock, fcntl.LOCK_EX)
             stack.load()
             if args.action == "dependency-up":
-                stack.start_dependencies((args.service,))
+                stack.start_dependencies((component,))
             elif args.action == "dependency-down":
-                stack.stop_dependencies((args.service,))
+                stack.stop_dependencies((component,))
             elif args.action == "restart":
-                stack.stop(apps_only=True)
-                stack.start(apps_only=args.apps_only)
+                stack.restart(apps_only=args.apps_only, component=component)
             elif args.action == "stop":
-                stack.stop(apps_only=args.apps_only)
+                stack.stop(apps_only=args.apps_only, component=component)
             else:
-                stack.start(apps_only=args.apps_only)
+                stack.start(apps_only=args.apps_only, component=component)
     except (StackError, OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f"Stack operation failed: {error}", file=sys.stderr)
         return 1
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

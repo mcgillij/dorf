@@ -1,10 +1,14 @@
 # derfbot.service — user unit for the derf Discord bot.
-# OPT-IN: do NOT enable while ./startup (nohup) is running. ./startup's
-# guards prevent double-launch of itself, but systemd auto-restart would
-# fight ./kill (it would keep respawning the bot after a kill). Enabling
-# this unit replaces the nohup workflow entirely. Install with
-# `just install-services`, enable with:
+# OPT-IN: do NOT enable while the manage_stack launcher (just up) is running.
+# The launcher's guards prevent double-launch of itself, but systemd
+# auto-restart would fight `just down` (it would keep respawning the bot after
+# a stop). Enabling this unit replaces the launcher workflow entirely. Install
+# with `just install-services`, enable with:
 #   systemctl --user enable --now derfbot.service
+# Follow logs with: journalctl --user -u derfbot.service -f
+# Or from the repo root: just logs bot
+# The unit is rendered for this checkout; re-run `just install-services` after
+# moving the checkout or changing the Poetry executable.
 
 [Unit]
 Description=derf Discord bot (poetry venv, client stack)
@@ -14,7 +18,18 @@ After=network-online.target
 WorkingDirectory={root}/client
 # poetry shim, not the hashed venv path (breaks on any re-lock).
 ExecStart={poetry} run python derfbot.py
+# Optional .env loading is safe for KEY=VALUE files; the bot also loads
+# client/.env itself. Use `systemctl --user edit derfbot.service` for local
+# overrides or optional caps such as MemoryMax=2G / CPUQuota=200%.
+EnvironmentFile=-{client_env}
 NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+ProtectSystem=strict
+# Checkout runtime data (SQLite, logs, output) plus Poetry/Python caches.
+ReadWritePaths={client_path} -%h/.cache -%h/.local/share -%h/.config/pypoetry
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TimeoutStopSec=35
 Restart=on-failure
 RestartSec=5
 

@@ -5,6 +5,24 @@ All notable changes to DORF are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). The repository version source is
 the root `VERSION` file.
 
+## [Unreleased]
+
+### Added
+
+- Systemd user-unit hardening (UMask, ProtectSystem strict with scoped write
+  paths, private tmp, restricted address families, stop timeout, optional
+  `.env` loading) plus workflow-aware `just logs`/doctor selection and the
+  in-memory `api/mock_app.py` sandbox (`just mock-api`).
+- Root `just test-client`/`just test-api` recipes and updated UI development
+  guidance.
+
+### Changed
+
+- `client/scripts/manage_stack.py` is the single start/stop/restart/status/logs
+  implementation with component selectors and `--apps-only`; root and client
+  Justfiles share the same full-restart semantics, and `client/startup`,
+  `client/kill`, and `client/restart` are deprecated delegating shims.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

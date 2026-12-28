@@ -14,9 +14,11 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -318,6 +320,65 @@ def _last_line(text: str) -> str:
     return lines[-1][:200]
 
 
+
+def _load_client_logs(root_path: Path):
+    """Load the checkout's logs helper without requiring its package path."""
+    logs_path = root_path / "client" / "scripts" / "logs.py"
+    if not logs_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("dorf_logs", logs_path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+    except Exception:
+        sys.modules.pop("dorf_logs", None)
+        return None
+
+
+def workflow_check(root_path: Path) -> tuple[str, str]:
+    """Report launcher-vs-systemd state and the matching follow-log command."""
+    logs = _load_client_logs(root_path)
+    if logs is None:
+        return (
+            "PASS",
+            "Stack workflow: unavailable (client log helper not found); "
+            "log command: just logs",
+        )
+    client_dir = root_path / "client"
+    try:
+        workflow = logs.detect_workflow(client_dir)
+        if workflow.mode == "mixed":
+            return (
+                "WARN",
+                "Stack workflow: mixed (systemd user units and the manage_stack "
+                "launcher are both active); stop one workflow before using logs",
+            )
+        plan_mode, note = logs.resolve_log_mode(workflow)
+        plan = logs.build_log_plan(
+            plan_mode,
+            "all",
+            client_dir=client_dir,
+            lines=100,
+            since="",
+            follow=True,
+        )
+        command = " ; ".join(shlex.join(line) for line in plan.commands)
+        return (
+            "PASS" if workflow.mode in ("launcher", "systemd", "stopped") else "WARN",
+            f"Stack workflow: {workflow.mode} ({note}); log command: {command}",
+        )
+    except Exception as error:
+        return (
+            "WARN",
+            f"Stack workflow check unavailable ({type(error).__name__}); "
+            "log command: just logs",
+        )
+
+
 def check(
     root: str | os.PathLike[str], include_tts: bool = True
 ) -> list[tuple[str, str]]:
@@ -380,6 +441,8 @@ def check(
         results.append(
             ("WARN", "Whisper model is missing; run `just model` in client/")
         )
+
+    results.append(workflow_check(root_path))
 
     if not include_tts:
         results.append(("WARN", "Kokoro TTS import check skipped"))

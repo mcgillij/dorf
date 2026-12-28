@@ -1,6 +1,7 @@
 # Bootstrap / setup / run tasks for the DORF client stack. See README.md.
 
 set shell := ["bash", "-uc"]
+set positional-arguments
 
 whisper_model := "models/ggml-base.en.bin"
 
@@ -36,11 +37,11 @@ pull:
 
 # Start redis (persistent volume)
 redis-up:
-    python scripts/manage_stack.py dependency-up redis
+    poetry run python -m scripts.manage_stack dependency-up redis
 
 # Stop redis
 redis-down:
-    python scripts/manage_stack.py dependency-down redis
+    poetry run python -m scripts.manage_stack dependency-down redis
 
 # One-time: download the whisper model (~148MB) into ./models
 @model:
@@ -55,7 +56,7 @@ redis-down:
 
 # Stop the whisper.cpp server
 @whisper-down:
-    python scripts/manage_stack.py dependency-down whisper
+    poetry run python -m scripts.manage_stack dependency-down whisper
 
 # Run the whisper worker (STT queue consumer) in the foreground
 whisper-worker:
@@ -71,12 +72,16 @@ bot:
 @api:
     cd ../api && poetry run uvicorn main:app --host 127.0.0.1 --port 8100
 
+# Run the in-memory mock API (no Discord/Redis/LM Studio) on :8100.
+@mock-api:
+    cd ../api && poetry run uvicorn mock_app:app --host 127.0.0.1 --port 8100 --reload
+
 # Lint (ruff; same paths as CI, plus shell/version/dependency checks)
 @lint:
     cd .. && bash scripts/verify.sh client-lint
 
 @lint-fix:
-    poetry run ruff check --fix bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py scripts/install_services.py scripts/capture_log.py scripts/test_kokoro_tts.py ../api/main.py ../api/contract.py ../api/log_config.py ../api/tests ../scripts ../tests ../android-app/preflight.py ../android-app/tests
+    poetry run ruff check --fix bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py scripts/install_services.py scripts/logs.py scripts/capture_log.py scripts/test_kokoro_tts.py ../api/main.py ../api/mock_app.py ../api/contract.py ../api/log_config.py ../api/tests ../scripts ../tests ../android-app/preflight.py ../android-app/tests
 
 # Check dependency pins/shared bounds/lock consistency and root version metadata.
 @deps-check:
@@ -89,56 +94,65 @@ bot:
 bot-watch:
     poetry run watchmedo auto-restart -p "*.py" -R python -- derfbot.py
 
-# Start the full stack in the background: redis + whisper server + worker + bot
-up:
-    ./startup
+# --- stack lifecycle (single implementation: scripts/manage_stack.py) --------
+
+# Start the full stack in the background: redis + whisper server + worker + bot + api.
+# Supports component selectors (all/apps/bot/worker/api/redis/whisper) and --apps-only.
+@up *args:
+    poetry run python -m scripts.manage_stack start "$@"
 
 # Stop the background stack and its Compose containers. Keep the Redis volume.
-stop:
-    ./kill
+# Use `just stop --apps-only` to leave Redis/Whisper containers running.
+@stop *args:
+    poetry run python -m scripts.manage_stack stop "$@"
 
-# Restart the app processes while Redis and Whisper keep running.
-restart:
-    ./restart --apps-only
+# Alias for `just stop`.
+@down *args:
+    just stop "$@"
+
+# Restart selected components (default: full stack). Pass --apps-only to keep
+# Redis and Whisper containers running.
+@restart *args:
+    poetry run python -m scripts.manage_stack restart "$@"
+
+# Show stack workflow and health/status. Optional selectors as for `up`.
+@status *args:
+    poetry run python -m scripts.manage_stack status "$@"
 
 # Check the local services, model, and client processes.
 @check:
     poetry run python -m scripts.check_stack
 
-# Tail the bot log
-logs:
-    tail -f bot.log
+# Follow logs; detects systemd user units vs the manage_stack launcher.
+# Usage: just logs [all|apps|bot|worker|api|redis|whisper] [--lines N] [--since VALUE]
+@logs *args:
+    poetry run python -m scripts.manage_stack logs "$@"
 
-# Tail every stack log at once: redis + whisper server + STT worker + bot.
-# Container logs are mirrored to logs/ by `startup`/`up`.
-@up-logs:
-    mkdir -p logs
-    touch logs/redis.log logs/whisper_server.log
-    tail -F -n 15 logs/redis.log logs/whisper_server.log whisper_worker.nohup.log bot.log
+# Alias for `just logs` (all components).
+@up-logs *args:
+    poetry run python -m scripts.manage_stack logs all "$@"
 
-# Tail the docker-side logs only (redis + whisper server)
-@docker-logs:
-    mkdir -p logs
-    touch logs/redis.log logs/whisper_server.log
-    tail -F -n 15 logs/redis.log logs/whisper_server.log
+# Follow only the Compose container logs (redis + whisper).
+@docker-logs *args:
+    poetry run python -m scripts.manage_stack logs containers "$@"
 
-# Tail the background whisper worker log
-worker-logs:
-    tail -F whisper_worker.nohup.log
+# Follow the background whisper worker log.
+@worker-logs *args:
+    poetry run python -m scripts.manage_stack logs worker "$@"
 
-# Tail the background bot nohup log
-bot-logs:
-    tail -F bot.nohup.log
+# Follow the background bot log.
+@bot-logs *args:
+    poetry run python -m scripts.manage_stack logs bot "$@"
 
-# Opt-in: do NOT enable while ./startup (nohup) is running — systemd
-# auto-restart would fight ./kill. Enabling these replaces the nohup
-# workflow. Afterwards enable with:
-#   systemctl --user enable --now derfbot.service derf-whisper-worker.service
-# Install systemd user units (copy + daemon-reload, no enable/start).
+# Opt-in: do NOT enable while the manage_stack launcher (just up) is running.
+# Enabling these replaces the launcher workflow. Afterwards enable with:
+#   systemctl --user enable --now derfbot.service derf-whisper-worker.service dorf-api.service
+# Install hardened systemd user units (render + daemon-reload, no enable/start).
 @install-services:
-    python -m scripts.install_services
+    poetry run python -m scripts.install_services
     systemctl --user daemon-reload
-    @echo "installed (not enabled). enable with: systemctl --user enable --now derfbot.service derf-whisper-worker.service dorf-api.service"
+    @echo "installed hardened units (not enabled). enable with: systemctl --user enable --now derfbot.service derf-whisper-worker.service dorf-api.service"
+    @echo "logs: just logs [bot|worker|api] (systemd mode uses journalctl --user)"
 
 # Remove the systemd user units (disable + delete)
 @uninstall-services:

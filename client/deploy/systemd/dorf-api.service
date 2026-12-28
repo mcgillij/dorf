@@ -1,9 +1,13 @@
 # dorf-api.service — user unit for the FastAPI shim the Godot pet talks to.
-# OPT-IN (replaces ./startup's api launch). Install with `just
+# OPT-IN (replaces the launcher's api launch). Install with `just
 # install-services`, enable with:
 #   systemctl --user enable --now dorf-api.service
 # Install the API dependencies with `cd api && poetry install` first.
 # Reads api/.env relative to WorkingDirectory.
+# Follow logs with: journalctl --user -u dorf-api.service -f
+# Or from the repo root: just logs api
+# The unit is rendered for this checkout; re-run `just install-services` after
+# moving the checkout or changing the Poetry executable.
 
 [Unit]
 Description=dorf api (Godot pet <-> redis shim)
@@ -13,10 +17,21 @@ After=network-online.target
 WorkingDirectory={root}/api
 # poetry shim (not the hashed venv path — that breaks on any re-lock).
 ExecStart={poetry} run uvicorn main:app --host 127.0.0.1 --port 8100
-Restart=on-failure
-RestartSec=5
+# Optional .env loading is safe for KEY=VALUE files; the API also loads
+# api/.env itself. Use `systemctl --user edit dorf-api.service` for local
+# overrides or optional caps such as MemoryMax=1G.
+EnvironmentFile=-{api_env}
 NoNewPrivileges=true
 PrivateTmp=true
+UMask=0077
+ProtectSystem=strict
+# API runtime/output and the checkout's shared pet-speech output (AUDIO_OUTPUT_DIR),
+# plus Poetry/Python caches.
+ReadWritePaths={api_path} {client_path} -%h/.cache -%h/.local/share -%h/.config/pypoetry
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TimeoutStopSec=35
+Restart=on-failure
+RestartSec=5
 
 [Install]
 WantedBy=default.target
