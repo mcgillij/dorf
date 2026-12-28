@@ -964,11 +964,23 @@ def test_pydantic_models_are_strict_strings():
     with pytest.raises(ValidationError):
         main.ProcessQueryRequest.model_validate({"query": "   "})
     with pytest.raises(ValidationError):
-        main.ProcessQueryRequest.model_validate({"query": "hi", "context": {"question": "q", "answer": "a"}})
-    with pytest.raises(ValidationError):
         main.ProcessQueryRequest.model_validate(
             {"query": "hi", "client": "android", "context": {"question": "q"}}
         )
+    with pytest.raises(ValidationError):
+        main.ProcessQueryRequest.model_validate(
+            {"query": "hi", "context": {"question": " ", "answer": "a"}}
+        )
+    with pytest.raises(ValidationError):
+        main.ProcessQueryRequest.model_validate({"query": "hi", "language": "zz"})
+    desktop_followup = main.ProcessQueryRequest.model_validate(
+        {"query": "hi", "context": {"question": "q", "answer": "a"}}
+    )
+    assert desktop_followup.context.question == "q"
+    assert desktop_followup.client is None
+    assert main.ProcessQueryRequest.model_validate(
+        {"query": "hi", "language": "en-us"}
+    ).language == "en-US"
     with pytest.raises(ValidationError):
         main.FetchResponseRequest.model_validate({"unique_id": 42})
     parsed = main.ProcessQueryRequest.model_validate(

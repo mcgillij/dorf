@@ -20,7 +20,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bot import constants
-from bot.migrations import Migration, apply_migrations
+from bot.language import AUTO_LANGUAGE, validate_language_preference
+from bot.migrations import Migration, add_column_if_missing, apply_migrations
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,10 @@ _TIMEZONE_ERROR = (
     "Unknown timezone. Use an IANA name such as Europe/London, or auto."
 )
 
+def _add_language_column(conn: sqlite3.Connection) -> None:
+    add_column_if_missing(conn, "user_preferences", "language", "TEXT")
+
+
 PREFERENCES_MIGRATIONS = (
     Migration(
         1,
@@ -59,6 +64,11 @@ PREFERENCES_MIGRATIONS = (
             )
         """,
     ),
+    Migration(
+        2,
+        "add_language_preference",
+        apply=_add_language_column,
+    ),
 )
 
 
@@ -71,6 +81,7 @@ class UserPreferences:
     units: str = UNITS_METRIC
     location: str | None = None
     country: str | None = None
+    language: str = AUTO_LANGUAGE
     updated_at: str | None = None
 
 
@@ -214,7 +225,7 @@ def _fetch_row(user_id: int, path: str) -> UserPreferences | None:
     try:
         with closing(_connect(path)) as conn:
             row = conn.execute(
-                """SELECT timezone, units, location, country, updated_at
+                """SELECT timezone, units, location, country, language, updated_at
                    FROM user_preferences WHERE user_id = ?""",
                 (user_id,),
             ).fetchone()
@@ -223,13 +234,18 @@ def _fetch_row(user_id: int, path: str) -> UserPreferences | None:
         return None
     if not row:
         return None
-    tz_name, units, location, country, updated_at = row
+    tz_name, units, location, country, language_value, updated_at = row
+    try:
+        language = validate_language_preference(language_value)
+    except ValueError:
+        language = AUTO_LANGUAGE
     return UserPreferences(
         user_id=user_id,
         timezone=tz_name or None,
         units=units if units in VALID_UNITS else UNITS_METRIC,
         location=location or None,
         country=country or None,
+        language=language,
         updated_at=updated_at or None,
     )
 
@@ -258,11 +274,11 @@ def get_preferences(
 
 
 def set_preferences(user_id, db_path=None, **fields) -> UserPreferences:
-    """Validate and persist a subset of timezone/units/location/country."""
+    """Validate and persist a subset of timezone/units/location/country/language."""
     uid = _coerce_user_id(user_id)
     if uid is None:
         raise ValueError("user_id must be a positive integer")
-    allowed = {"timezone", "units", "location", "country"}
+    allowed = {"timezone", "units", "location", "country", "language"}
     unknown = sorted(set(fields) - allowed)
     if unknown:
         raise ValueError(f"Unknown preference field(s): {', '.join(unknown)}")
@@ -276,14 +292,16 @@ def set_preferences(user_id, db_path=None, **fields) -> UserPreferences:
         updates["location"] = validate_location(fields["location"])
     if "country" in fields:
         updates["country"] = validate_country(fields["country"])
+    if "language" in fields:
+        updates["language"] = validate_language_preference(fields["language"])
 
     path = resolve_db_path(db_path)
     updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     with closing(_connect(path)) as conn:
         conn.execute(
             """INSERT OR IGNORE INTO user_preferences
-               (user_id, timezone, units, location, country, updated_at)
-               VALUES (?, NULL, 'metric', NULL, NULL, ?)""",
+               (user_id, timezone, units, location, country, language, updated_at)
+               VALUES (?, NULL, 'metric', NULL, NULL, 'auto', ?)""",
             (uid, updated_at),
         )
         if updates:

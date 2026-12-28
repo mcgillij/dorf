@@ -5,6 +5,8 @@ import os
 import time
 from dataclasses import dataclass
 
+from bot import language as language_module
+
 VOICE_SPEECH_MAX_AGE_US = max(1, int(os.getenv("VOICE_SPEECH_MAX_AGE_S", "300"))) * 1_000_000
 
 
@@ -38,12 +40,13 @@ class SpeechRequest:
     started_at_us: int
     expires_at_us: int | None = None
     text_channel_id: int | None = None
+    language: str | None = None
 
     def is_expired(self) -> bool:
         return self.expires_at_us is not None and voice_time_us() >= self.expires_at_us
 
     def payload(self) -> dict:
-        return {
+        payload = {
             "guild_id": self.room.guild_id,
             "channel_id": self.room.channel_id,
             "persona": self.persona,
@@ -52,6 +55,9 @@ class SpeechRequest:
             "expires_at_us": self.expires_at_us,
             "text_channel_id": self.text_channel_id,
         }
+        if self.language is not None:
+            payload["language"] = self.language
+        return payload
 
     @classmethod
     def from_payload(cls, payload):
@@ -70,7 +76,23 @@ class SpeechRequest:
         text_channel_id = payload.get("text_channel_id")
         if text_channel_id is not None and (type(text_channel_id) is not int or text_channel_id <= 0):
             raise ValueError("Invalid speech source channel")
-        return cls(room, persona, payload["trace_id"], started_at_us, expires_at_us, text_channel_id)
+        language_value = payload.get("language")
+        if language_value is not None:
+            try:
+                language_value = language_module.validate_language(language_value)
+            except ValueError:
+                raise ValueError("Invalid speech language") from None
+            if language_value == language_module.AUTO_LANGUAGE:
+                language_value = None
+        return cls(
+            room,
+            persona,
+            payload["trace_id"],
+            started_at_us,
+            expires_at_us,
+            text_channel_id,
+            language_value,
+        )
 
 
 @dataclass(frozen=True)

@@ -8,7 +8,7 @@ from hashlib import sha256
 from time import perf_counter
 from pydub import AudioSegment
 
-from bot import personas
+from bot import language, personas
 from bot.config import AvatarState
 from bot.log_context import raw_request_id, request_id_context
 from bot.redis_client import async_redis_client
@@ -55,11 +55,14 @@ def _remove_opus(path):
         logger.warning("audio_worker.opus_cleanup_failed opus_path=%s", path, exc_info=True)
 
 
-def _synthesize_opus(text, tts_voice, opus_path) -> None:
+def _synthesize_opus(text, tts_voice, opus_path, lang=None) -> None:
     with tempfile.TemporaryDirectory(dir=os.path.dirname(opus_path)) as workdir:
         wav_path = os.path.join(workdir, "speech.wav")
         temporary_opus = os.path.join(workdir, "speech.opus")
-        synthesize(text, tts_voice, wav_path)
+        if lang:
+            synthesize(text, tts_voice, wav_path, lang=lang)
+        else:
+            synthesize(text, tts_voice, wav_path)
         convert_wav_to_opus(wav_path, temporary_opus)
         os.replace(temporary_opus, opus_path)
 
@@ -102,9 +105,27 @@ async def _synthesize_job(job: TTSJob, bot, tts_voice, opus_path) -> bool:
         started = perf_counter()
         loop = asyncio.get_running_loop()
         spoken = _spoken_text(job.text, speech.persona)
+        tts_plan = await asyncio.to_thread(
+            language.plan_tts_language,
+            TTS_PROVIDER,
+            tts_voice,
+            speech.language,
+        )
+        if tts_plan.fallback_reason:
+            logger.info(
+                "audio_worker.tts_language_fallback trace_id=%s language=%s reason=%s",
+                speech.trace_id,
+                tts_plan.language or "auto",
+                tts_plan.fallback_reason,
+            )
+        synth_args = [spoken, tts_plan.voice, opus_path]
+        if tts_plan.lang:
+            synth_args.append(tts_plan.lang)
         async with avatar_activity(bot, AvatarState.THINKING):
             await loop.run_in_executor(
-                _TTS_EXECUTOR, _synthesize_opus, spoken, tts_voice, opus_path
+                _TTS_EXECUTOR,
+                _synthesize_opus,
+                *synth_args,
             )
         logger.info(
             "audio_worker.synthesis_ready trace_id=%s unique_id=%s elapsed_ms=%d",

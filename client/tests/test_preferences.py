@@ -41,8 +41,9 @@ def test_preferences_migration_schema_and_round_trip(prefs_db):
         "location",
         "country",
         "updated_at",
+        "language",
     ]
-    assert versions == [1]
+    assert versions == [1, 2]
 
     defaults = preferences.get_preferences(42, db_path=prefs_db)
     assert defaults.user_id == 42
@@ -50,6 +51,7 @@ def test_preferences_migration_schema_and_round_trip(prefs_db):
     assert defaults.units == "metric"
     assert defaults.location is None
     assert defaults.country is None
+    assert defaults.language == "auto"
 
     saved = preferences.set_preferences(
         42,

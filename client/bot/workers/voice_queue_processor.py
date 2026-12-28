@@ -4,7 +4,7 @@ import logging
 import os
 from hashlib import sha256
 
-from bot import voice_ops
+from bot import preferences, server_config, voice_ops
 from bot.config import AvatarState, CHAT_CHANNEL_ID
 from bot.constants import (
     DERF_AUDIO_QUEUE,
@@ -141,6 +141,35 @@ async def _process_response(queue, raw, bot, summarizer_queue_name):
             _record_metric("responses_expired")
             speech = None
     audio_queue = NIC_AUDIO_QUEUE if persona == "nic" else DERF_AUDIO_QUEUE
+    requested_language = data.get("language")
+    if not isinstance(requested_language, str) or not requested_language.strip():
+        requested_language = None
+    user_language = None
+    if data.get("user_id") is not None:
+        try:
+            async with asyncio.timeout(2.0):
+                user_preferences = await asyncio.to_thread(
+                    preferences.get_preferences, data.get("user_id")
+                )
+            user_language = user_preferences.language
+        except Exception as error:
+            logger.warning(
+                "voice_pipeline.preferences_failed trace_id=%s error=%s",
+                trace_id,
+                type(error).__name__,
+            )
+    guild_language = None
+    try:
+        async with asyncio.timeout(2.0):
+            guild_language = await asyncio.to_thread(
+                server_config.get_guild_language, room.guild_id
+            )
+    except Exception as error:
+        logger.warning(
+            "voice_pipeline.guild_language_failed trace_id=%s error=%s",
+            trace_id,
+            type(error).__name__,
+        )
     logger.info(
         "voice_pipeline.dispatch trace_id=%s unique_id=%s persona=%s audio_queue=%s",
         trace_id, unique_id, persona, audio_queue,
@@ -163,6 +192,9 @@ async def _process_response(queue, raw, bot, summarizer_queue_name):
                     source="voice",
                     persona=persona,
                     speech=speech,
+                    language=requested_language,
+                    user_language=user_language,
+                    guild_language=guild_language,
                 ),
                 echo_prompt_to_chat=ECHO_PROMPT_TO_CHAT,
                 progress=progress,

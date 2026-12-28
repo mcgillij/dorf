@@ -73,17 +73,20 @@ def _emulate_speech(script, count, *args, fake):
         # Minimal replay/idempotency handling; detailed cooldown lives in the Lua script.
         return 1
     fake.set(marker, attempt, ex=main._PET_TTS_TTL_S)
-    fake.lpush(
-        queue,
-        json.dumps({
-            "unique_id": uid,
-            "response": text,
-            "expires_at": int(expires_at),
-            "attempt": attempt,
-        }),
-    )
     stage_key = f"request_stage:{uid}"
     stage = main._decode_marker(fake.get(stage_key))
+    job = {
+        "unique_id": uid,
+        "response": text,
+        "expires_at": int(expires_at),
+        "attempt": attempt,
+    }
+    language_meta = stage.get("language") if isinstance(stage, dict) else None
+    if isinstance(language_meta, dict):
+        lang = language_meta.get("speech_language")
+        if isinstance(lang, str) and lang and lang != "auto":
+            job["language"] = lang
+    fake.lpush(queue, json.dumps(job))
     if stage:
         stage["tts_status"] = "tts_queued"
         stage["tts_stage"] = "tts_queued"

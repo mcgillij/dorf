@@ -5,13 +5,22 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
 ## What it does
 
 - `POST /api/process_query` submits `{"query": ...}` and returns `{"unique_id": ...}`.
-  Desktop submissions use the Godot worker path. Android sends `"client":"android"` and can attach a `context` object with a previous `question` (up to 1,000 characters) and `answer` (up to 4,000).
+  Desktop submissions use the Godot worker path. Android sends `"client":"android"`. Both
+  Android and desktop requests may attach a `context` object with a previous `question`
+  (up to 1,000 characters) and `answer` (up to 4,000); malformed, blank, or oversized
+  context returns HTTP 422. Desktop follow-up context is injected into the prompt when no
+  stored memory history is active; memory continues to take precedence when enabled.
+  Clients may send an optional `language` code from the shared catalog (`auto`, `en`,
+  `en-US`, `en-GB`, `mr`, `hi`, `es`, `fr`, `de`, `pt`, `it`, `ja`, `zh`, `ko`, `ar`, `ru`).
+  Unsupported values return HTTP 422. `language` is carried in the queued task and resolved
+  in the worker as request > user preference > guild default > auto. Explicit `auto` detects
+  the input language with a deterministic lightweight heuristic and replies in that language.
   Clients may also send an optional `session_id` of 1–128 ASCII letters, digits, hyphens, or underscores
   to scope conversation memory. It is passed to the worker in the queued task. Pet memory
   takes effect only after `!memory pet on` (or `#memory pet on`) has enabled it.
   Send an `Idempotency-Key` header with 1–128 ASCII letters, digits, hyphens, or underscores
   to retry the same submission. The server returns the same ID for one hour.
-  Changing the client mode, question, context, or session ID on retry returns HTTP 409.
+  Changing the client mode, question, context, session ID, or language on retry returns HTTP 409.
   Prompts are limited to 4,000 characters and request bodies to 128 KiB. An
   unavailable worker, a full global queue, or a full per-client queue returns
   HTTP 503 with machine-readable codes `worker_offline` or `queue_full`. A
@@ -23,7 +32,7 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   return HTTP 503 with code `queue_unavailable`.
 - `POST /api/fetch_response` takes `{"unique_id": ...}` and returns `{"response": ...}`
   or HTTP 504 after 125 seconds. Pet answers can be fetched again for one hour.
-- Mobile results include `speech_on_demand: true`. **Service health** and **GPU load** also return a `card` with a Unix timestamp (`checked_at`) and labeled readings. Service health checks the worker’s `SERVICE_URLS`, or Dorf API/Redis and Whisper when the list is empty.
+- Mobile results include `speech_on_demand: true`. **Service health** and **GPU load** also return a `card` with a Unix timestamp (`checked_at`) and labeled readings. Service health checks the worker’s `SERVICE_URLS`, or Dorf API/Redis and Whisper when the list is empty. Matching quick-check prompts (`Service health`, `GPU load`) from authenticated desktop requests are also routed to `pet_check_queue`; legacy unauthenticated desktop mode stays on the normal model path and never gains host diagnostics. Built-in checks skip automatic speech synthesis.
 - `GET /api/pet/requests/{unique_id}` reports the mobile request’s stage. While running, it can be `queued`, `working`, `checking_services`, `checking_gpu`, or `generating`; the published reply determines `ready`, `failed`, or `cancelled`. Expired or unknown IDs return HTTP 404. Existing mobile stage values stay compatible.
 - `GET /api/requests` is the authenticated (legacy local mode allowed) recent
   request history. `?limit=` defaults to 20 and is bounded to 1..50 (HTTP 422
@@ -69,7 +78,13 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   HTTP 200 and `redis: true`. `just check` uses these deep checks and skips
   unconfigured optional components.
 - `GET /api/pet/status` checks access, Redis, and both pet reply workers for Android’s **Test** button. It returns HTTP 503 when authentication is unconfigured or a reply worker is unavailable.
-- `GET /api/version` (alias `GET /api/v1/version`) returns the API version, git SHA, contract schema version, and advertised features including effective limits, admission codes, rate limits, and request history settings. `GET /api/capabilities` (alias `GET /api/v1/capabilities`) returns feature flags (`request_cancel`, `unified_stages`, `streaming: false`, `tts_on_demand`, `request_history`, `request_purge`, `admission_feedback`, `scoped_clients`, `per_client_rate_limit`, `per_client_queue_limit`) plus limits (prompt/body/follow-up limits, queue limits, effective TTLs, rate-limit/quota values, history bounds), `admission`, `rate_limits`, `history`, `purge`, and `clients` metadata so clients can feature-gate new behavior without changing `/api/pet/status`. Existing `/api`, `/api/health`, and `/api/status` paths keep working.
+- `GET /api/version` (alias `GET /api/v1/version`) returns the API version, git SHA, contract schema version, and advertised features including effective limits, admission codes, rate limits, and request history settings. `GET /api/capabilities` (alias `GET /api/v1/capabilities`) returns feature flags (`request_cancel`, `unified_stages`, `streaming: false`, `tts_on_demand`, `request_history`, `request_purge`, `admission_feedback`, `scoped_clients`, `per_client_rate_limit`, `per_client_queue_limit`, `language_preferences`, `translation`, `desktop_followup_context`, `desktop_quick_checks`) plus `context_clients`, `quick_check_clients`, the `languages` catalog/default, and limits (prompt/body/follow-up limits, queue limits, effective TTLs, rate-limit/quota values, history bounds, admin dead-letter bounds), `admission`, `rate_limits`, `history`, `purge`, and `clients` metadata so clients can feature-gate new behavior without changing `/api/pet/status`. Existing `/api`, `/api/health`, and `/api/status` paths keep working.
+- `GET /metrics` is an optional Prometheus text-exposition endpoint. It is disabled by default and returns HTTP 404 unless `METRICS_ENABLED=true`. When `METRICS_TOKEN` is configured, scrapers must send `Authorization: Bearer <token>` or `X-Metrics-Token`; the comparison is constant-time and ordinary pet/desktop tokens are not accepted as metrics tokens. Metrics cover queue depths/limits, worker readiness/heartbeat ages, dead-letter counts, bounded request-history outcome/latency aggregates, TTS provider errors/failure markers, voice/avatar and Discord heartbeat activity markers, Redis availability/latency, and API uptime/version. Prompts, answers, context, dead-letter payloads, and tokens are never exposed; Redis outages return HTTP 200 with `dorf_metrics_redis_up 0` plus static metrics. See [docs/monitoring.md](../docs/monitoring.md) for scrape and alert examples.
+- `GET /api/admin/queues` (admin token required) returns depths, limits, and in-flight counts for every contract queue.
+- `GET /api/admin/deadletters?queue=...&limit=...` (admin token required) returns bounded, redacted dead-letter counts and metadata samples. `limit` is 1..100 (default 20); unknown queues return HTTP 422 (`invalid_queue`). Payloads, prompts, answers, and raw items are stripped and replaced with safe metadata plus size/redaction counts.
+- `POST /api/admin/deadletters/{queue}/requeue?limit=...` (admin token required) moves up to `limit` (1..100, default 20) valid dead letters to their mapped work queues. Invalid/unmappable records are skipped and reported only by reason. `POST /api/admin/deadletters/{queue}/purge?limit=...` removes up to `limit` items from the head of the queue. Both are bounded and return counts/destination summaries without payload content.
+- `GET /api/admin/config` (admin token required) returns a non-secret summary of API version/uptime, capabilities/limits, language catalog, TTS provider summary, persona defaults, auth/token configuration booleans, Redis host/db/password-configured flag, and request history/rate-limit/TTL settings. Token values, passwords, prompt text, and payloads are never returned.
+- All `/api/admin/*` routes require the dedicated `DORF_ADMIN_TOKEN`; ordinary `DORF_API_TOKEN`/`DORF_CLIENT_TOKENS` credentials are rejected (HTTP 403). When `DORF_ADMIN_TOKEN` is unset the admin API is disabled (HTTP 503, code `admin_disabled`). Missing/wrong tokens return HTTP 401 (code `unauthorized`); Redis failures return HTTP 503 (`queue_unavailable`). Every admin call emits a structured `admin.audit actor=... action=... target=... outcome=...` log line (with `code` on errors) and never logs payload content or tokens.
 
 ## API contract
 
@@ -110,6 +125,9 @@ The API reads this file relative to `main.py`.
 | `CLIENT_RATE_WINDOW_S` | no | Fixed rate-limit window in seconds (env > contract `client_rate_window_s`, default 60). |
 | `CLIENT_QUEUE_LIMIT` | no | Per-caller queue cap inside the global queue limit (env > contract `client_queue_limit`, default 4); `0` disables the per-client cap. |
 | `ADMISSION_RETRY_AFTER_MIN_S` / `ADMISSION_RETRY_AFTER_MAX_S` | no | Bounds for adaptive `Retry-After` on queue admission failures (contract defaults 1 / 30). |
+| `METRICS_ENABLED` | no | Set to `true`/`1`/`yes`/`on` to expose `GET /metrics`. Disabled by default (opt-in). |
+| `METRICS_TOKEN` | no | Optional Bearer/`X-Metrics-Token` token for `/metrics`; compared in constant time and separate from pet tokens. |
+| `DORF_ADMIN_TOKEN` | no | Dedicated token for `/api/admin/*`. Unset disables the admin API with HTTP 503. Never share with ordinary pet/desktop tokens by default. |
 
 Retention and quota values are resolved at startup with `env > shared
 contract`. Both `api/main.py` and `client/bot/constants.py` read the same
@@ -118,6 +136,17 @@ variables and contract defaults so the API and response worker stay in sync.
 Bind the API to loopback when using Serve identity. Other processes on the server are trusted. A user-owned phone signed in to the allowed account can use the private HTTPS route. With this setting enabled, protected routes require that login or a valid desktop token. Leaving both settings empty retains the legacy unauthenticated local mode.
 
 For model tools, a valid token or the configured Serve identity grants access to host diagnostics and container logs. Legacy unauthenticated desktop requests can use time and weather only. The API derives this permission from authentication and ignores any permission flag in the request body. Upgrade the [bot worker](../client/README.md#diagnostic-tools) before or alongside the API so it enforces the permission on queued jobs.
+
+## Language pipeline
+
+The bot stores per-user language in `preferences.db` and per-guild defaults in `server_config.db`.
+Discord users can run `!language` / `#language` (show), `language set <code>` (user preference),
+and `language guild <code>` (Manage Server; guild default). `auto` detects the input language.
+The worker resolves request > user preference > guild default > auto, answers in English or the
+target language, translates the reply with the local translation wrappers when needed, and passes
+the effective language to TTS when the provider supports it. Unsupported TTS languages fall back
+to the default voice and record the reason in request stage metadata (`language.tts`). Existing
+`translate_indian`/`translate_english` commands keep working as aliases of `to_english`/`to_marathi`.
 
 ## Run
 

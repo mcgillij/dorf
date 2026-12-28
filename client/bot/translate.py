@@ -10,9 +10,19 @@ class Translate(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @commands.command(name="translate_indian", aliases=["tr", "archa"])
+    @commands.command(
+        name="to_english",
+        aliases=[
+            "translate_to_english",
+            "translate_indian",
+            "tr",
+            "archa",
+            "marathi_to_english",
+            "from_marathi",
+        ],
+    )
     async def translate_to_english(self, ctx, *, text: str):
-        """Translates from Marathi to English"""
+        """Translate Marathi text to English (alias: translate_indian, tr)."""
         try:
             translated_text = await translate_to_english(text)
         except Exception as e:
@@ -24,9 +34,19 @@ class Translate(commands.Cog):
         # send the message back to the channel
         await ctx.send(f"{translated_text}")
 
-    @commands.command(name="translate_english", aliases=["tra", "rarcha"])
+    @commands.command(
+        name="to_marathi",
+        aliases=[
+            "translate_to_marathi",
+            "translate_english",
+            "tra",
+            "rarcha",
+            "english_to_marathi",
+            "to_indian",
+        ],
+    )
     async def translate_to_indian(self, ctx, *, text: str):
-        """Translates from English to Marathi"""
+        """Translate English text to Marathi (alias: translate_english, tra)."""
         try:
             translated_text = await translate_to_indian(text)
         except Exception as e:
