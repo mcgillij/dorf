@@ -70,7 +70,7 @@ pytest-cov = "^7.0"
 testpaths = ["tests"]
 
 [tool.coverage.run]
-source = ["bot", "whisper_worker.py", "derfbot.py"]
+source = ["bot", "whisper_worker", "derfbot"]
 
 [tool.coverage.report]
 fail_under = 75
