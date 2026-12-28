@@ -181,6 +181,12 @@ class PetApi(BaseHTTPRequestHandler):
                 "git_sha": "abcdef1234567890",
                 "components": {"workers": {"status": "ok"}},
             })
+        elif path == "/api/latest-release":
+            self.reply({"tag_name": "v9.9.9"})
+        elif path == "/api/latest-release-same":
+            self.reply({"tag_name": "v0.1.0"})
+        elif path == "/api/latest-release-bad":
+            self.reply({"tag_name": "banana"})
         elif path == "/api/avatar_state":
             if prefix == "/retry":
                 self.server.retry_polls += 1
@@ -280,6 +286,7 @@ def main():
                             DORF_HISTORY_FILE=str(history_path),
                             DORF_REQUEST_FILE=str(request_path),
                             DORF_WINDOW_FILE=str(window_path),
+                            DORF_SUMMON_FILE=str(Path(state_dir) / "dorf_summon"),
                         ),
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90,
                     )
@@ -340,6 +347,9 @@ def main():
         assert any(method == "GET" and path == "/api/health" for method, path in server.requests)
         assert server.retry_polls >= 1
         assert any(path == "/small/api/capabilities" for _, path in server.requests)
+        assert any(method == "GET" and path == "/api/latest-release" for method, path in server.requests)
+        assert any(method == "GET" and path == "/api/latest-release-same" for method, path in server.requests)
+        assert any(method == "GET" and path == "/api/latest-release-bad" for method, path in server.requests)
         assert state_path.is_file()
         assert memory_path.is_file()
         assert settings_path.is_file()

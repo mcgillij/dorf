@@ -12,6 +12,7 @@ config_version=5
 
 config/version="0.1.0"
 config/name="DORF"
+config/description="DORF desktop pet — ask your local DORF assistant from the desktop"
 run/main_scene="res://bot.tscn"
 config/features=PackedStringArray("4.8", "Mobile")
 boot_splash/show_image=false

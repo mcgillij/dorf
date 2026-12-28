@@ -1,5 +1,7 @@
 extends Window
 
+const MarkdownView := preload("res://prefab/markdown_view.gd")
+
 signal audio_mute_toggled(muted: bool)
 signal audio_stop_requested
 signal audio_replay_requested
@@ -24,7 +26,7 @@ const HINT_ENTER_SEND := "Enter sends · Shift+Enter newline · Up/Down history"
 const HINT_SHORTCUT_SEND := "Ctrl+Enter sends · Up/Down history"
 
 @onready var text_input: TextEdit = %text_input
-@onready var response: TextEdit = %response
+@onready var response: MarkdownView = %response
 @onready var status: Label = %RequestStatus
 @onready var send_button: Button = %SendButton
 @onready var retry_button: Button = %RetryButton
@@ -85,6 +87,8 @@ func _ready() -> void:
 	_draft_timer.timeout.connect(save_state)
 	add_child(_draft_timer)
 	_build_extra_ui()
+	if response != null:
+		response.link_clicked.connect(_on_response_link_clicked)
 	text_input.text_changed.connect(_on_text_changed)
 	text_input.gui_input.connect(_on_text_input_gui_input)
 	enter_check.toggled.connect(_on_enter_to_send_toggled)
@@ -260,6 +264,9 @@ func set_links(links: Array) -> void:
 		links_box.add_child(button)
 
 func _on_link_button_pressed(url: String) -> void:
+	link_open_requested.emit(url)
+
+func _on_response_link_clicked(url: String) -> void:
 	link_open_requested.emit(url)
 
 func show_connection_status(text: String, offline: bool) -> void:
@@ -593,7 +600,6 @@ func show_response(text: String, links: Array = []) -> void:
 	_has_response = not text.strip_edges().is_empty()
 	status.text = ""
 	response.text = text
-	response.tooltip_text = text
 	set_links(links)
 	if follow_up_button != null:
 		follow_up_button.visible = _follow_up_supported and _has_response

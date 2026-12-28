@@ -9,6 +9,15 @@ the root `VERSION` file.
 
 ### Added
 
+- Godot desktop pet batch 10: dedicated drawing frames plus blink/idle
+  variation, hover highlight, petting reaction, and drag tilt reaction;
+  lightweight Markdown answer rendering with clickable links while keeping
+  Copy working; opt-in OS desktop notifications for hidden replies (safe argv,
+  timeout, headless no-op); status/tray indicator when supported plus optional
+  `yad` Linux fallback and summon-file global-hotkey helper; persisted
+  hide-from-taskbar toggle; About dialog with version metadata and manual
+  update check with offline handling; Windows/macOS export presets, Linux
+  `.desktop`/icon assets, and release documentation.
 - Systemd user-unit hardening (UMask, ProtectSystem strict with scoped write
   paths, private tmp, restricted address families, stop timeout, optional
   `.env` loading) plus workflow-aware `just logs`/doctor selection and the
