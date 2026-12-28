@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DORF
+GenericName=Desktop Pet
+Comment=Ask DORF from your desktop
+Exec=dorf
+Icon=dorf
+Terminal=false
+Categories=Utility;
+Keywords=assistant;pet;chat;dorf;
+StartupNotify=false

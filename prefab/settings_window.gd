@@ -1,7 +1,8 @@
 extends Window
 
-signal saved(url: String, token: String, auto_open: bool)
+signal saved(url: String, token: String, auto_open: bool, notifications: bool)
 signal test_requested(url: String, token: String)
+signal about_requested
 
 var url_edit: LineEdit
 var token_edit: LineEdit
@@ -9,14 +10,16 @@ var feedback_label: Label
 var details_label: Label
 var version_label: Label
 var auto_open_check: CheckBox
+var notifications_check: CheckBox
+var about_button: Button
 var test_button: Button
 var save_button: Button
 var close_button: Button
 
 func _init() -> void:
 	title = "Connection settings"
-	size = Vector2i(560, 390)
-	min_size = Vector2i(420, 320)
+	size = Vector2i(560, 440)
+	min_size = Vector2i(420, 340)
 	visible = false
 	close_requested.connect(hide)
 
@@ -52,6 +55,10 @@ func _ready() -> void:
 	auto_open_check = CheckBox.new()
 	auto_open_check.text = "Open the prompt window when a reply arrives"
 	box.add_child(auto_open_check)
+	notifications_check = CheckBox.new()
+	notifications_check.text = "Desktop notification when a reply arrives while hidden"
+	notifications_check.tooltip_text = "Opt in to notify-send (Linux), osascript (macOS), or PowerShell (Windows)."
+	box.add_child(notifications_check)
 
 	var buttons := HBoxContainer.new()
 	buttons.add_theme_constant_override("separation", 8)
@@ -64,6 +71,10 @@ func _ready() -> void:
 	save_button.text = "Save offline"
 	save_button.pressed.connect(_on_save_pressed)
 	buttons.add_child(save_button)
+	about_button = Button.new()
+	about_button.text = "About…"
+	about_button.pressed.connect(func() -> void: about_requested.emit())
+	buttons.add_child(about_button)
 	close_button = Button.new()
 	close_button.text = "Close"
 	close_button.pressed.connect(hide)
@@ -84,12 +95,13 @@ func _ready() -> void:
 	version_label.add_theme_font_size_override("font_size", 11)
 	box.add_child(version_label)
 
-func show_settings(url: String, token: String, details: String, auto_open: bool, version_text: String) -> void:
+func show_settings(url: String, token: String, details: String, auto_open: bool, version_text: String, notifications := false) -> void:
 	url_edit.text = url
 	token_edit.text = token
 	details_label.text = details
 	version_label.text = version_text
 	auto_open_check.button_pressed = auto_open
+	notifications_check.button_pressed = notifications
 	set_feedback("")
 	if not visible:
 		popup_centered()
@@ -116,5 +128,5 @@ func _on_test_pressed() -> void:
 	test_requested.emit(url_edit.text.strip_edges(), token_edit.text)
 
 func _on_save_pressed() -> void:
-	saved.emit(url_edit.text.strip_edges(), token_edit.text, auto_open_check.button_pressed)
+	saved.emit(url_edit.text.strip_edges(), token_edit.text, auto_open_check.button_pressed, notifications_check.button_pressed)
 	hide()

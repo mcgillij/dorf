@@ -8,7 +8,8 @@ Documentation: [architecture](docs/architecture.md) ·
 [environment reference](docs/environment.md) ·
 [runbook](docs/runbook.md) · [upgrade and rollback](docs/upgrade.md) ·
 [Discord setup](docs/discord-setup.md) · [voice pipeline](docs/voice-pipeline.md) ·
-[contributing](CONTRIBUTING.md) · [changelog](CHANGELOG.md) · [MIT license](LICENSE).
+[contributing](CONTRIBUTING.md) · [release notes](docs/release.md) ·
+[changelog](CHANGELOG.md) · [MIT license](LICENSE).
 The running API serves interactive OpenAPI docs at
 `http://127.0.0.1:8100/docs` and the schema at `/openapi.json`. Reply work is
 split into explicit source queues (Discord text, Android generation, desktop
@@ -135,26 +136,40 @@ godot --path . --editor
 
 Run the main scene in the editor or use `godot --path .` after importing the
 project. `just export` builds the Linux binary once the Godot export templates
-are installed. The [API reference](api/README.md) describes the pet endpoints.
+are installed. `export_presets.cfg` also contains `Windows Desktop` and `macOS`
+presets; see the [release and distribution notes](docs/release.md) for export
+commands, artifact layout, Linux `.desktop`/icon installation, and signing
+notes. The [API reference](api/README.md) describes the pet endpoints.
 
 The desktop pet discovers `/api/capabilities` (falling back to `/api/version`)
 and uses conservative local behavior when a server does not advertise optional
 features. When available, the prompt window shows request stages, queue
 position, elapsed time, TTS progress, server result links, quick-check buttons,
-and a follow-up reference strip. **Pause waiting** stops the local wait while
-keeping the accepted request ID recoverable; **Cancel request** asks the server
-to cancel an accepted request. **Check for reply** resumes waiting after a
-pause, a timeout, or a restart. Accepted requests, per-server transcript
-history, audio volume/mute preferences, and window positions persist under
-`user://` (`DORF_SETTINGS_FILE`, `DORF_REQUEST_FILE`, `DORF_HISTORY_FILE`,
+and a follow-up reference strip. Answers render lightweight Markdown (headings,
+bold/italic, inline and fenced code, lists, blockquotes, links and bare URLs)
+with clickable links in a scrollable view; Copy still copies the reply. The
+pet has dedicated drawing frames plus blink/idle variation, hover highlight,
+petting reaction on click, and a tilt/drag reaction. **Pause waiting** stops the
+local wait while keeping the accepted request ID recoverable; **Cancel request**
+asks the server to cancel an accepted request. **Check for reply** resumes
+waiting after a pause, a timeout, or a restart. Accepted requests, per-server
+transcript history, audio volume/mute preferences, and window positions persist
+under `user://` (`DORF_SETTINGS_FILE`, `DORF_REQUEST_FILE`, `DORF_HISTORY_FILE`,
 `DORF_STATE_FILE` and `DORF_WINDOW_FILE` override individual files). The
-Settings dialog tests `/api/health` and shows server capabilities and version;
+Settings dialog tests `/api/health`, shows server capabilities and version, and
+offers opt-in desktop notifications when a hidden reply arrives (via
+`notify-send`, `osascript`, or PowerShell; safe argv, bounded timeout/body).
 **Test** works before saving and **Save offline** persists a connection without
 the server being reachable. The connection indicator reconnects with bounded
 backoff, honors `Retry-After`, and offers a manual retry. Right-click the pet
-for Settings, History, Mute, Reset position, Always on top and Quit; drag the
-pet to move it. Hidden replies show a badge on the pet and can optionally open
-the prompt window when they arrive.
+for Settings, History, Mute, Reset position, Always on top, Hide from taskbar,
+About DORF (version, license, manual update check with offline handling) and
+Quit; drag the pet to move it. Hidden replies show a badge on the pet and can
+optionally open the prompt window when they arrive. A tray/status indicator is
+enabled when Godot/OS supports it (optional `yad` fallback on Linux). Godot has
+no native global-hotkey API; bind `packaging/linux/dorf-summon.sh` (or use the
+`DORF_SUMMON_FILE` fallback) from your desktop environment — see
+[release notes](docs/release.md#tray-taskbar-and-global-hotkey-support).
 
 ## Verify changes
 

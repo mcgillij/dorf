@@ -24,7 +24,7 @@ func _ready() -> void:
 	await _wait_for(func(): return pet._state_poll_interval > pet.STATE_POLL_S, 3.0)
 	pet.set_process(false)
 	await pet._sleep_s(4.0)
-	assert(pet.current_state == "drawing" and pet.dorf.animation == &"thinking")
+	assert(pet.current_state == "drawing" and pet.dorf.animation == &"drawing")
 	pet.set_process(true)
 
 	# Speech is published after the original 30s budget. Replay must only
@@ -508,6 +508,179 @@ func _ready() -> void:
 	var reloaded_memory := ConfigFile.new()
 	assert(reloaded_memory.load(pet.memory_path) == OK)
 	assert(reloaded_memory.get_value("memory", "session_id", "") == pet._memory_session_id)
+
+	# ---- Batch 10: pet life visuals, Markdown, tray/notifications, About/updates ----
+	var frames: SpriteFrames = pet.dorf.sprite_frames
+	assert(frames.has_animation(&"drawing") and frames.get_frame_count(&"drawing") == 2)
+	assert(frames.get_frame_texture(&"drawing", 0) != frames.get_frame_texture(&"drawing", 1))
+	assert(frames.has_animation(&"idle") and frames.get_frame_count(&"idle") >= 4)
+	assert(frames.get_frame_texture(&"idle", 2) != frames.get_frame_texture(&"idle", 0))
+	assert(frames.has_animation(&"happy") and frames.has_animation(&"dragged"))
+	assert(pet.dorf.is_local_point_over_pet(Vector2.ZERO))
+	assert(not pet.dorf.is_local_point_over_pet(Vector2(9000, 9000)))
+
+	# Hover scales and tints the pet; leaving restores it.
+	pet._on_pet_hover_changed(true)
+	assert(pet._hovered)
+	await pet._sleep_s(0.2)
+	assert(pet.dorf.scale.x > pet.BASE_PET_SCALE.x)
+	pet._on_pet_hover_changed(false)
+	await pet._sleep_s(0.2)
+	assert(is_equal_approx(pet.dorf.scale.x, pet.BASE_PET_SCALE.x))
+	# Petting plays the happy reaction and returns to the base state machine.
+	pet._play_pet_reaction(&"happy")
+	assert(pet._reaction_active and pet.dorf.animation == &"happy")
+	pet._finish_pet_reaction()
+	assert(not pet._reaction_active)
+	assert(pet.dorf.animation in [&"idle", &"thinking", &"talking", &"drawing"])
+	# Dragging tilts the pet with the dragged frame, then settles back.
+	pet._on_pet_drag_started()
+	assert(pet._drag_active and pet.dorf.animation == &"dragged")
+	await pet._sleep_s(0.2)
+	assert(pet.dorf.rotation_degrees > 1.0)
+	pet._on_pet_drag_finished()
+	assert(not pet._drag_active and pet.dorf.animation != &"dragged")
+	await pet._sleep_s(0.2)
+	assert(is_zero_approx(pet.dorf.rotation_degrees))
+
+	# Lightweight Markdown parser: formatting, lists, code, links and escaping.
+	var Markdown = preload("res://prefab/markdown.gd")
+	var bb: String = Markdown.to_bbcode(
+		"# Title\n\n**bold** and *italic* and `code`\n\n- one\n1. two\n\n"
+		+ "[link](https://example.com/docs)\n\n```gdscript\nvar x = [1]\n```\n\n<script>[x]</script>"
+	)
+	assert(bb.contains("[font_size=22][b]Title[/b][/font_size]"))
+	assert(bb.contains("[b]bold[/b]") and bb.contains("[i]italic[/i]"))
+	assert(bb.contains("[code]code[/code]"))
+	assert(bb.contains("• one") and bb.contains("1. two"))
+	assert(bb.contains("[url=https://example.com/docs]link[/url]"))
+	assert(bb.contains("<script>[lb]x[rb]</script>"))
+	assert(not bb.contains("<script>[x]"))
+	var plain_rendered: String = Markdown.plain_text("## Head **bold** [docs](https://example.com)")
+	assert(plain_rendered.contains("Head") and plain_rendered.contains("bold") and plain_rendered.contains("docs"))
+	assert(not plain_rendered.contains("**") and not plain_rendered.contains("]("))
+
+	var markdown_view = preload("res://prefab/markdown_view.gd").new()
+	add_child(markdown_view)
+	markdown_view.text = "See **bold** and [docs](https://example.com/docs) & `x`"
+	assert(markdown_view.text == "See **bold** and [docs](https://example.com/docs) & `x`")
+	assert(markdown_view.get_rendered_bbcode().contains("[b]bold[/b]"))
+	assert(markdown_view.get_rendered_plain_text().contains("docs"))
+	var clicked: Array = []
+	markdown_view.link_clicked.connect(func(url: String) -> void: clicked.append(url))
+	markdown_view._on_meta_clicked("https://example.com/docs")
+	markdown_view._on_meta_clicked("javascript:alert(1)")
+	assert(clicked == ["https://example.com/docs"])
+	markdown_view.queue_free()
+
+	var markdown_answer := "**Markdown answer** with [link](https://example.com/md) and `code`"
+	pw.show_response(markdown_answer, ["https://example.com/md"])
+	assert(pw.response.text == markdown_answer)
+	assert(pw.response.get_rendered_bbcode().contains("[b]Markdown answer[/b]"))
+	assert(pw.response.get_rendered_plain_text().contains("Markdown answer"))
+	pw._on_copy_answer_pressed()
+	assert(pw.status.text == "Answer copied.")
+
+	# Desktop notifications: command builders are safe (argv, no shell) and opt-in persists.
+	var linux_cmd: Dictionary = pet._build_notification_command("DORF", "hello $HOME; rm -rf /", "Linux")
+	assert(linux_cmd["program"] == "timeout")
+	var linux_args: Array = linux_cmd["args"]
+	assert(linux_args[0] == "5s" and linux_args[1] == "notify-send")
+	assert(linux_args[4] == "DORF" and linux_args[5] == "hello $HOME; rm -rf /")
+	var mac_cmd: Dictionary = pet._build_notification_command("DORF", "quote \" and \\", "macOS")
+	assert(mac_cmd["program"] == "osascript")
+	assert(str(mac_cmd["args"][1]).contains("\\\""))
+	var win_cmd: Dictionary = pet._build_notification_command("DORF", "it's ready", "Windows")
+	assert(win_cmd["program"] == "powershell")
+	assert(str(win_cmd["args"][-1]).contains("it''s ready"))
+	assert(pet._notification_body("question", "line1\nline2 " + "x".repeat(220)).length() <= 190)
+	assert(pet._build_notification_command("", "", "UnknownOS").is_empty())
+	pet._notify_reply_hidden("question", "answer")  # headless no-op even when opt-in
+
+	pet._on_settings_requested()
+	await get_tree().process_frame
+	assert(pet._settings_window.notifications_check != null)
+	pet._settings_window.notifications_check.button_pressed = true
+	pet._settings_window.save_button.emit_signal("pressed")
+	await pet._sleep_s(0.1)
+	assert(pet._notifications_enabled)
+	pet._load_connection_settings(false)
+	assert(pet._notifications_enabled)
+	pet._on_settings_requested()
+	await get_tree().process_frame
+	assert(pet._settings_window.notifications_check.button_pressed)
+	pet._settings_window.close_button.emit_signal("pressed")
+
+	# Status indicator is guarded headless; tray click and hide-from-taskbar persist.
+	assert(pet._status_indicator == null)
+	if pw.visible:
+		pet.toggle_window()
+	assert(not pw.visible)
+	pet._on_status_indicator_pressed(MOUSE_BUTTON_LEFT, Vector2i.ZERO)
+	assert(pw.visible)
+	pet._on_status_indicator_pressed(MOUSE_BUTTON_LEFT, Vector2i.ZERO)
+	assert(not pw.visible)
+	var before_hide: bool = pet._hide_from_taskbar
+	pet._on_pet_menu_id_pressed(pet.MENU_HIDE_FROM_TASKBAR)
+	assert(pet._hide_from_taskbar != before_hide)
+	assert(get_window().popup_wm_hint == pet._hide_from_taskbar)
+	pet._save_window_state()
+	var win_cfg := ConfigFile.new()
+	assert(win_cfg.load(pet.window_path) == OK)
+	assert(bool(win_cfg.get_value("window", "hide_from_taskbar", false)) == pet._hide_from_taskbar)
+	var saved_hide: bool = pet._hide_from_taskbar
+	pet._hide_from_taskbar = not saved_hide
+	pet._load_window_state()
+	assert(pet._hide_from_taskbar == saved_hide)
+	assert(get_window().popup_wm_hint == saved_hide)
+
+	# Summon file fallback works and constructs a safe Linux tray/yad command.
+	var summon_path := OS.get_environment("DORF_SUMMON_FILE")
+	if summon_path.is_empty():
+		summon_path = OS.get_temp_dir().path_join("dorf_summon_test_%d" % OS.get_process_id())
+	pet.summon_path = summon_path
+	if pw.visible:
+		pet.toggle_window()
+	var summon_file := FileAccess.open(pet.summon_path, FileAccess.WRITE)
+	assert(summon_file != null)
+	summon_file.store_string("summon")
+	summon_file.close()
+	pet._check_summon_request()
+	assert(pw.visible)
+	assert(not FileAccess.file_exists(pet.summon_path))
+	var tray_cmd: Dictionary = pet._build_linux_tray_command(pet.summon_path)
+	assert(tray_cmd["program"] == "yad")
+	var tray_args: Array = tray_cmd["args"]
+	assert(str(tray_args[-1]).begins_with("--command=touch "))
+	assert(str(tray_args[-1]).contains(pet.summon_path))
+
+	# About dialog and update checks (newer, same, unexpected, offline).
+	assert(pet.APP_VERSION == "0.1.0")
+	pet._on_about_requested()
+	await get_tree().process_frame
+	assert(pet._about_window.visible)
+	assert(pet._about_window.version_label.text.contains("0.1.0"))
+	assert(pet._about_window.godot_label.text.begins_with("Godot "))
+	assert(pet._about_window.license_label.text.contains("MIT"))
+	pet.update_url = current_base + "/api/latest-release"
+	pet._check_for_updates()
+	await _wait_for(func(): return pet._about_window.update_status_label.text.contains("Update available"), 5.0)
+	assert(pet._about_window.update_status_label.text.contains("9.9.9"))
+	assert(not pet._about_window.check_updates_button.disabled)
+	pet.update_url = current_base + "/api/latest-release-same"
+	pet._check_for_updates()
+	await _wait_for(func(): return pet._about_window.update_status_label.text.contains("up to date"), 5.0)
+	pet.update_url = current_base + "/api/latest-release-bad"
+	pet._check_for_updates()
+	await _wait_for(func(): return pet._about_window.update_status_label.text.contains("unexpected"), 5.0)
+	pet.update_url = "http://127.0.0.1:1/releases/latest"
+	pet._check_for_updates()
+	await _wait_for(func(): return pet._about_window.update_status_label.text.contains("Offline") or pet._about_window.update_status_label.text.contains("reach"), 6.0)
+	assert(not pet._about_window.update_status_label.text.is_empty())
+	assert(not pet._about_window.check_updates_button.disabled)
+	pet._about_window.close_button.emit_signal("pressed")
+	assert(not pet._about_window.visible)
+	pet.update_url = pet.DEFAULT_UPDATE_URL
 
 	print("Desktop pet checks passed")
 	get_tree().quit()

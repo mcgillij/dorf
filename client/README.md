@@ -110,10 +110,13 @@ settings with Manage Messages permission where noted:
   pet also keeps per-server connection settings/tokens in
   `user://dorf_settings.cfg`, recent transcript entries in
   `user://dorf_history.cfg`, recoverable accepted requests in
-  `user://dorf_request.cfg` and window positions in `user://dorf_window.cfg`
-  (`DORF_SETTINGS_FILE`, `DORF_HISTORY_FILE`, `DORF_REQUEST_FILE` and
-  `DORF_WINDOW_FILE` override those paths). Clear transcript history from the
-  pet's History window; it is local to each server URL.
+  `user://dorf_request.cfg` and window positions/taskbar preference in
+  `user://dorf_window.cfg` (`DORF_SETTINGS_FILE`, `DORF_HISTORY_FILE`,
+  `DORF_REQUEST_FILE`, `DORF_WINDOW_FILE` and `DORF_SUMMON_FILE` override
+  those paths). Opt-in hidden-reply desktop notifications persist in
+  `dorf_settings.cfg`; the About dialog uses `DORF_UPDATE_URL` for manual
+  update checks. Clear transcript history from the pet's History window; it is
+  local to each server URL.
 
 Mode changes, shared channel/room clears, and pet controls require Manage
 Messages in a server (room/pet controls must come from the configured server,

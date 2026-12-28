@@ -29,6 +29,9 @@ not automatically loaded by the bot or API; export `DORF_API_URL` and
 | `DORF_HISTORY_FILE` | no | `user://dorf_history.cfg` | Godot per-server reply transcript/history file override. |
 | `DORF_REQUEST_FILE` | no | `user://dorf_request.cfg` | Godot accepted/pending request recovery record override. |
 | `DORF_WINDOW_FILE` | no | `user://dorf_window.cfg` | Godot window/pet position persistence override. |
+| `DORF_SUMMON_FILE` | no | `user://dorf_summon` | Godot summon-file path used by the optional global-hotkey fallback (`packaging/linux/dorf-summon.sh` writes it; the pet toggles the prompt and removes it). |
+| `DORF_UPDATE_URL` | no | `https://api.github.com/repos/mcgillij/dorf/releases/latest` | Godot About dialog update-check endpoint override (expects `tag_name` or `version` JSON; manual/offline-safe). |
+| `PATH` | no | system | Used by the Godot pet to locate optional desktop helpers (`notify-send`, `timeout`, `osascript`, PowerShell, or `yad`). |
 | `DORF_LEGACY_URL` / `DORF_RETRY_URL` / `DORF_SMALL_URL` | test-only | empty | Loopback API prefixes injected by `tests/test_desktop_pet.py` for legacy/retry/capability-regression scenarios. |
 | `DORF_VERSION` | no | `VERSION` / contract | Optional bot/API version display override (bot also accepts `BOT_VERSION`/`VERSION`; API also accepts `DORF_API_VERSION`/`API_VERSION`/`APP_VERSION`). |
 | `VERSION` / `BOT_VERSION` | no | `0.1.0` | Bot `about`/`version` command display override. The repository version source is the tracked `VERSION` file. |

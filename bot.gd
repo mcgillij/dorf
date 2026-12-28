@@ -14,8 +14,17 @@ var api_token := ""
 var dorf_idle := load("res://assets/images/dorf.png")
 var dorf_talking := load("res://assets/images/dorf_talking.png")
 var dorf_thinking := load("res://assets/images/dorf_thinking.png")
+var APP_VERSION := str(ProjectSettings.get_setting("application/config/version", "0.1.0"))
 
-const APP_VERSION := "0.1.0"
+const DEFAULT_UPDATE_URL := "https://api.github.com/repos/mcgillij/dorf/releases/latest"
+const UPDATE_URL_ENV := "DORF_UPDATE_URL"
+const DEFAULT_SUMMON_PATH := "user://dorf_summon"
+const SUMMON_PATH_ENV := "DORF_SUMMON_FILE"
+const NOTIFICATION_TIMEOUT_S := 5
+const PET_REACTION_S := 0.8
+const BASE_PET_SCALE := Vector2(0.25, 0.25)
+const HOVER_PET_SCALE := Vector2(0.265, 0.265)
+const DRAG_PET_SCALE := Vector2(0.27, 0.27)
 const STATE_POLL_S := 0.5
 const STATE_BACKOFF_MAX_S := 8.0
 const STATE_BACKOFF_HARD_MAX_S := 30.0
@@ -43,6 +52,8 @@ const MENU_MUTE := 3
 const MENU_RESET_POSITION := 4
 const MENU_ALWAYS_ON_TOP := 5
 const MENU_QUIT := 6
+const MENU_ABOUT := 7
+const MENU_HIDE_FROM_TASKBAR := 8
 
 var _state_poll_interval := STATE_POLL_S
 var time_accumulator: float = 0.0
@@ -56,10 +67,26 @@ var _status_http: AwaitableHTTPRequest
 var _cancel_http: AwaitableHTTPRequest
 var _cap_http: AwaitableHTTPRequest
 var _probe_http: AwaitableHTTPRequest
+var _update_http: AwaitableHTTPRequest
 var _settings_window
 var _history_window
+var _about_window
 var _pet_menu: PopupMenu
 var _new_reply_badge: Label
+var _status_indicator: StatusIndicator
+var _linux_tray_pid := -1
+var _reaction_timer: Timer
+var _reaction_tween: Tween
+var _hover_tween: Tween
+var _drag_tween: Tween
+var _reaction_active := false
+var _drag_active := false
+var _hovered := false
+var _notifications_enabled := false
+var _hide_from_taskbar := true
+var _summon_check_accum := 0.0
+var update_url := DEFAULT_UPDATE_URL
+var summon_path := ""
 # A newly submitted query invalidates an older audio download.
 var _tts_fetch_seq := 0
 var _tts_loading := false
@@ -119,6 +146,10 @@ func _ready() -> void:
 	history_path = _resolve_override_path(HISTORY_PATH_ENV, DEFAULT_HISTORY_PATH)
 	request_path = _resolve_override_path(REQUEST_PATH_ENV, DEFAULT_REQUEST_PATH)
 	window_path = _resolve_override_path(WINDOW_PATH_ENV, DEFAULT_WINDOW_PATH)
+	summon_path = _resolve_override_path(SUMMON_PATH_ENV, DEFAULT_SUMMON_PATH)
+	var env_update := OS.get_environment(UPDATE_URL_ENV).strip_edges()
+	if not env_update.is_empty():
+		update_url = env_update
 	_load_connection_settings(true)
 	_load_memory_session()
 	_capabilities = _default_capabilities()
@@ -130,11 +161,18 @@ func _ready() -> void:
 	_cancel_http = _new_http(10.0)
 	_cap_http = _new_http(5.0)
 	_probe_http = _new_http(5.0)
+	_update_http = _new_http(5.0)
+	_reaction_timer = Timer.new()
+	_reaction_timer.one_shot = true
+	_reaction_timer.timeout.connect(_finish_pet_reaction)
+	add_child(_reaction_timer)
 	_build_settings_window()
 	_build_history_window()
+	_build_about_window()
 	_build_pet_menu()
 	_build_badge()
 	_load_window_state()
+	_build_status_indicator()
 	_audio_muted = prompt_window.audio_muted
 	_audio_volume = prompt_window.audio_volume
 	_tts_player.volume_db = linear_to_db(maxf(_audio_volume, 0.001))
@@ -164,6 +202,13 @@ func _build_settings_window() -> void:
 	add_child(_settings_window)
 	_settings_window.saved.connect(_on_settings_saved)
 	_settings_window.test_requested.connect(_on_settings_test_requested)
+	_settings_window.about_requested.connect(_on_about_requested)
+
+func _build_about_window() -> void:
+	_about_window = preload("res://prefab/about_window.gd").new()
+	add_child(_about_window)
+	_about_window.update_check_requested.connect(_check_for_updates)
+	_about_window.open_releases_requested.connect(_on_open_releases)
 
 func _build_history_window() -> void:
 	_history_window = preload("res://prefab/history_window.gd").new()
@@ -182,7 +227,9 @@ func _build_pet_menu() -> void:
 	_pet_menu.add_item("Reset position", MENU_RESET_POSITION)
 	_pet_menu.add_check_item("Always on top", MENU_ALWAYS_ON_TOP)
 	_pet_menu.set_item_checked(_pet_menu.get_item_index(MENU_ALWAYS_ON_TOP), get_window().always_on_top)
+	_pet_menu.add_check_item("Hide from taskbar", MENU_HIDE_FROM_TASKBAR)
 	_pet_menu.add_separator()
+	_pet_menu.add_item("About DORF…", MENU_ABOUT)
 	_pet_menu.add_item("Quit", MENU_QUIT)
 	_pet_menu.id_pressed.connect(_on_pet_menu_id_pressed)
 
@@ -344,6 +391,7 @@ func _load_connection_settings(apply_env: bool) -> void:
 	_settings_url = ""
 	_server_tokens = {}
 	_auto_open = false
+	_notifications_enabled = false
 	var cfg := ConfigFile.new()
 	if cfg.load(settings_path) == OK:
 		_settings_url = str(cfg.get_value("connection", "url", "")).strip_edges().trim_suffix("/")
@@ -351,6 +399,7 @@ func _load_connection_settings(apply_env: bool) -> void:
 		if tokens is Dictionary:
 			_server_tokens = (tokens as Dictionary).duplicate(true)
 		_auto_open = bool(cfg.get_value("preferences", "auto_open", false))
+		_notifications_enabled = bool(cfg.get_value("preferences", "desktop_notifications", false))
 	var env_url := OS.get_environment("DORF_API_URL").strip_edges()
 	var env_token_present := OS.has_environment("DORF_API_TOKEN")
 	var env_token := OS.get_environment("DORF_API_TOKEN")
@@ -367,15 +416,18 @@ func _load_connection_settings(apply_env: bool) -> void:
 		fastapi_endpoint = _settings_url if not _settings_url.is_empty() else "http://localhost:8100"
 		api_token = str(_server_tokens.get(fastapi_endpoint, ""))
 
-func _save_connection_settings(url: String, token: String, auto_open: bool) -> void:
+func _save_connection_settings(url: String, token: String, auto_open: bool, notifications: Variant = null) -> void:
 	_settings_url = url.strip_edges().trim_suffix("/")
 	_server_tokens[_settings_url] = token
 	_auto_open = auto_open
+	if notifications is bool:
+		_notifications_enabled = notifications
 	var cfg := ConfigFile.new()
 	cfg.load(settings_path)
 	cfg.set_value("connection", "url", _settings_url)
 	cfg.set_value("connection", "tokens", _server_tokens)
 	cfg.set_value("preferences", "auto_open", _auto_open)
+	cfg.set_value("preferences", "desktop_notifications", _notifications_enabled)
 	var dir_path := settings_path.get_base_dir()
 	if not dir_path.is_empty():
 		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir_path))
@@ -542,30 +594,43 @@ func _probe_health(endpoint: String, token: String) -> Dictionary:
 		message += ": " + detail
 	return {"ok": false, "summary": message}
 
+func _base_animation_for_state(state: String) -> StringName:
+	match state:
+		"idle":
+			return &"idle"
+		"thinking":
+			return &"thinking"
+		"talking":
+			return &"talking"
+		"drawing":
+			return &"drawing"
+		_:
+			return &"idle"
+
 func state_machine(state: String) -> void:
 	if _tts_player.playing:
 		state = "talking"
 	elif _request_in_progress:
 		state = "thinking"
-	match state:
-		"idle":
-			dorf.play(&"idle")
-		"thinking":
-			dorf.play(&"thinking")
-		"talking":
-			dorf.play(&"talking")
-		# The bot writes "drawing" (sdcog); no dedicated frames yet, so
-		# thinking is the closest visual. Unknown states fall back to idle.
-		"drawing":
-			dorf.play(&"thinking")
-		_:
-			dorf.play(&"idle")
+	if _drag_active or _reaction_active:
+		return
+	if dorf == null or dorf.sprite_frames == null:
+		return
+	var animation := _base_animation_for_state(state)
+	if not dorf.sprite_frames.has_animation(animation):
+		animation = &"idle"
+	if dorf.animation != animation or not dorf.is_playing():
+		dorf.play(animation)
 
 func _process(delta: float) -> void:
 	time_accumulator += delta
 	if time_accumulator >= _state_poll_interval:
 		time_accumulator = 0.0
 		_poll_state()
+	_summon_check_accum += delta
+	if _summon_check_accum >= 0.5:
+		_summon_check_accum = 0.0
+		_check_summon_request()
 	if _unseen_reply and _new_reply_badge != null:
 		_pulse_time += delta
 		_new_reply_badge.modulate.a = 0.55 + 0.45 * absf(sin(_pulse_time * 3.0))
@@ -575,7 +640,9 @@ func connect_signals() -> void:
 	EventBus.input_window_retry.connect(_on_input_window_retry)
 	EventBus.dorf_clicked.connect(dorf_clicked)
 	EventBus.pet_menu_requested.connect(_on_pet_menu_requested)
+	EventBus.pet_drag_started.connect(_on_pet_drag_started)
 	EventBus.pet_drag_finished.connect(_on_pet_drag_finished)
+	EventBus.pet_hover_changed.connect(_on_pet_hover_changed)
 	prompt_window.audio_mute_toggled.connect(_set_audio_muted)
 	prompt_window.audio_stop_requested.connect(_stop_answer_audio)
 	prompt_window.audio_replay_requested.connect(_replay_answer_audio)
@@ -1037,6 +1104,7 @@ func _complete_reply(chunk: Dictionary) -> void:
 	_update_request_controls()
 	if not prompt_window.visible:
 		_mark_new_reply()
+		_notify_reply_hidden(completed_prompt, text)
 		if _auto_open:
 			toggle_window()
 	if _submitted_speech_deferred:
@@ -1525,7 +1593,8 @@ func _on_settings_requested() -> void:
 		api_token,
 		_settings_details_text(),
 		_auto_open,
-		"Dorf Desktop %s" % APP_VERSION
+		"Dorf Desktop %s" % APP_VERSION,
+		_notifications_enabled
 	)
 
 func _on_settings_test_requested(url: String, token_value: String) -> void:
@@ -1540,11 +1609,11 @@ func _on_settings_test_requested(url: String, token_value: String) -> void:
 		_update_connection_status("Connected", false)
 		_update_settings_details()
 
-func _on_settings_saved(url: String, token_value: String, auto_open: bool) -> void:
+func _on_settings_saved(url: String, token_value: String, auto_open: bool, notifications: Variant = null) -> void:
 	var clean := url.strip_edges().trim_suffix("/")
 	if clean.is_empty():
 		return
-	_save_connection_settings(clean, token_value, auto_open)
+	_save_connection_settings(clean, token_value, auto_open, notifications)
 	if clean != fastapi_endpoint or token_value != api_token:
 		_switch_server(clean, token_value)
 	else:
@@ -1654,11 +1723,24 @@ func _on_prompt_visibility_changed() -> void:
 # ---- context menu / window state / movement ----
 
 func _on_pet_menu_requested() -> void:
+	_show_pet_menu_at(DisplayServer.mouse_get_position())
+
+func _show_pet_menu_at(mouse_pos: Vector2i) -> void:
 	if _pet_menu == null:
 		return
-	var mouse_pos := DisplayServer.mouse_get_position()
+	_sync_pet_menu_checks()
 	_pet_menu.position = mouse_pos
 	_pet_menu.popup(Rect2i(mouse_pos, Vector2i(1, 1)))
+
+func _sync_pet_menu_checks() -> void:
+	if _pet_menu == null:
+		return
+	var on_top_index := _pet_menu.get_item_index(MENU_ALWAYS_ON_TOP)
+	if on_top_index >= 0:
+		_pet_menu.set_item_checked(on_top_index, get_window().always_on_top)
+	var taskbar_index := _pet_menu.get_item_index(MENU_HIDE_FROM_TASKBAR)
+	if taskbar_index >= 0:
+		_pet_menu.set_item_checked(taskbar_index, _hide_from_taskbar)
 
 func _on_pet_menu_id_pressed(id: int) -> void:
 	match id:
@@ -1674,6 +1756,13 @@ func _on_pet_menu_id_pressed(id: int) -> void:
 			var window := get_window()
 			window.always_on_top = not window.always_on_top
 			_pet_menu.set_item_checked(_pet_menu.get_item_index(MENU_ALWAYS_ON_TOP), window.always_on_top)
+			_save_window_state()
+		MENU_ABOUT:
+			_on_about_requested()
+		MENU_HIDE_FROM_TASKBAR:
+			_hide_from_taskbar = not _hide_from_taskbar
+			_apply_hide_from_taskbar()
+			_sync_pet_menu_checks()
 			_save_window_state()
 		MENU_QUIT:
 			get_tree().quit()
@@ -1692,22 +1781,41 @@ func _reset_window_position() -> void:
 	_save_window_state()
 
 func _on_pet_drag_finished() -> void:
+	_drag_active = false
+	if _drag_tween != null and _drag_tween.is_valid():
+		_drag_tween.kill()
+	if dorf != null:
+		var target_scale := HOVER_PET_SCALE if _hovered else BASE_PET_SCALE
+		_drag_tween = create_tween().set_parallel(true)
+		_drag_tween.tween_property(dorf, "rotation_degrees", 0.0, 0.15)
+		_drag_tween.tween_property(dorf, "scale", target_scale, 0.15)
+		state_machine(current_state)
 	_save_window_state()
+
+func _apply_hide_from_taskbar() -> void:
+	var window := get_window()
+	if window != null:
+		# popup_wm_hint asks the window manager to omit the window from the
+		# taskbar/window list on X11, Windows and macOS; some Wayland compositors
+		# may ignore it.
+		window.popup_wm_hint = _hide_from_taskbar
 
 func _load_window_state() -> void:
 	var cfg := ConfigFile.new()
-	if cfg.load(window_path) != OK:
-		return
-	if cfg.has_section_key("window", "pet_position"):
-		var pos: Variant = cfg.get_value("window", "pet_position")
-		if pos is Vector2i:
-			get_window().position = pos
-	if cfg.has_section_key("window", "input_position"):
-		var input_pos: Variant = cfg.get_value("window", "input_position")
-		if input_pos is Vector2i:
-			prompt_window.position = input_pos
-	if cfg.get_value("window", "always_on_top", true) is bool:
-		get_window().always_on_top = bool(cfg.get_value("window", "always_on_top", true))
+	if cfg.load(window_path) == OK:
+		if cfg.has_section_key("window", "pet_position"):
+			var pos: Variant = cfg.get_value("window", "pet_position")
+			if pos is Vector2i:
+				get_window().position = pos
+		if cfg.has_section_key("window", "input_position"):
+			var input_pos: Variant = cfg.get_value("window", "input_position")
+			if input_pos is Vector2i:
+				prompt_window.position = input_pos
+		if cfg.get_value("window", "always_on_top", true) is bool:
+			get_window().always_on_top = bool(cfg.get_value("window", "always_on_top", true))
+		if cfg.get_value("window", "hide_from_taskbar", true) is bool:
+			_hide_from_taskbar = bool(cfg.get_value("window", "hide_from_taskbar", true))
+	_apply_hide_from_taskbar()
 
 func _save_window_state() -> void:
 	var cfg := ConfigFile.new()
@@ -1715,6 +1823,7 @@ func _save_window_state() -> void:
 	cfg.set_value("window", "pet_position", get_window().position)
 	cfg.set_value("window", "input_position", prompt_window.position)
 	cfg.set_value("window", "always_on_top", get_window().always_on_top)
+	cfg.set_value("window", "hide_from_taskbar", _hide_from_taskbar)
 	_save_config(cfg, window_path)
 
 func _notification(what: int) -> void:
@@ -1723,6 +1832,9 @@ func _notification(what: int) -> void:
 			prompt_window.flush_state()
 		if is_node_ready():
 			_save_window_state()
+		if _linux_tray_pid > 0:
+			OS.kill(_linux_tray_pid)
+			_linux_tray_pid = -1
 
 func toggle_window() -> void:
 	var input_window = $TextInputWindow
@@ -1745,4 +1857,326 @@ func toggle_window() -> void:
 	_save_window_state()
 
 func dorf_clicked() -> void:
+	_play_pet_reaction(&"happy")
 	toggle_window()
+
+# ---- pet visuals (hover / petting / drag) ----
+
+func _play_pet_reaction(animation_name: StringName, duration := PET_REACTION_S) -> void:
+	if dorf == null or dorf.sprite_frames == null:
+		return
+	if not dorf.sprite_frames.has_animation(animation_name):
+		return
+	_reaction_active = true
+	if _reaction_tween != null and _reaction_tween.is_valid():
+		_reaction_tween.kill()
+	if _reaction_timer != null:
+		_reaction_timer.start(maxf(duration, 0.05))
+	dorf.play(animation_name)
+	var base_scale := HOVER_PET_SCALE if _hovered else BASE_PET_SCALE
+	_reaction_tween = create_tween()
+	_reaction_tween.tween_property(dorf, "scale", base_scale * 1.08, 0.12)
+	_reaction_tween.tween_property(dorf, "scale", base_scale, 0.18)
+
+func _finish_pet_reaction() -> void:
+	if not _reaction_active:
+		return
+	_reaction_active = false
+	if _reaction_timer != null:
+		_reaction_timer.stop()
+	if _reaction_tween != null and _reaction_tween.is_valid():
+		_reaction_tween.kill()
+	if dorf != null and not _drag_active:
+		dorf.scale = HOVER_PET_SCALE if _hovered else BASE_PET_SCALE
+		state_machine(current_state)
+
+func _on_pet_hover_changed(hovered: bool) -> void:
+	_hovered = hovered
+	if dorf == null or _drag_active or _reaction_active:
+		return
+	if _hover_tween != null and _hover_tween.is_valid():
+		_hover_tween.kill()
+	_hover_tween = create_tween()
+	_hover_tween.tween_property(dorf, "scale", HOVER_PET_SCALE if hovered else BASE_PET_SCALE, 0.12)
+	var tint := Color(1.08, 1.06, 1.02, 1.0) if hovered else Color(1, 1, 1, 1)
+	_hover_tween.parallel().tween_property(dorf, "modulate", tint, 0.12)
+
+func _on_pet_drag_started() -> void:
+	_drag_active = true
+	_reaction_active = false
+	if _reaction_timer != null:
+		_reaction_timer.stop()
+	for tween in [_reaction_tween, _hover_tween]:
+		if tween != null and tween.is_valid():
+			tween.kill()
+	if dorf == null:
+		return
+	dorf.play(&"dragged")
+	if _drag_tween != null and _drag_tween.is_valid():
+		_drag_tween.kill()
+	_drag_tween = create_tween().set_parallel(true)
+	_drag_tween.tween_property(dorf, "scale", DRAG_PET_SCALE, 0.12)
+	_drag_tween.tween_property(dorf, "rotation_degrees", 8.0, 0.12)
+
+# ---- desktop notifications ----
+
+func _notify_reply_hidden(prompt: String, text: String) -> void:
+	if not _notifications_enabled:
+		return
+	if DisplayServer.get_name() == "headless":
+		return
+	var body := _notification_body(prompt, text)
+	if body.is_empty():
+		return
+	_send_desktop_notification("DORF", body)
+
+func _notification_body(prompt: String, text: String) -> String:
+	var body := _single_line(text)
+	while body.contains("  "):
+		body = body.replace("  ", " ")
+	if body.length() > 180:
+		body = body.substr(0, 177).strip_edges() + "…"
+	var clean_prompt := _single_line(prompt)
+	if clean_prompt.length() > 40:
+		clean_prompt = clean_prompt.substr(0, 37).strip_edges() + "…"
+	if body.is_empty():
+		return ""
+	var result := body if clean_prompt.is_empty() else "Reply to %s: %s" % [clean_prompt, body]
+	if result.length() > 190:
+		result = result.substr(0, 187).strip_edges() + "…"
+	return result
+
+func _single_line(value: String) -> String:
+	return value.replace("\r", " ").replace("\n", " ").replace("\t", " ").strip_edges()
+
+func _escape_applescript(value: String) -> String:
+	return value.replace("\\", "\\\\").replace("\"", "\\\"")
+
+func _escape_powershell_single(value: String) -> String:
+	return value.replace("'", "''")
+
+func _build_notification_command(title: String, body: String, platform := "") -> Dictionary:
+	var target := platform if not platform.is_empty() else OS.get_name()
+	var safe_title := _single_line(title)
+	var safe_body := _single_line(body)
+	match target:
+		"Linux", "FreeBSD", "NetBSD", "OpenBSD", "BSD":
+			return {
+				"program": "timeout",
+				"args": [
+					"%ds" % NOTIFICATION_TIMEOUT_S,
+					"notify-send",
+					"--app-name=DORF",
+					"--urgency=normal",
+					safe_title,
+					safe_body,
+				],
+			}
+		"macOS":
+			var script := "display notification \"%s\" with title \"%s\"" % [
+				_escape_applescript(safe_body), _escape_applescript(safe_title)
+			]
+			return {"program": "osascript", "args": ["-e", script]}
+		"Windows":
+			var ps_script := (
+				"Add-Type -AssemblyName System.Windows.Forms; "
+				+ "Add-Type -AssemblyName System.Drawing; "
+				+ "$n = New-Object System.Windows.Forms.NotifyIcon; "
+				+ "$n.Icon = [System.Drawing.SystemIcons]::Information; "
+				+ "$n.Visible = $true; "
+				+ "$n.ShowBalloonTip(5000, '%s', '%s', [System.Windows.Forms.ToolTipIcon]::Info); "
+				+ "Start-Sleep -Milliseconds 5500; $n.Dispose()"
+			) % [
+				_escape_powershell_single(safe_title),
+				_escape_powershell_single(safe_body),
+			]
+			return {"program": "powershell", "args": ["-NoProfile", "-NonInteractive", "-Command", ps_script]}
+	return {}
+
+func _find_program_on_path(program: String) -> String:
+	if program.is_empty():
+		return ""
+	if program.is_absolute_path():
+		return program if FileAccess.file_exists(program) else ""
+	for directory in OS.get_environment("PATH").split(":", false):
+		var candidate := directory.path_join(program)
+		if FileAccess.file_exists(candidate):
+			return candidate
+	return ""
+
+func _send_desktop_notification(title: String, body: String) -> void:
+	var command := _build_notification_command(title, body)
+	if command.is_empty():
+		return
+	var program := str(command.get("program", ""))
+	var args: Array = command.get("args", [])
+	if program == "timeout":
+		if _find_program_on_path(program).is_empty():
+			if _find_program_on_path("notify-send").is_empty():
+				return
+			program = "notify-send"
+			args = args.slice(2)
+		elif _find_program_on_path("notify-send").is_empty():
+			return
+	elif _find_program_on_path(program).is_empty():
+		return
+	var packed := PackedStringArray()
+	for item in args:
+		packed.append(str(item))
+	OS.create_process(program, packed)
+
+# ---- tray / status indicator / summon fallback ----
+
+func _build_status_indicator() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	if DisplayServer.has_feature(DisplayServer.FEATURE_STATUS_INDICATOR):
+		_status_indicator = StatusIndicator.new()
+		_status_indicator.name = "StatusIndicator"
+		var icon_texture: Texture2D = load("res://icon.svg")
+		if icon_texture != null:
+			_status_indicator.icon = icon_texture
+		_status_indicator.tooltip = "DORF desktop pet — click to toggle the prompt"
+		add_child(_status_indicator)
+		_status_indicator.pressed.connect(_on_status_indicator_pressed)
+		return
+	if OS.get_name() == "Linux":
+		_maybe_start_linux_tray()
+
+func _on_status_indicator_pressed(mouse_button: int, _mouse_position: Vector2i) -> void:
+	if mouse_button == MOUSE_BUTTON_RIGHT:
+		_show_pet_menu_at(DisplayServer.mouse_get_position())
+	elif mouse_button == MOUSE_BUTTON_LEFT:
+		toggle_window()
+
+func _shell_quote(value: String) -> String:
+	return "'" + value.replace("'", "'\\''") + "'"
+
+func _build_linux_tray_command(summon_file := "") -> Dictionary:
+	var target := summon_file if not summon_file.is_empty() else summon_path
+	var absolute_target := ProjectSettings.globalize_path(target)
+	return {
+		"program": "yad",
+		"args": [
+			"--notification",
+			"--image=applications-utilities",
+			"--text=DORF desktop pet — click to toggle the prompt",
+			"--command=touch " + _shell_quote(absolute_target),
+		],
+	}
+
+func _maybe_start_linux_tray() -> void:
+	if summon_path.is_empty():
+		return
+	if _find_program_on_path("yad").is_empty():
+		return
+	var command := _build_linux_tray_command()
+	var args := PackedStringArray()
+	for item in command.get("args", []):
+		args.append(str(item))
+	var pid := OS.create_process(str(command.get("program", "yad")), args)
+	if pid > 0:
+		_linux_tray_pid = pid
+
+func _check_summon_request() -> void:
+	if summon_path.is_empty():
+		return
+	if not FileAccess.file_exists(summon_path):
+		return
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(summon_path))
+	summon_prompt()
+
+func summon_prompt() -> void:
+	if prompt_window == null:
+		return
+	if prompt_window.visible:
+		prompt_window.focus_prompt()
+	else:
+		toggle_window()
+
+# ---- About / update check ----
+
+func _on_about_requested() -> void:
+	if _about_window == null:
+		return
+	var godot_version := str(Engine.get_version_info().get("string", ""))
+	if godot_version.is_empty():
+		godot_version = "4.8"
+	_about_window.show_about(
+		"Dorf Desktop %s" % APP_VERSION,
+		godot_version,
+		"Server: %s\nUpdates: manual check only; no telemetry." % fastapi_endpoint
+	)
+
+func _on_open_releases() -> void:
+	_open_link("https://github.com/mcgillij/dorf/releases")
+
+func _parse_semver(value: String) -> Array:
+	var clean := value.strip_edges().trim_prefix("v").trim_prefix("V")
+	if clean.is_empty():
+		return []
+	var core := clean.split("-", true, 1)[0].split("+", true, 1)[0]
+	var parts := core.split(".", false)
+	var result: Array = []
+	for part in parts:
+		if not part.is_valid_int():
+			return []
+		result.append(int(part))
+	while result.size() < 3:
+		result.append(0)
+	return result.slice(0, 3)
+
+func _compare_versions(left: String, right: String) -> int:
+	var left_parts := _parse_semver(left)
+	var right_parts := _parse_semver(right)
+	if left_parts.is_empty() or right_parts.is_empty():
+		return 0
+	for index in range(3):
+		if int(left_parts[index]) > int(right_parts[index]):
+			return 1
+		if int(left_parts[index]) < int(right_parts[index]):
+			return -1
+	return 0
+
+func _check_for_updates() -> void:
+	if _about_window == null:
+		return
+	_about_window.set_checking()
+	var url := update_url.strip_edges()
+	if not (url.begins_with("http://") or url.begins_with("https://")):
+		_about_window.finish_update_check("Update URL is not configured correctly.", false)
+		return
+	if not await _wait_http_ready(_update_http, 3.0):
+		_about_window.finish_update_check("Update check is busy. Try again.", false)
+		return
+	_update_http.timeout = 5.0
+	var headers := PackedStringArray([
+		"Accept: application/vnd.github+json",
+		"User-Agent: DORF/" + APP_VERSION,
+	])
+	var resp := await _update_http.async_request(url, headers)
+	if not resp.success():
+		_about_window.finish_update_check("Offline or couldn’t reach the update server.", false)
+		return
+	if not resp.status_ok():
+		_about_window.finish_update_check("Couldn’t check for updates (HTTP %d)." % resp.status, false)
+		return
+	var body: Variant = resp.body_as_json()
+	if not body is Dictionary:
+		_about_window.finish_update_check("Update check returned an unexpected response.", false)
+		return
+	var raw_tag := str((body as Dictionary).get("tag_name", (body as Dictionary).get("version", ""))).strip_edges()
+	if raw_tag.is_empty():
+		_about_window.finish_update_check("Update check returned no version.", false)
+		return
+	var latest := raw_tag.trim_prefix("v").trim_prefix("V")
+	if _parse_semver(latest).is_empty():
+		_about_window.finish_update_check("Update check returned an unexpected version.", false)
+		return
+	var comparison := _compare_versions(latest, APP_VERSION)
+	if comparison > 0:
+		_about_window.finish_update_check("Update available: %s (you have %s)." % [latest, APP_VERSION], true)
+	elif comparison == 0:
+		_about_window.finish_update_check("You’re up to date (%s)." % APP_VERSION, true)
+	else:
+		_about_window.finish_update_check("You’re up to date (%s; latest published is %s)." % [APP_VERSION, latest], true)
