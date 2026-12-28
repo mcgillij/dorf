@@ -47,6 +47,7 @@ not automatically loaded by the bot or API; export `DORF_API_URL` and
 | `DISCORD_BOT_TOKEN` | yes | empty | Derf bot token. |
 | `NIC_DISCORD_BOT_TOKEN` | yes | empty | Nic bot token. |
 | `GUILD_ID` | yes for guild features | `0` | Discord server ID; empty/invalid/`0` disables guild-scoped XP, factions, emoji, reports, schedules. |
+| `SLASH_SYNC_GUILD_ID` | no | empty | Optional guild ID for immediate guild-scoped sync of each bot's slash/hybrid command tree during development; empty/`0` performs one global sync in the background after ready. |
 | `VOICE_CHANNEL_ID` | yes | `0` | Voice channel ID the bots join/listen to. Integer. |
 | `CHAT_CHANNEL_ID` | yes | `0` | Text channel used for voice transcripts, relays, and schedule posts. Integer. |
 | `CAPTURE_PERSONA` | no | `derf` | Persona attributed to captured voice audio (`derf` or `nic`). |

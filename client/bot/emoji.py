@@ -6,6 +6,7 @@ import logging
 
 import emoji
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from bot import server_config
@@ -15,6 +16,13 @@ from bot.constants import (
 from bot.db import EventWriter, open_db
 from bot.migrations import EMOJI_MIGRATIONS, migrate_database
 from bot.guild_scope import GuildCog, in_configured_guild
+from bot.slash import (
+    EMOJI_DAY_CHOICES,
+    EMOJI_TOP_CHOICES,
+    filter_choices,
+    maybe_defer,
+    respond_autocomplete,
+)
 from bot.ui import PaginatedView
 
 logger = logging.getLogger(__name__)
@@ -159,7 +167,12 @@ class EmojiUsageCog(GuildCog):
             return
         await _writer.run(record_usage, user.id, [str(reaction.emoji)])
 
-    @commands.command(name="emojistats", aliases=["es"])
+    @commands.hybrid_command(
+        name="emojistats",
+        aliases=["es"],
+        description="Show a paginated lifetime emoji breakdown for a user (or yourself).",
+    )
+    @app_commands.describe(user="optional user", page="page number")
     async def emojistats(self, ctx, user: discord.User = None, page: int = 1):
         """Show a paginated lifetime emoji breakdown for a user (or yourself)."""
         user = user or ctx.author
@@ -213,7 +226,11 @@ class EmojiUsageCog(GuildCog):
         )
         await view.send(ctx)
 
-    @commands.command(name="emojitop", aliases=["et"])
+    @commands.hybrid_command(
+        name="emojitop",
+        aliases=["et"],
+        description="Show the most-used emojis server-wide with pagination.",
+    )
     async def emojitop(self, ctx, page: int = 1):
         """Show the most-used emojis server-wide with pagination."""
         with closing(open_db(EMOJI_DB)) as conn:
@@ -267,7 +284,12 @@ class EmojiUsageCog(GuildCog):
         )
         await view.send(ctx)
 
-    @commands.command(name="emojidaily", aliases=["ed"])
+    @commands.hybrid_command(
+        name="emojidaily",
+        aliases=["ed"],
+        description="Show per-user daily emoji totals for the last N UTC days.",
+    )
+    @app_commands.describe(user="optional user", days="number of days (1-365)", page="page number")
     async def emojidaily(
         self,
         ctx,
@@ -353,7 +375,17 @@ class EmojiUsageCog(GuildCog):
         )
         await view.send(ctx)
 
-    @commands.command(name="emojirange", aliases=["er"])
+    @commands.hybrid_command(
+        name="emojirange",
+        aliases=["er"],
+        description="Show per-user emoji totals for an inclusive ISO date range.",
+    )
+    @app_commands.describe(
+        user="optional user",
+        start="start date YYYY-MM-DD",
+        end="end date YYYY-MM-DD",
+        page="page number",
+    )
     async def emojirange(
         self,
         ctx,
@@ -452,8 +484,14 @@ class EmojiUsageCog(GuildCog):
         )
         await view.send(ctx)
 
-    @commands.command(name="emojileaderboard", aliases=["el"])
+    @commands.hybrid_command(
+        name="emojileaderboard",
+        aliases=["el"],
+        description="Show the server emoji leaderboard with pagination.",
+    )
+    @app_commands.describe(top_n="number of leaders to include (1-25)")
     async def emoji_leaderboard(self, ctx, top_n: int = 25):
+        await maybe_defer(ctx)
         # Bound the work: top_n is user-provided and drives the SQL LIMIT
         # plus per-row user lookups.
         top_n = max(1, min(top_n, MAX_EMOJI_LEADERS))
@@ -563,6 +601,27 @@ class EmojiUsageCog(GuildCog):
             timeout=120,
         )
         await view.send(ctx)
+
+    @emojidaily.autocomplete("days")
+    async def emojidaily_days_autocomplete(self, interaction, current):
+        choices = [(str(day), str(day)) for day in EMOJI_DAY_CHOICES]
+        await respond_autocomplete(interaction, filter_choices(choices, current))
+
+    @emoji_leaderboard.autocomplete("top_n")
+    async def emoji_leaderboard_top_autocomplete(self, interaction, current):
+        choices = [(str(count), str(count)) for count in EMOJI_TOP_CHOICES]
+        await respond_autocomplete(interaction, filter_choices(choices, current))
+
+    @emojirange.autocomplete("start")
+    @emojirange.autocomplete("end")
+    async def emojirange_date_autocomplete(self, interaction, current):
+        today = datetime.now(timezone.utc).date()
+        choices = [
+            ((today - timedelta(days=offset)).isoformat(),
+             (today - timedelta(days=offset)).isoformat())
+            for offset in range(0, 8)
+        ]
+        await respond_autocomplete(interaction, filter_choices(choices, current))
 
 
 async def setup(bot):

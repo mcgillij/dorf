@@ -7,6 +7,7 @@ import re
 
 import discord
 import lmstudio as lms
+from discord import app_commands
 from discord.ext import commands
 from lmstudio import Chat
 
@@ -25,6 +26,7 @@ from bot.adventure_store import (
     STATS_HISTORY_LIMIT,
 )
 from bot.guild_scope import in_configured_guild
+from bot.slash import filter_choices, maybe_defer, prefix_tokens, respond_autocomplete
 from bot.ui import PaginatedView
 
 logger = logging.getLogger(__name__)
@@ -475,12 +477,32 @@ class Adventure(commands.Cog):
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-    @commands.command(name="adventure", aliases=["adv"])
-    async def adventure(self, ctx, *args):
+    @commands.hybrid_command(
+        name="adventure",
+        aliases=["adv"],
+        description="Start, resume, inspect, or cancel an adventure.",
+    )
+    @app_commands.describe(
+        action="start, resume, status, cancel, stats, or help",
+        option="scenario, difficulty, member, or subcommand",
+        difficulty="easy, normal, or hard",
+    )
+    async def adventure(
+        self,
+        ctx,
+        action: str = None,
+        option: str = None,
+        difficulty: str = None,
+    ):
         """Start or resume an adventure.
         Examples: `!adventure`, `!adventure dungeon hard`, `!adventure start wilds easy`
         Controls: `!adventure status`, `!adventure cancel`, `!adventure stats [member]`"""
-        tokens = [str(arg).strip() for arg in args if str(arg).strip()]
+        await maybe_defer(ctx)
+        tokens = [
+            str(token).strip()
+            for token in prefix_tokens(ctx, [action, option, difficulty])
+            if str(token).strip()
+        ]
         scenario_arg = None
         difficulty_arg = None
         if tokens:
@@ -1143,21 +1165,75 @@ class Adventure(commands.Cog):
         except TypeError:
             await ctx.send(pages[0])
 
-    @commands.command(name="adventure_status")
+    @commands.hybrid_command(
+        name="adventure_status",
+        description="Show your active adventure.",
+    )
     async def adventure_status(self, ctx):
         """Show your active adventure."""
         await self._status_command(ctx)
 
-    @commands.command(name="adventure_cancel")
+    @commands.hybrid_command(
+        name="adventure_cancel",
+        description="Cancel your active adventure.",
+    )
     async def adventure_cancel(self, ctx):
         """Cancel your active adventure."""
         await self._cancel_command(ctx)
 
-    @commands.command(name="adventure_stats")
+    @commands.hybrid_command(
+        name="adventure_stats",
+        description="Show adventure stats and recent history.",
+    )
+    @app_commands.describe(member="optional member mention, ID, or name")
     async def adventure_stats(self, ctx, member: str = None):
         """Show adventure stats and recent history.
         Example: `!adventure_stats` or `!adventure_stats @member`"""
         await self._stats_command(ctx, member)
+
+    @adventure.autocomplete("action")
+    async def adventure_action_autocomplete(self, interaction, current):
+        values = ("start", "resume", "status", "cancel", "stats", "help")
+        await respond_autocomplete(
+            interaction, filter_choices([(v, v) for v in values], current)
+        )
+
+    @adventure.autocomplete("option")
+    async def adventure_option_autocomplete(self, interaction, current):
+        choices = [
+            (f"{key} — {data['label']}", key)
+            for key, data in SCENARIOS.items()
+        ]
+        choices += [
+            (f"{key} — {data['label']}", key)
+            for key, data in DIFFICULTIES.items()
+        ]
+        choices += [(value, value) for value in ("status", "cancel", "help")]
+        await respond_autocomplete(interaction, filter_choices(choices, current))
+
+    @adventure.autocomplete("difficulty")
+    async def adventure_difficulty_autocomplete(self, interaction, current):
+        choices = [
+            (f"{key} — {data['label']}", key)
+            for key, data in DIFFICULTIES.items()
+        ]
+        await respond_autocomplete(interaction, filter_choices(choices, current))
+
+    @adventure_stats.autocomplete("member")
+    async def adventure_stats_member_autocomplete(self, interaction, current):
+        guild = getattr(interaction, "guild", None)
+        members = list(getattr(guild, "members", None) or [])[:100]
+        choices = [
+            (
+                getattr(member, "display_name", None)
+                or getattr(member, "name", None)
+                or str(getattr(member, "id", "")),
+                str(getattr(member, "id", "")),
+            )
+            for member in members
+            if getattr(member, "id", None) is not None
+        ]
+        await respond_autocomplete(interaction, filter_choices(choices, current))
 
 
 async def setup(bot):

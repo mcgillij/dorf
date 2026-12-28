@@ -12,9 +12,17 @@ import asyncio
 import logging
 from datetime import datetime
 
+from discord import app_commands
 from discord.ext import commands, tasks
 
 from bot import reminders
+from bot.slash import (
+    REMINDER_SCHEDULE_HINTS,
+    filter_choices,
+    interaction_guild_id,
+    interaction_user_id,
+    respond_autocomplete,
+)
 from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
@@ -211,7 +219,11 @@ class ReminderCog(commands.Cog):
         self.check_reminders.cancel()
         logger.info("ReminderCog unloaded.")
 
-    @commands.command(name="remind")
+    @commands.hybrid_command(
+        name="remind",
+        description="Set a reminder: remind 10m Take meds or remind daily 09:30 Standup.",
+    )
+    @app_commands.describe(args="schedule and message (e.g. 10m Take meds, daily 09:30 Standup)")
     async def remind(self, ctx, *, args: str = ""):
         """Set a reminder: `remind 10m Take meds` or `remind daily 09:30 Standup`."""
         prefix = _prefix(ctx)
@@ -272,7 +284,11 @@ class ReminderCog(commands.Cog):
         for chunk in split_message(reply):
             await ctx.send(chunk)
 
-    @commands.command(name="reminders", aliases=["remindlist"])
+    @commands.hybrid_command(
+        name="reminders",
+        aliases=["remindlist"],
+        description="List active reminders (moderators see the server list).",
+    )
     async def reminders(self, ctx):
         """List active reminders. Moderators with Manage Messages see the server list."""
         guild = getattr(ctx, "guild", None)
@@ -313,7 +329,12 @@ class ReminderCog(commands.Cog):
         for chunk in split_message("\n".join(lines)):
             await ctx.send(chunk)
 
-    @commands.command(name="unremind", aliases=["remindcancel"])
+    @commands.hybrid_command(
+        name="unremind",
+        aliases=["remindcancel"],
+        description="Cancel one of your reminders (or any server reminder as a moderator).",
+    )
+    @app_commands.describe(reminder_id="reminder ID from reminders")
     async def unremind(self, ctx, reminder_id: str = ""):
         """Cancel one of your reminders (or any server reminder as a moderator)."""
         raw = str(reminder_id or "").strip().lstrip("#")
@@ -357,6 +378,40 @@ class ReminderCog(commands.Cog):
             return
         preview = reminders.bounded_text(reminder.message, 80)
         await ctx.send(f"Reminder #{parsed_id} cancelled — {preview}")
+
+    @remind.autocomplete("args")
+    async def remind_args_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction,
+            filter_choices(
+                [(hint, hint) for hint in REMINDER_SCHEDULE_HINTS], current
+            ),
+        )
+
+    @unremind.autocomplete("reminder_id")
+    async def unremind_id_autocomplete(self, interaction, current):
+        user_id = interaction_user_id(interaction)
+        guild_id = interaction_guild_id(interaction)
+        if not user_id:
+            await respond_autocomplete(interaction, [])
+            return
+        try:
+            rows = await asyncio.to_thread(
+                reminders.list_reminders,
+                user_id,
+                guild_id=guild_id,
+                db_path=self.db_path,
+            )
+        except Exception:
+            rows = []
+        choices = [
+            (
+                f"#{row.id} — {reminders.bounded_text(row.message, 50)}",
+                str(row.id),
+            )
+            for row in rows[:100]
+        ]
+        await respond_autocomplete(interaction, filter_choices(choices, current))
 
 
 async def setup(bot):

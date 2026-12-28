@@ -7,6 +7,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 from bot import server_config
 from bot.constants import FACTION_DB, DEFAULT_FACTIONS
@@ -20,6 +21,11 @@ from bot.guild_scope import (
 )
 from bot.emoji import extract_emojis
 from bot.redis_client import redis_client
+from bot.slash import (
+    WAR_DURATIONS,
+    filter_choices,
+    respond_autocomplete,
+)
 from bot.ui import PaginatedView
 
 logger = logging.getLogger(__name__)
@@ -609,7 +615,11 @@ class FactionCog(GuildCog):
                 "symbol": row[1] if row else None,
             }
 
-    @commands.command(name="factioninfo", aliases=["fi"])
+    @commands.hybrid_command(
+        name="factioninfo",
+        aliases=["fi"],
+        description="Show your faction's information and paginated member list.",
+    )
     async def factioninfo(self, ctx, page: int = 1):
         """Gives the faction information for the user, paginating its members."""
         user_id = ctx.author.id
@@ -751,7 +761,11 @@ class FactionCog(GuildCog):
         )
         await view.send(ctx)
 
-    @commands.command(name="factionleaderboard", aliases=["fl"])
+    @commands.hybrid_command(
+        name="factionleaderboard",
+        aliases=["fl"],
+        description="Show the faction leaderboard with pagination.",
+    )
     async def factionleaderboard(self, ctx, page: int = 1):
         """Show standings and a page of up to 20 members per faction."""
         page_size = FACTION_MEMBER_PAGE_SIZE
@@ -884,7 +898,11 @@ class FactionCog(GuildCog):
         )
         await view.send(ctx)
 
-    @commands.command(name="warstatus", aliases=["ws", "war_status"])
+    @commands.hybrid_command(
+        name="warstatus",
+        aliases=["ws", "war_status"],
+        description="Show the current emoji war status and standings.",
+    )
     async def war_status(self, ctx):
         """Outputs the current war status"""
         with open_db(FACTION_DB) as conn:
@@ -970,7 +988,11 @@ class FactionCog(GuildCog):
 
         await ctx.send(embed=embed)
 
-    @commands.command(name="startwar", aliases=["start_war"])
+    @commands.hybrid_command(
+        name="startwar",
+        aliases=["start_war"],
+        description="Start an emoji war (Manage Server).",
+    )
     @commands.has_permissions(manage_guild=True)
     async def startwar(self, ctx):
         """Start an emoji war after archiving any expired war."""
@@ -986,7 +1008,11 @@ class FactionCog(GuildCog):
         )
         await self._deliver_announcements()
 
-    @commands.command(name="endwar", aliases=["stopwar", "war_end"])
+    @commands.hybrid_command(
+        name="endwar",
+        aliases=["stopwar", "war_end"],
+        description="End the active war, archive scores and announce the result (Manage Server).",
+    )
     @commands.has_permissions(manage_guild=True)
     async def endwar(self, ctx):
         """End the active war now, archive its scores, and announce the result."""
@@ -1014,7 +1040,11 @@ class FactionCog(GuildCog):
             "The final standings were archived to war history."
         )
 
-    @commands.command(name="cancelwar", aliases=["war_cancel", "cancel_war"])
+    @commands.hybrid_command(
+        name="cancelwar",
+        aliases=["war_cancel", "cancel_war"],
+        description="Cancel the active war without archiving it (Manage Server).",
+    )
     @commands.has_permissions(manage_guild=True)
     async def cancelwar(self, ctx):
         """Cancel the active war and discard its current scores without history."""
@@ -1034,7 +1064,12 @@ class FactionCog(GuildCog):
             f"Discarded {result['discarded']:,} current point(s); no history entry was created."
         )
 
-    @commands.command(name="extendwar", aliases=["war_extend"])
+    @commands.hybrid_command(
+        name="extendwar",
+        aliases=["war_extend"],
+        description="Extend the active war by a duration like 2d, 12h, or a number of days.",
+    )
+    @app_commands.describe(duration="duration like 2d, 12h, 1h30m, or days")
     @commands.has_permissions(manage_guild=True)
     async def extendwar(self, ctx, duration: str):
         """Extend the active war by a duration like 2d, 12h, or a number of days."""
@@ -1070,7 +1105,12 @@ class FactionCog(GuildCog):
             f"{_format_utc(result['new_end'])}."
         )
 
-    @commands.command(name="joinfaction", aliases=["choosefaction", "pickfaction"])
+    @commands.hybrid_command(
+        name="joinfaction",
+        aliases=["choosefaction", "pickfaction"],
+        description="Join or change your faction by name or symbol.",
+    )
+    @app_commands.describe(faction_name="faction name or symbol")
     async def joinfaction(self, ctx, *, faction_name: str = ""):
         """Join or change your faction by name or symbol."""
         result = await _writer.run(self._choose_faction, ctx.author.id, faction_name)
@@ -1106,7 +1146,11 @@ class FactionCog(GuildCog):
             result["name"],
         )
 
-    @commands.command(name="leavefaction", aliases=["leave_faction"])
+    @commands.hybrid_command(
+        name="leavefaction",
+        aliases=["leave_faction"],
+        description="Leave your faction and opt out of auto-assignment and scoring.",
+    )
     async def leavefaction(self, ctx):
         """Leave your faction and opt out of future auto-assignment and scoring."""
         result = await _writer.run(self._leave_faction, ctx.author.id)
@@ -1124,7 +1168,12 @@ class FactionCog(GuildCog):
             message + " Use `!joinfaction <name>` to rejoin or `!optoutfaction off` to opt back in."
         )
 
-    @commands.command(name="optoutfaction", aliases=["optout_faction"])
+    @commands.hybrid_command(
+        name="optoutfaction",
+        aliases=["optout_faction"],
+        description="Opt out of or back into faction auto-assignment and scoring.",
+    )
+    @app_commands.describe(state="on or off (omit for status)")
     async def optoutfaction(self, ctx, state: str = None):
         """Opt out of or back into faction auto-assignment and scoring."""
         if state is None:
@@ -1173,7 +1222,11 @@ class FactionCog(GuildCog):
                 )
         await ctx.send(message)
 
-    @commands.command(name="myfaction", aliases=["factionme"])
+    @commands.hybrid_command(
+        name="myfaction",
+        aliases=["factionme"],
+        description="Show your faction and opt-out status.",
+    )
     async def myfaction(self, ctx):
         """Show your faction and opt-out status."""
         status = self._faction_status(ctx.author.id)
@@ -1199,7 +1252,12 @@ class FactionCog(GuildCog):
             f"Your faction is {status['symbol']} **{status['name']}**.{joined} {prefix}."
         )
 
-    @commands.command(name="faction_assign", aliases=["assignfaction", "factionassign"])
+    @commands.hybrid_command(
+        name="faction_assign",
+        aliases=["assignfaction", "factionassign"],
+        description="Assign a member to a faction by name or symbol (Manage Server).",
+    )
+    @app_commands.describe(member="member to assign", faction_name="faction name or symbol")
     @commands.has_permissions(manage_guild=True)
     async def faction_assign(self, ctx, member: discord.Member, *, faction_name: str = ""):
         """Assign a member to a faction by name or symbol (Manage Server)."""
@@ -1235,8 +1293,15 @@ class FactionCog(GuildCog):
                 f"{result['symbol']} **{result['name']}**."
             )
 
-    @commands.command(
-        name="factionscore", aliases=["faction_adjust", "faction_score", "factionadjust"]
+    @commands.hybrid_command(
+        name="factionscore",
+        aliases=["faction_adjust", "faction_score", "factionadjust"],
+        description="Adjust an active faction's score with add, remove, or set (Manage Server).",
+    )
+    @app_commands.describe(
+        action="add, remove, or set",
+        faction="faction name or symbol",
+        amount="score amount",
     )
     @commands.has_permissions(manage_guild=True)
     async def factionscore(self, ctx, action: str, faction: str, amount: int):
@@ -1736,7 +1801,11 @@ class FactionCog(GuildCog):
         records.sort(key=sort_time, reverse=True)
         return records
 
-    @commands.command(name="war_history", aliases=["warhistory"])
+    @commands.hybrid_command(
+        name="war_history",
+        aliases=["warhistory"],
+        description="Show past wars with start/end times, scores, and winner.",
+    )
     async def show_war_history(self, ctx, page: int = 1):
         """Displays each past war with start/end times, scores, and winner."""
         with open_db(FACTION_DB) as conn:
@@ -1793,6 +1862,61 @@ class FactionCog(GuildCog):
             timeout=120,
         )
         await view.send(ctx)
+
+    def _faction_name_choices(self, limit=50):
+        names = []
+        try:
+            with open_db(FACTION_DB) as conn:
+                rows = conn.execute(
+                    "SELECT name, symbol FROM factions ORDER BY id LIMIT ?",
+                    (max(1, min(int(limit), 100)),),
+                ).fetchall()
+            for name, symbol in rows:
+                names.append((f"{symbol} {name}", str(name)))
+                if symbol:
+                    names.append((f"{symbol} — symbol", str(symbol)))
+        except Exception:
+            names = []
+        if not names:
+            for entry in DEFAULT_FACTIONS:
+                names.append(
+                    (f"{entry['symbol']} {entry['name']}", entry["name"])
+                )
+                names.append(
+                    (f"{entry['symbol']} — symbol", entry["symbol"])
+                )
+        return names
+
+    @joinfaction.autocomplete("faction_name")
+    @faction_assign.autocomplete("faction_name")
+    @factionscore.autocomplete("faction")
+    async def faction_name_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction,
+            filter_choices(self._faction_name_choices(), current),
+        )
+
+    @optoutfaction.autocomplete("state")
+    async def optoutfaction_state_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction, filter_choices([("on", "on"), ("off", "off")], current)
+        )
+
+    @extendwar.autocomplete("duration")
+    async def extendwar_duration_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction,
+            filter_choices([(value, value) for value in WAR_DURATIONS], current),
+        )
+
+    @factionscore.autocomplete("action")
+    async def factionscore_action_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction,
+            filter_choices(
+                [("add", "add"), ("remove", "remove"), ("set", "set")], current
+            ),
+        )
 
 
 async def setup(bot):

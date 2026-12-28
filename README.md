@@ -37,7 +37,12 @@ In `client/.env`, set the two Discord bot tokens and the guild and channel IDs.
 Run LM Studio's local server with the model loaded; the bots call it directly,
 and tool calls use that same loaded model. Give the bots access to the
 configured chat and voice channels and enable the Message Content, Server
-Members, and Presence intents for both Discord applications. Set a Redis
+Members, and Presence intents for both Discord applications. Invite both
+applications with the `bot` and `applications.commands` scopes: commands are
+hybrid, so existing `!`/`#` prefix commands and aliases keep working while
+`/name` slash commands sync in the background after ready (see the
+[Discord setup guide](docs/discord-setup.md) and
+[slash command notes](client/README.md#slash-and-hybrid-commands)). Set a Redis
 password in `client/.env`
 and use the same password, host, port, and database in `api/.env`. The sample
 files use Redis database `0`. See the [environment reference](docs/environment.md)

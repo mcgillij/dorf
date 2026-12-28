@@ -4,12 +4,18 @@ import sqlite3
 from datetime import datetime, timezone
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from bot import server_config
 from bot.constants import MACRO_DB
 from bot.db import open_db
 from bot.migrations import MACROS_MIGRATIONS, apply_migrations
+from bot.slash import (
+    filter_choices,
+    interaction_guild_id,
+    respond_autocomplete,
+)
 from bot.ui import ConfirmView, PaginatedView, send_confirmation
 from bot.utilities import split_message
 
@@ -158,7 +164,10 @@ class MacroCog(commands.Cog):
             f"Response:\n{response}"
         )
 
-    @commands.command()
+    @commands.hybrid_command(
+        description="Add a macro: addmacro <name> <response>. Response max 2000 chars.",
+    )
+    @app_commands.describe(name="macro trigger name", response="macro response text")
     async def addmacro(self, ctx, name: str, *, response: str):
         """Add a macro: addmacro <name> <response>. Response max 2000 chars."""
         if ctx.guild is None:
@@ -202,7 +211,8 @@ class MacroCog(commands.Cog):
         except sqlite3.IntegrityError:
             await ctx.send("A macro with that name already exists.")
 
-    @commands.command()
+    @commands.hybrid_command(description="Delete a macro by its exact name.")
+    @app_commands.describe(name="macro name to delete")
     async def delmacro(self, ctx, name: str):
         """Delete a macro by its exact name."""
         if ctx.guild is None:
@@ -247,7 +257,8 @@ class MacroCog(commands.Cog):
             ctx, f"Delete macro `{macro_name}`? This cannot be undone.", view
         )
 
-    @commands.command()
+    @commands.hybrid_command(description="Show a macro's response, description, aliases, usage and creator.")
+    @app_commands.describe(name="macro name or alias")
     async def showmacro(self, ctx, name: str):
         """Show a macro's response, description, aliases, usage and creator."""
         if ctx.guild is None:
@@ -270,14 +281,21 @@ class MacroCog(commands.Cog):
             return
         await self._send_text(ctx, self._format_detail(row))
 
-    @commands.command()
+    @commands.hybrid_command(
+        description="Edit or inspect a macro: editmacro <name> <field> <value>.",
+    )
+    @app_commands.describe(
+        name="macro name",
+        field="response, description, alias, or usage",
+        value="new value (- or empty clears optional fields)",
+    )
     async def editmacro(
         self,
         ctx,
         name: str,
-        field: str | None = None,
+        field: str = None,
         *,
-        value: str | None = None,
+        value: str = None,
     ):
         """Edit a macro field: editmacro <name> <response|description|alias|usage> <value>.
 
@@ -387,7 +405,7 @@ class MacroCog(commands.Cog):
         else:
             await ctx.send(f"Updated `{field_name}` for macro `{row[1]}`.")
 
-    @commands.command()
+    @commands.hybrid_command(description="Show a concise, paginated list of macros in this server.")
     async def listmacros(self, ctx, page: int = 1):
         """Show a concise, paginated list of macros in this server."""
         if ctx.guild is None:
@@ -442,6 +460,40 @@ class MacroCog(commands.Cog):
             timeout=120,
         )
         await view.send(ctx)
+
+    def _macro_name_rows(self, interaction, limit=100):
+        guild_id = interaction_guild_id(interaction)
+        if not guild_id:
+            return []
+        try:
+            return self.db.execute(
+                "SELECT name, description FROM macros WHERE guild_id = ? "
+                "ORDER BY name LIMIT ?",
+                (guild_id, max(1, min(int(limit), 100))),
+            ).fetchall()
+        except Exception:
+            return []
+
+    @delmacro.autocomplete("name")
+    @showmacro.autocomplete("name")
+    @editmacro.autocomplete("name")
+    async def macro_name_autocomplete(self, interaction, current):
+        choices = []
+        for name, description in self._macro_name_rows(interaction):
+            label = str(name)
+            if description:
+                label += f" — {' '.join(str(description).split())[:50]}"
+            choices.append((label, str(name)))
+        await respond_autocomplete(interaction, filter_choices(choices, current))
+
+    @editmacro.autocomplete("field")
+    async def macro_field_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction,
+            filter_choices(
+                [(field, field) for field in _EDITABLE_FIELDS], current
+            ),
+        )
 
     @commands.Cog.listener()
     async def on_message(self, message):

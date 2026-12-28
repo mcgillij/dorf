@@ -16,9 +16,14 @@ For environment variable defaults see [environment.md](environment.md).
    environment. Never commit tokens or paste them into logs/issues. Rotate a
    token immediately if exposed.
 3. Invite both bots to the same server. Use the OAuth2 URL generator with
-   scopes `bot` and `applications.commands` (commands are prefix-based today,
-   but scope keeps future slash/hybrid support working). Grant at minimum the
-   permissions the cogs need:
+   scopes `bot` and `applications.commands` for each application: commands are
+   hybrid, so the original prefixes (`!` Derf, `#` Nic) keep working and the
+   same commands are also registered as `/name` slash commands. The
+   `applications.commands` scope is required for slash commands; if a bot was
+   invited before it was added, open the OAuth2 URL generator again with both
+   scopes and the same permissions and re-authorize the bot (prefix commands
+   keep working if it is omitted). Grant at minimum the permissions the cogs
+   need:
    - View Channels, Send Messages, Embed Links, Attach Files, Read Message
      History, Add Reactions, Use External Emoji (for reports/quote/help embeds
      and reactions)
@@ -35,6 +40,12 @@ For environment variable defaults see [environment.md](environment.md).
    privileged diagnostics (`!services`, container logs, owner-gated commands).
    The owner check is shared by both bots; authorized replies are visible to
    the channel.
+4. Command sync runs once in the background after each bot loads its
+   extensions, so a reconnect does not duplicate registrations and startup is
+   not blocked. Global slash commands may take a while to appear in Discord;
+   for development, set `SLASH_SYNC_GUILD_ID` to the server ID for immediate
+   guild-scoped sync. Sync failures log `slash.command_sync_failed` and leave
+   prefix commands available; restart the bot to retry.
 
 ## 2. Privileged intents
 
@@ -74,9 +85,13 @@ Create or choose:
 Also set Redis/TTS/tools in `client/.env` and matching `REDIS_*` in
 `api/.env`; run `just init-env` to generate shared Redis/API secrets,
 `just validate-env`, and `just doctor`. Start the stack with `just up`, then
-`just check`. In Discord, `!help`/`#help`, `!ping`, `!health`/`#health`, and
-`!check_bots` are good smoke checks. `health`/`status` requires Manage Messages
-(or owner for owner-gated admin commands); public commands work without it.
+`just check`. In Discord, `!help`/`#help` (or `/help`), `!ping`/`/ping`,
+`!health`/`#health` (or `/health`), and `!check_bots` are good smoke checks.
+`health`/`status` requires Manage Messages (or owner for owner-gated admin
+commands); public commands work without it. Slash commands and prefix aliases
+share checks, cooldowns and error handling; see the
+[client README](../client/README.md#slash-and-hybrid-commands) for the hybrid
+command list and intentionally prefix-only commands.
 
 ## 4. Voice checklist
 
@@ -115,6 +130,10 @@ Also set Redis/TTS/tools in `client/.env` and matching `REDIS_*` in
   portal, and no trailing whitespace in `.env`.
 - Commands ignored: confirm prefix (`!` Derf, `#` Nic), `CHAT_CHANNEL_ID`/
   `GUILD_ID` configuration, and that only one bot process is running.
+- Slash commands missing: confirm each application has the
+  `applications.commands` scope, check logs for `slash.command_sync_failed`,
+  and allow time for global propagation or use `SLASH_SYNC_GUILD_ID` in a
+  development guild. Prefix commands remain available regardless of slash sync.
 - Voice joins but silent: check `!voice status`, TTS readiness/errors, Whisper
   worker/queue, channel readability, and audio host/FFmpeg. See
   [runbook.md](runbook.md#symptom-table).

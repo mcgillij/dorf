@@ -1,11 +1,19 @@
 import logging
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from bot import server_config
 from bot.db import open_db
 from bot.migrations import QUOTES_MIGRATIONS, apply_migrations
+from bot.slash import (
+    filter_choices,
+    filter_int_choices,
+    interaction_channel_id,
+    interaction_guild_id,
+    respond_autocomplete,
+)
 from bot.ui import ConfirmView, PaginatedView, send_confirmation
 from bot.utilities import split_message
 
@@ -106,8 +114,29 @@ class QuoteCog(commands.Cog):
         if result.rowcount:
             await message.channel.send(f"🏆 Quote saved from {message.author.display_name}!")
 
-    @commands.command(name="quote", aliases=["q"])
-    async def quote(self, ctx, arg=None):
+    def _quote_scope(self, interaction):
+        return interaction_guild_id(interaction), interaction_channel_id(interaction)
+
+    def _quote_id_rows(self, interaction, limit=100):
+        guild_id, channel_id = self._quote_scope(interaction)
+        if not guild_id or not channel_id:
+            return []
+        try:
+            return self.db.execute(
+                "SELECT id, quote_text FROM quotes WHERE guild_id = ? AND channel_id = ? "
+                "ORDER BY id DESC LIMIT ?",
+                (guild_id, channel_id, max(1, min(int(limit), 100))),
+            ).fetchall()
+        except Exception:
+            return []
+
+    @commands.hybrid_command(
+        name="quote",
+        aliases=["q"],
+        description="Show a random quote, or find one by ID, keyword, or pinned.",
+    )
+    @app_commands.describe(arg="quote ID, keyword, pinned, or pinned <keyword>")
+    async def quote(self, ctx, arg: str = None):
         """Show a random quote from this channel or find one by ID or keyword.
         Use `quote pinned` for a random pinned quote, or `quote pinned <keyword>`."""
         if await self._disabled(ctx):
@@ -159,7 +188,12 @@ class QuoteCog(commands.Cog):
         for chunk in split_message(formatted):
             await ctx.send(chunk)
 
-    @commands.command(name="addquote", aliases=["aq"])
+    @commands.hybrid_command(
+        name="addquote",
+        aliases=["aq"],
+        description="Add a quote for this channel (optionally author|quote).",
+    )
+    @app_commands.describe(text="quote text, optionally prefixed with author|")
     async def addquote(self, ctx, *, text):
         """Add a quote for this channel. Optionally prefix it with author|."""
         if await self._disabled(ctx):
@@ -177,7 +211,12 @@ class QuoteCog(commands.Cog):
             )
         await ctx.send("Quote added! ✅")
 
-    @commands.command(name="listquotes", aliases=["lq"])
+    @commands.hybrid_command(
+        name="listquotes",
+        aliases=["lq"],
+        description="List this channel's quotes, five per page (or pinned only).",
+    )
+    @app_commands.describe(page="page number, or 'pinned [page]'")
     async def listquotes(self, ctx, *, page: str = "1"):
         """List this channel's quotes, five per page.
         Use `listquotes pinned [page]` to list only pinned quotes."""
@@ -247,7 +286,11 @@ class QuoteCog(commands.Cog):
             )
         return result.rowcount > 0
 
-    @commands.command(name="deletequote", aliases=["dq"])
+    @commands.hybrid_command(
+        name="deletequote",
+        aliases=["dq"],
+        description="Delete a quote from this channel by ID (asks for confirmation).",
+    )
     @commands.has_permissions(manage_messages=True)
     async def deletequote(self, ctx, id: int):
         """Delete a quote from this channel by ID (asks for confirmation)."""
@@ -265,7 +308,11 @@ class QuoteCog(commands.Cog):
             ctx, f"Delete quote #{id}? This cannot be undone.", view
         )
 
-    @commands.command(name="pinquote", aliases=["pin"])
+    @commands.hybrid_command(
+        name="pinquote",
+        aliases=["pin"],
+        description="Pin a quote from this channel by ID.",
+    )
     @commands.has_permissions(manage_messages=True)
     async def pinquote(self, ctx, id: int):
         """Pin a quote from this channel by ID."""
@@ -281,7 +328,11 @@ class QuoteCog(commands.Cog):
         else:
             await ctx.send("Quote not found!")
 
-    @commands.command(name="unpinquote", aliases=["unpin"])
+    @commands.hybrid_command(
+        name="unpinquote",
+        aliases=["unpin"],
+        description="Unpin a quote from this channel by ID.",
+    )
     @commands.has_permissions(manage_messages=True)
     async def unpinquote(self, ctx, id: int):
         """Unpin a quote from this channel by ID."""
@@ -297,7 +348,11 @@ class QuoteCog(commands.Cog):
         else:
             await ctx.send("Quote not found!")
 
-    @commands.command(name="searchquote", aliases=["sq"])
+    @commands.hybrid_command(
+        name="searchquote",
+        aliases=["sq"],
+        description="Search this channel's quotes for a keyword.",
+    )
     async def searchquote(self, ctx, *, keyword):
         """Search this channel's quotes for a keyword."""
         if await self._disabled(ctx):
@@ -343,6 +398,46 @@ class QuoteCog(commands.Cog):
             timeout=120,
         )
         await view.send(ctx)
+
+    @quote.autocomplete("arg")
+    async def quote_arg_autocomplete(self, interaction, current):
+        choices = [("pinned — random pinned quote", "pinned")]
+        for quote_id, quote_text in self._quote_id_rows(interaction):
+            preview = " ".join(str(quote_text or "").split())[:60]
+            choices.append((f"#{quote_id} — {preview}", str(quote_id)))
+        await respond_autocomplete(interaction, filter_choices(choices, current))
+
+    @deletequote.autocomplete("id")
+    @pinquote.autocomplete("id")
+    @unpinquote.autocomplete("id")
+    async def quote_id_autocomplete(self, interaction, current):
+        choices = [
+            (
+                f"#{quote_id} — {' '.join(str(text or '').split())[:60]}",
+                quote_id,
+            )
+            for quote_id, text in self._quote_id_rows(interaction)
+        ]
+        await respond_autocomplete(
+            interaction, filter_int_choices(choices, current)
+        )
+
+    @listquotes.autocomplete("page")
+    async def listquotes_page_autocomplete(self, interaction, current):
+        choices = [("pinned", "pinned"), ("pinned 1", "pinned 1")]
+        guild_id, channel_id = self._quote_scope(interaction)
+        if guild_id and channel_id:
+            try:
+                total = self.db.execute(
+                    "SELECT COUNT(*) FROM quotes WHERE guild_id = ? AND channel_id = ?",
+                    (guild_id, channel_id),
+                ).fetchone()[0]
+            except Exception:
+                total = 0
+            pages = max(1, (int(total or 0) + QUOTES_PER_PAGE - 1) // QUOTES_PER_PAGE)
+            for page in range(1, min(pages, 23) + 1):
+                choices.append((f"Page {page}", str(page)))
+        await respond_autocomplete(interaction, filter_choices(choices, current))
 
 
 async def setup(bot):

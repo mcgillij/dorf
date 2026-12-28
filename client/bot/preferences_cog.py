@@ -3,10 +3,19 @@
 import asyncio
 import logging
 
+from discord import app_commands
 from discord.ext import commands
 
 from bot import language, preferences, server_config
 from bot.guild_scope import configured_guild_id
+from bot.slash import (
+    filter_choices,
+    language_entries,
+    maybe_defer,
+    prefix_tokens,
+    respond_autocomplete,
+    timezone_entries,
+)
 from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
@@ -42,7 +51,11 @@ class PreferencesCog(commands.Cog):
             )
             return None
 
-    @commands.command(name="timezone")
+    @commands.hybrid_command(
+        name="timezone",
+        description="Show or set your timezone (IANA name, or auto to clear).",
+    )
+    @app_commands.describe(name="IANA timezone like Europe/London, or auto")
     async def timezone_command(self, ctx, name: str = ""):
         """Show your timezone, or set it to an IANA name such as Europe/London. Use auto to clear it and use the server's local time."""
         prefix = _prefix(ctx)
@@ -78,7 +91,11 @@ class PreferencesCog(commands.Cog):
             return
         await ctx.send(f"Timezone set to `{saved.timezone}`.")
 
-    @commands.command(name="units")
+    @commands.hybrid_command(
+        name="units",
+        description="Show or set your preferred units (metric or imperial).",
+    )
+    @app_commands.describe(value="metric, imperial, or show")
     async def units_command(self, ctx, value: str = ""):
         """Show your preferred units, or set them to metric or imperial."""
         prefix = _prefix(ctx)
@@ -104,8 +121,16 @@ class PreferencesCog(commands.Cog):
             return
         await ctx.send(f"Units set to `{saved.units}`.")
 
-    @commands.command(name="language", aliases=["lang"])
-    async def language_command(self, ctx, *args):
+    @commands.hybrid_command(
+        name="language",
+        aliases=["lang"],
+        description="Show or set your language, or the server default (Manage Server).",
+    )
+    @app_commands.describe(
+        action="show, set, guild, list, auto, or help",
+        value="language code (e.g. en, mr, auto) or guild sub-action",
+    )
+    async def language_command(self, ctx, action: str = None, value: str = None):
         """Show or set your language, or (Manage Server) this server's default.
 
         Usage: `language`, `language show`, `language set <code>`,
@@ -113,10 +138,11 @@ class PreferencesCog(commands.Cog):
         Use `auto` to detect the input language. Existing translation commands
         keep working under their previous names and aliases.
         """
+        await maybe_defer(ctx)
         prefix = _prefix(ctx)
         tokens = [
             str(token).strip()
-            for token in args
+            for token in prefix_tokens(ctx, [action, value])
             if token is not None and str(token).strip()
         ]
         action = tokens[0].casefold() if tokens else "show"
@@ -294,7 +320,11 @@ class PreferencesCog(commands.Cog):
         for chunk in split_message("\n".join(lines)):
             await ctx.send(chunk)
 
-    @commands.command(name="prefs", aliases=["preferences"])
+    @commands.hybrid_command(
+        name="prefs",
+        aliases=["preferences"],
+        description="Show your saved timezone, units, weather location, and language.",
+    )
     async def prefs_command(self, ctx):
         """Show your saved timezone, units, weather location, and language."""
         prefix = _prefix(ctx)
@@ -320,6 +350,32 @@ class PreferencesCog(commands.Cog):
         ]
         for chunk in split_message("\n".join(lines)):
             await ctx.send(chunk)
+
+    @timezone_command.autocomplete("name")
+    async def timezone_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction, filter_choices(timezone_entries(), current)
+        )
+
+    @units_command.autocomplete("value")
+    async def units_autocomplete(self, interaction, current):
+        values = ("metric", "imperial", "show")
+        await respond_autocomplete(
+            interaction, filter_choices([(v, v) for v in values], current)
+        )
+
+    @language_command.autocomplete("action")
+    async def language_action_autocomplete(self, interaction, current):
+        values = ("show", "set", "guild", "list", "auto", "help")
+        await respond_autocomplete(
+            interaction, filter_choices([(v, v) for v in values], current)
+        )
+
+    @language_command.autocomplete("value")
+    async def language_value_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction, filter_choices(language_entries(), current)
+        )
 
 
 async def setup(bot):
