@@ -11,7 +11,8 @@ Legend: **Required** means the service or preflight expects a non-empty value
 for a normal deployment; **Optional** values fall back to the listed default.
 Empty optional values are treated as unset. Secrets (`DISCORD_BOT_TOKEN`,
 `NIC_DISCORD_BOT_TOKEN`, `REDIS_PASSWORD`, `DORF_API_TOKEN`,
-`DORF_CLIENT_TOKENS`, `DORF_TAILSCALE_LOGIN`) belong only in the ignored
+`DORF_CLIENT_TOKENS`, `DORF_TAILSCALE_LOGIN`, `DORF_ADMIN_TOKEN`,
+`METRICS_TOKEN`) belong only in the ignored
 `.env` files or process environment, never in tracked files. Root `.env` is
 not automatically loaded by the bot or API; export `DORF_API_URL` and
 `DORF_API_TOKEN` in the shell for Godot and Android preflight tools.
@@ -95,6 +96,18 @@ not automatically loaded by the bot or API; export `DORF_API_URL` and
 | `COMFY_INPUT_DIR` | no | `~/ComfyUI/input` | Writable ComfyUI input directory for attachment workflows. |
 | `IMAGE_OUTPUT_DIR` | no | `output/generated-images` | Local generated-image output directory. |
 | `IMAGE_TOOL_TIMEOUT_S` | no | `60` | Image tool generation timeout. |
+| `IMAGE_ALLOW_DM` | no | `true` | Allow explicit `!img` image jobs in direct messages. |
+| `IMAGE_ALLOW_GUILD` | no | `false` | Allow explicit `!img` image jobs in guild channels (DM-only by default). |
+| `IMAGE_QUOTA_PER_HOUR` | no | contract `10` | Per-user hourly image job quota; `0` disables the hourly window. |
+| `IMAGE_QUOTA_PER_DAY` | no | contract `20` | Per-user daily image job quota; `0` disables the daily window. |
+| `IMAGE_QUEUE_MAX` | no | contract `20` | Bounded persistent image queue metadata size. |
+| `IMAGE_JOB_TTL_S` | no | contract `3600` | Image job metadata/cancellation TTL seconds. |
+| `IMAGE_HISTORY_TTL_S` | no | contract `86400` | Recent image-output history TTL seconds. |
+| `IMAGE_HISTORY_MAX` | no | contract `20` | Maximum recent image outputs kept per user. |
+| `IMAGE_ETA_DEFAULT_S` | no | contract `45` | Default image job ETA estimate seconds before samples exist. |
+| `IMAGE_ETA_MIN_S` | no | contract `5` | Minimum image ETA estimate seconds. |
+| `IMAGE_ETA_MAX_S` | no | contract `1800` | Maximum image ETA estimate seconds. |
+| `IMAGE_ETA_WINDOW` | no | contract `20` | Number of recent image job durations averaged for ETA. |
 | `COMFY_OVERALL_TIMEOUT_S` | no | `900` | ComfyUI cog overall deadline. |
 | `COMFY_RECV_TIMEOUT_S` | no | `300` | ComfyUI websocket receive timeout. |
 | `MODEL_TOOL_SELECTION` | no | `1` | Truthy enables optional model-driven tool selection; `0`/false keeps regex fast path. |
@@ -143,6 +156,14 @@ not automatically loaded by the bot or API; export `DORF_API_URL` and
 | `CLIENT_RATE_WINDOW_S` | no | contract `60` | Rate-limit window seconds. |
 | `CLIENT_QUEUE_LIMIT` | no | contract `4` | Per-caller queue cap; `0` disables per-client cap. |
 | `ADMISSION_RETRY_AFTER_MIN_S` / `ADMISSION_RETRY_AFTER_MAX_S` | no | contract `1` / `30` | Bounds for adaptive `Retry-After`. |
+| `REQUEST_EVENT_MAX` | no | contract `256` | Maximum retained SSE events per request. |
+| `REQUEST_EVENT_TTL_S` | no | contract `3600` | SSE event log/sequence TTL seconds. |
+| `STREAM_HEARTBEAT_S` | no | contract `15` | Idle SSE comment heartbeat interval seconds. |
+| `STREAM_MAX_WAIT_S` | no | contract `125` | Maximum lifetime of one SSE stream before a `stream_timeout` error. |
+| `STREAM_POLL_S` | no | `0.25` | Redis event/state poll interval for SSE streams. |
+| `METRICS_ENABLED` | no | `false` | Set truthy (`true`/`1`/`yes`/`on`) to expose optional `GET /metrics`; disabled otherwise (404). |
+| `METRICS_TOKEN` | no | empty | Optional Bearer/`X-Metrics-Token` token for `/metrics`, compared in constant time and separate from pet tokens. |
+| `DORF_ADMIN_TOKEN` | no | empty | Dedicated token for `/api/admin/*`; ordinary pet/desktop tokens are rejected. Unset disables admin routes (503). |
 | `WHISPER_URL` | no | empty | Optional Whisper HTTP health component. |
 | `LMSTUDIO_URL` / `LM_STUDIO_URL` / `LMSTUDIO_HOST` / `LLM_HOST` | no | empty | Optional LM Studio model endpoint health probe; first non-empty value wins. |
 | `TTS_PROVIDER` | no | contract `kokoro` | Adds provider name for optional TTS health lookup. |
