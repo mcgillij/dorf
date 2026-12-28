@@ -347,3 +347,77 @@ def test_real_cancel_and_purge_scan_old_and_new_queues(live):
         assert db.llen(queue) == 0
         assert db.llen(f"{queue}:inflight") == 0
     assert db.get(f"request_stage:{purge_id}") is None
+
+
+def test_real_redis_attachment_media_query_and_purge(live, tmp_path, monkeypatch):
+    client, db = live
+    monkeypatch.setenv("API_MEDIA_DIR", str(tmp_path / "api-media"))
+    gif = (
+        b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff"
+        b"!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00"
+        b"\x00\x02\x02D\x01\x00;"
+    )
+    upload = client.post(
+        "/api/attachments",
+        content=gif,
+        headers={"Content-Type": "image/gif", "X-File-Name": "dot.gif"},
+    )
+    assert upload.status_code == 201, upload.text
+    media_id = upload.json()["attachment_id"]
+    assert 0 < db.ttl(f"api_attachment:{media_id}") <= main._MEDIA_ATTACHMENT_TTL_S
+    served = client.get(f"/api/media/{media_id}")
+    assert served.status_code == 200
+    assert served.content == gif
+    assert served.headers["content-type"] == "image/gif"
+
+    headers = {"Idempotency-Key": f"media-{media_id}"}
+    payload = {
+        "query": "describe image",
+        "client": "android",
+        "attachments": [media_id],
+    }
+    first = client.post("/api/process_query", json=payload, headers=headers)
+    assert first.status_code == 200, first.text
+    uid = first.json()["unique_id"]
+    task = json.loads(db.rpop(main.ANDROID_RESPONSE_QUEUE))
+    assert task["unique_id"] == uid
+    assert task["attachments"][0]["attachment_id"] == media_id
+    assert "path" not in task["attachments"][0]
+    replay = client.post("/api/process_query", json=payload, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["unique_id"] == uid
+    assert db.llen(main.ANDROID_RESPONSE_QUEUE) == 0
+
+    generated_file = tmp_path / "api-media" / "generatedreal.png"
+    generated_file.write_bytes(gif)
+    db.set(
+        "api_media:generatedreal",
+        json.dumps(
+            {
+                "id": "generatedreal",
+                "media_id": "generatedreal",
+                "kind": "image",
+                "mime": "image/gif",
+                "bytes": len(gif),
+                "width": 1,
+                "height": 1,
+                "ext": "gif",
+                "expires_at": int(__import__("time").time()) + 600,
+                "request_id": uid,
+            }
+        ),
+        ex=600,
+    )
+    generated_file_gif = tmp_path / "api-media" / "generatedreal.gif"
+    generated_file.rename(generated_file_gif)
+    assert client.get("/api/media/generatedreal").content == gif
+
+    purged = client.delete(f"/api/requests/{uid}/purge")
+    assert purged.status_code == 200, purged.text
+    assert db.get("api_media:generatedreal") is None
+    assert not generated_file_gif.exists()
+    deleted = client.delete(f"/api/attachments/{media_id}")
+    assert deleted.status_code == 200
+    assert db.get(f"api_attachment:{media_id}") is None
+    assert client.get(f"/api/media/{media_id}").status_code == 404
+    assert not (tmp_path / "api-media" / f"{media_id}.gif").exists()

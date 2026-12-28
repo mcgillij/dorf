@@ -77,6 +77,8 @@ def test_client_constants_come_from_the_contract():
     assert constants.REQUEST_HISTORY_INDEX_KEY_PREFIX == prefixes["request_history_index"]
     assert constants.REQUEST_CALLER_KEY_PREFIX == prefixes["request_caller"]
     assert constants.CLIENT_RATE_KEY_PREFIX == prefixes["client_rate"]
+    assert constants.ATTACHMENT_KEY_PREFIX == prefixes["attachment"]
+    assert constants.MEDIA_KEY_PREFIX == prefixes["media"]
     assert constants.MENTION_MAP_KEY_PREFIX == prefixes["mention_map"]
     assert constants.WORKER_READY_KEY_PREFIX == prefixes["worker_ready"]
     assert constants.AVATAR_STATE_KEY == data["keys"]["avatar_state"]
@@ -105,6 +107,34 @@ def test_client_constants_come_from_the_contract():
     assert constants.QUEUE_LIMITS == data["queue_limits"]
     assert constants.PROMPT_MAX_CHARS == data["limits"]["prompt_max_chars"]
     assert constants.CLIENT_RESPONSE_WAIT_MAX_S == data["limits"]["client_response_wait_max_s"]
+    assert constants.MEDIA_MAX_BYTES == int(
+        os.getenv("MEDIA_MAX_BYTES", str(data["limits"]["media_max_bytes"]))
+    )
+    assert constants.MEDIA_MAX_DIMENSION == int(
+        os.getenv("MEDIA_MAX_DIMENSION", str(data["limits"]["media_max_dimension"]))
+    )
+    assert constants.MEDIA_MAX_REQUEST_ATTACHMENTS == int(
+        os.getenv(
+            "MEDIA_MAX_REQUEST_ATTACHMENTS",
+            str(data["limits"]["media_max_request_attachments"]),
+        )
+    )
+    assert constants.MEDIA_ATTACHMENT_TTL_S == int(
+        os.getenv(
+            "MEDIA_ATTACHMENT_TTL_S", str(data["limits"]["media_attachment_ttl_s"])
+        )
+    )
+    assert constants.MEDIA_ATTACHMENT_MAX_PER_CALLER == int(
+        os.getenv(
+            "MEDIA_ATTACHMENT_MAX_PER_CALLER",
+            str(data["limits"]["media_attachment_max_per_caller"]),
+        )
+    )
+    assert constants.MEDIA_OUTPUT_TTL_S == int(
+        os.getenv("MEDIA_OUTPUT_TTL_S", str(data["limits"]["media_output_ttl_s"]))
+    )
+    assert constants.MEDIA_MIME_TYPES == tuple(data["media"]["mime_types"])
+    assert constants.MEDIA_VISION is False
 
 
 def test_processing_uses_contract_queue_limit_and_wait_default():
@@ -176,6 +206,16 @@ def test_memory_session_pattern_matches_contract():
         ["a", "A_b-9", "x" * 128],
         ["", "bad char", "bad/slash", "a.b", "x" * 129, 42, None],
     ),
+    (
+        client_contract.is_valid_media_id,
+        ["a", "A_b-9", "x" * 128],
+        ["", "bad char", "bad/slash", "a.b", "x" * 129, 42, None],
+    ),
+    (
+        client_contract.is_valid_attachment_id,
+        ["a", "A_b-9", "x" * 128],
+        ["", "bad char", "bad/slash", "a.b", "x" * 129, 42, None],
+    ),
 ])
 def test_client_validators_match_contract_patterns(validator, valid, invalid):
     for value in valid:
@@ -196,6 +236,16 @@ def test_contract_validation_rejects_inconsistent_limits():
     bad = copy.deepcopy(client_contract.CONTRACT)
     bad["queues"]["whisper_dead"] = "wrong_dead_queue"
     with pytest.raises(ValueError, match="unknown queues"):
+        client_contract.validate_contract(bad)
+
+    bad = copy.deepcopy(client_contract.CONTRACT)
+    bad["media"]["mime_types"] = ["text/plain"]
+    with pytest.raises(ValueError, match="media.mime_types"):
+        client_contract.validate_contract(bad)
+
+    bad = copy.deepcopy(client_contract.CONTRACT)
+    bad["payloads"]["queued_task"]["attachments"]["max_count"] = 99
+    with pytest.raises(ValueError, match="queued_task attachments limit"):
         client_contract.validate_contract(bad)
 
     bad = copy.deepcopy(client_contract.CONTRACT)

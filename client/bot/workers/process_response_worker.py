@@ -19,6 +19,10 @@ from bot.config import discord_diagnostics_allowed
 from bot.constants import (
     ANDROID_RESPONSE_QUEUE,
     DERF_RESPONSE_KEY,
+    MEDIA_MAX_BYTES,
+    MEDIA_MAX_DIMENSION,
+    MEDIA_MAX_REQUEST_ATTACHMENTS,
+    MEDIA_MIME_TYPES,
     DERF_RESPONSE_KEY_PREFIX,
     DESKTOP_RESPONSE_QUEUE,
     NIC_RESPONSE_KEY,
@@ -46,6 +50,7 @@ from bot.lms import query_with_tools
 from bot.tools.context import build_tool_context, use_tool_context
 from bot.tools.intents import uses_tools
 from bot.tools.links import collect_tool_links, extract_links
+from bot.tools.media import collect_tool_media, normalize_tool_media
 from bot.tools.pet_cards import CHECKS
 from bot.tools.selection import (
     model_tool_selection_eligible,
@@ -119,6 +124,85 @@ async def _record_worker_metric(kind, name, *, outcome, duration_ms, source=None
         )
     except Exception:
         logger.debug("response_worker.metric_failed kind=%s name=%s", kind, name)
+
+
+def _validate_attachments(value) -> list[dict]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > MEDIA_MAX_REQUEST_ATTACHMENTS:
+        raise ValueError("Invalid attachments")
+    attachments: list[dict] = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid attachments")
+        media_id = item.get("media_id") or item.get("attachment_id")
+        attachment_id = item.get("attachment_id") or item.get("media_id")
+        if (
+            not isinstance(media_id, str)
+            or not isinstance(attachment_id, str)
+            or media_id != attachment_id
+            or not _JOB_ID.fullmatch(media_id)
+        ):
+            raise ValueError("Invalid attachments")
+        if item.get("kind") != "image" or item.get("mime") not in MEDIA_MIME_TYPES:
+            raise ValueError("Invalid attachments")
+        byte_count = item.get("bytes")
+        width = item.get("width")
+        height = item.get("height")
+        if (
+            type(byte_count) is not int
+            or not (0 < byte_count <= MEDIA_MAX_BYTES)
+            or type(width) is not int
+            or type(height) is not int
+            or not (0 < width <= MEDIA_MAX_DIMENSION)
+            or not (0 < height <= MEDIA_MAX_DIMENSION)
+        ):
+            raise ValueError("Invalid attachments")
+        descriptor = {
+            "attachment_id": attachment_id,
+            "media_id": media_id,
+            "kind": "image",
+            "mime": item["mime"],
+            "bytes": byte_count,
+            "width": width,
+            "height": height,
+        }
+        name = item.get("name")
+        if name is not None:
+            if not isinstance(name, str) or len(name) > 128:
+                raise ValueError("Invalid attachments")
+            cleaned_name = "".join(
+                ch for ch in name if ord(ch) >= 32 and ord(ch) != 127
+            ).strip()
+            if cleaned_name:
+                descriptor["name"] = cleaned_name
+        expires_at = item.get("expires_at")
+        if expires_at is not None:
+            if (
+                not isinstance(expires_at, (int, float))
+                or isinstance(expires_at, bool)
+                or expires_at <= 0
+            ):
+                raise ValueError("Invalid attachments")
+            descriptor["expires_at"] = int(expires_at)
+        attachments.append(descriptor)
+    return attachments
+
+
+def _attachment_notes(attachments: list[dict]) -> str:
+    if not attachments:
+        return ""
+    lines = [
+        "Attached images (metadata only; pixel/vision inspection is not available, "
+        "so do not claim to have seen image pixels):"
+    ]
+    for index, item in enumerate(attachments, start=1):
+        name = item.get("name") or f"image.{str(item.get('mime', 'image/png')).split('/')[-1]}"
+        lines.append(
+            f"{index}. image {name} ({item['mime']}, {item['width']}x{item['height']}, "
+            f"{item['bytes']} bytes)"
+        )
+    return "\n".join(lines)[:1200]
 
 
 def _decode_stage(value) -> dict:
@@ -370,6 +454,7 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
             )
         ):
             raise ValueError("Invalid follow-up context")
+        attachments = _validate_attachments(task.get("attachments"))
         requested_language = task.get("language")
         if requested_language is not None:
             requested_language = language_module.validate_language(requested_language)
@@ -550,6 +635,9 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
             f"Earlier question: {context['question']}\nEarlier reply: {context['answer']}\n"
             f"Follow-up question: {question}"
         )
+    attachment_notes = _attachment_notes(attachments)
+    if attachment_notes:
+        message = f"{message}\n\n{attachment_notes}"
 
     async def chat():
         if scope is not None:
@@ -635,7 +723,7 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         if remaining <= 0:
             raise TimeoutError
         # One budget includes queue wait, tools, fallback, retries and backoff.
-        with collect_tool_links() as collected_tool_links:
+        with collect_tool_links() as collected_tool_links, collect_tool_media() as collected_tool_media:
             async with asyncio.timeout(remaining):
                 with use_tool_context(tool_context):
                     response, card = await answer()
@@ -716,6 +804,9 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         links = extract_links(response, collected_tool_links)
         if links:
             result["links"] = links
+        media = normalize_tool_media(collected_tool_media)
+        if media:
+            result["media"] = media
         response = json.dumps(result)
         response_key_prefix = "pet_result"
     key = f"{response_key_prefix}:{unique_id}"

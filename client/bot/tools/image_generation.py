@@ -23,6 +23,7 @@ from pathlib import Path
 from PIL import Image
 
 from bot.tools.context import get_tool_context
+from bot.tools.media import record_tool_media
 from bot.tools.media_utils import (
     clean_text,
     resolve_timeout_s,
@@ -316,6 +317,35 @@ async def generate_image_async(
     }
 
 
+def _register_generated_media(result: dict) -> dict | None:
+    """Copy the generated image into API media storage and record metadata."""
+    path_value = result.get("path")
+    if not isinstance(path_value, str) or not path_value:
+        return None
+    try:
+        data = Path(path_value).read_bytes()
+    except OSError as exc:
+        logger.warning("tool.image_media_failed error=%s", type(exc).__name__)
+        return None
+    context = get_tool_context()
+    try:
+        from bot.media import register_media_bytes
+
+        descriptor = register_media_bytes(
+            data,
+            mime=str(result.get("mime") or "image/png"),
+            width=int(result.get("width") or 0),
+            height=int(result.get("height") or 0),
+            request_id=context.request_id,
+            source=context.source,
+        )
+    except Exception as exc:
+        logger.warning("tool.image_media_failed error=%s", type(exc).__name__)
+        return None
+    record_tool_media(descriptor)
+    return descriptor
+
+
 def _bounded_message(text: str, limit: int = 500) -> str:
     if len(text) <= limit:
         return text
@@ -381,6 +411,7 @@ def generate_image(prompt: str) -> str:
     finally:
         _SEMAPHORE.release()
 
+    _register_generated_media(result)
     duration_ms = (time.monotonic() - started) * 1000
     path = str(result.get("path") or "")
     width = result.get("width")

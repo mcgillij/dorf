@@ -118,6 +118,13 @@ not automatically loaded by the bot or API; export `DORF_API_URL` and
 | `IMAGE_ETA_MIN_S` | no | contract `5` | Minimum image ETA estimate seconds. |
 | `IMAGE_ETA_MAX_S` | no | contract `1800` | Maximum image ETA estimate seconds. |
 | `IMAGE_ETA_WINDOW` | no | contract `20` | Number of recent image job durations averaged for ETA. |
+| `API_MEDIA_DIR` | no | `client/output/api-media` | Shared directory for uploaded/generated API media files; relative values resolve under `client/`. Rejects symlinked directories/files. |
+| `MEDIA_MAX_BYTES` | no | contract `5242880` | Maximum image attachment/output media size in bytes (5 MiB default). |
+| `MEDIA_MAX_DIMENSION` | no | contract `8192` | Maximum image width/height in pixels. |
+| `MEDIA_MAX_REQUEST_ATTACHMENTS` | no | contract `4` | Maximum attachment IDs accepted by `POST /api/process_query`. |
+| `MEDIA_ATTACHMENT_TTL_S` | no | contract `3600` | Attachment metadata/upload lifetime used by the API. |
+| `MEDIA_ATTACHMENT_MAX_PER_CALLER` | no | contract `20` | Maximum live unused attachments per caller label before HTTP 429. |
+| `MEDIA_OUTPUT_TTL_S` | no | contract `3600` | Generated media metadata/file serving TTL shared by client and API. |
 | `COMFY_OVERALL_TIMEOUT_S` | no | `900` | ComfyUI cog overall deadline. |
 | `COMFY_RECV_TIMEOUT_S` | no | `300` | ComfyUI websocket receive timeout. |
 | `MODEL_TOOL_SELECTION` | no | `1` | Truthy enables optional model-driven tool selection; `0`/false keeps regex fast path. |
@@ -199,6 +206,12 @@ does not modify its config rows.
 | `STREAM_HEARTBEAT_S` | no | contract `15` | Idle SSE comment heartbeat interval seconds. |
 | `STREAM_MAX_WAIT_S` | no | contract `125` | Maximum lifetime of one SSE stream before a `stream_timeout` error. |
 | `STREAM_POLL_S` | no | `0.25` | Redis event/state poll interval for SSE streams. |
+| `API_MEDIA_DIR` | no | `client/output/api-media` | Shared image media storage directory (relative paths resolve under `client/`; uploads/generated copies are written atomically as `0600`, and symlinks/path escapes are rejected). |
+| `MEDIA_MAX_BYTES` / `MEDIA_MAX_DIMENSION` | no | contract `5242880` / `8192` | Image size/dimension validation limits for uploads and serving. |
+| `MEDIA_MAX_REQUEST_ATTACHMENTS` | no | contract `4` | Maximum attachment IDs per `process_query` request. |
+| `MEDIA_ATTACHMENT_TTL_S` | no | contract `3600` | Uploaded attachment key/file lifetime; expired keys return HTTP 404/422. |
+| `MEDIA_ATTACHMENT_MAX_PER_CALLER` | no | contract `20` | Per-caller attachment count bound; excess uploads return HTTP 429 `attachment_limit`. |
+| `MEDIA_OUTPUT_TTL_S` | no | contract `3600` | Generated media metadata TTL; unsaved files are swept after expiry. |
 | `METRICS_ENABLED` | no | `false` | Set truthy (`true`/`1`/`yes`/`on`) to expose optional `GET /metrics`; disabled otherwise (404). |
 | `METRICS_TOKEN` | no | empty | Optional Bearer/`X-Metrics-Token` token for `/metrics`, compared in constant time and separate from pet tokens. |
 | `DORF_ADMIN_TOKEN` | no | empty | Dedicated token for `/api/admin/*`; ordinary pet/desktop tokens are rejected. Unset disables admin routes (503). |

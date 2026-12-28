@@ -89,6 +89,13 @@ CONFIG_SPECS: tuple[EnvSpec, ...] = (
     # TTS / tools / ComfyUI.
     _spec("MODEL_TOOL_SELECTION", "bool", "1"),
     _spec("IMAGE_TOOL_TIMEOUT_S", "float", "60"),
+    # Media/attachment limits shared by the API and client.
+    _spec("MEDIA_MAX_BYTES", "int", "5242880", minimum=1),
+    _spec("MEDIA_MAX_DIMENSION", "int", "8192", minimum=1),
+    _spec("MEDIA_MAX_REQUEST_ATTACHMENTS", "int", "4", minimum=1),
+    _spec("MEDIA_ATTACHMENT_TTL_S", "int", "3600", minimum=1),
+    _spec("MEDIA_ATTACHMENT_MAX_PER_CALLER", "int", "20", minimum=1),
+    _spec("MEDIA_OUTPUT_TTL_S", "int", "3600", minimum=1),
     _spec("WEB_SEARCH_TIMEOUT_S", "float", "20"),
     _spec("TRANSLATE_TOOL_TIMEOUT_S", "float", "20"),
     _spec("COMFY_OVERALL_TIMEOUT_S", "float", "900"),

@@ -83,6 +83,12 @@ stack, `just mock-api` runs the in-memory mock API.
   re-export with `just export`. Ensure API version/capabilities are compatible
   (`/api/version`), and Tailscale Serve uses the correct base path. See
   [android-app/README.md](../android-app/README.md) and [README.md](../README.md).
+- **Image media/attachments:** check `API_MEDIA_DIR` (default
+  `client/output/api-media`) is writable by both API and bot, not a symlink,
+  and has free space; `GET /api/media/{id}` returns 404 after TTL expiry, purge,
+  or deletion, and 503 (`media_unavailable`) when Redis/media storage fails.
+  Model prompts receive attachment metadata markers only (no pixel/vision
+  inspection or absolute paths).
 - **Optional ComfyUI/image tools:** verify `COMFYUI_HOST` reachable and
   `COMFY_INPUT_DIR` writable; missing workflow JSON produces an actionable
   response and is not a core stack failure. See `client/README.md`.

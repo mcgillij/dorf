@@ -36,7 +36,7 @@ task_client_lint() {
     poetry run ruff check bot/ whisper_worker.py derfbot.py tests/ \
       scripts/check_stack.py scripts/manage_stack.py scripts/install_services.py \
       scripts/logs.py scripts/capture_log.py scripts/test_kokoro_tts.py \
-      ../api/main.py ../api/mock_app.py ../api/contract.py ../api/log_config.py \
+      ../api/main.py ../api/mock_app.py ../api/contract.py ../api/media.py ../api/log_config.py \
       ../api/tests \
       ../scripts ../tests ../android-app/preflight.py ../android-app/tests
   )

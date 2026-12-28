@@ -91,6 +91,8 @@ IMAGE_JOB_SEQ_KEY = _KEY_PREFIXES["image_job_seq"]
 IMAGE_JOB_QUOTA_PREFIX = _KEY_PREFIXES["image_job_quota"]
 IMAGE_JOB_HISTORY_PREFIX = _KEY_PREFIXES["image_job_history"]
 IMAGE_JOB_DURATION_KEY = _KEY_PREFIXES["image_job_duration"]
+ATTACHMENT_KEY_PREFIX = _KEY_PREFIXES["attachment"]
+MEDIA_KEY_PREFIX = _KEY_PREFIXES["media"]
 AVATAR_STATE_KEY = _KEYS["avatar_state"]
 
 # Effective retention values: environment override > shared contract default.
@@ -111,6 +113,28 @@ REQUEST_HISTORY_TTL_S = env_positive_int(
 REQUEST_HISTORY_MAX = env_positive_int(
     "REQUEST_HISTORY_MAX", _LIMITS["request_history_max"]
 )
+MEDIA_MAX_BYTES = env_positive_int("MEDIA_MAX_BYTES", _LIMITS["media_max_bytes"])
+MEDIA_MAX_DIMENSION = env_positive_int(
+    "MEDIA_MAX_DIMENSION", _LIMITS["media_max_dimension"]
+)
+MEDIA_MAX_REQUEST_ATTACHMENTS = env_positive_int(
+    "MEDIA_MAX_REQUEST_ATTACHMENTS", _LIMITS["media_max_request_attachments"]
+)
+MEDIA_ATTACHMENT_TTL_S = env_positive_int(
+    "MEDIA_ATTACHMENT_TTL_S", _LIMITS["media_attachment_ttl_s"]
+)
+MEDIA_ATTACHMENT_MAX_PER_CALLER = env_positive_int(
+    "MEDIA_ATTACHMENT_MAX_PER_CALLER",
+    _LIMITS["media_attachment_max_per_caller"],
+)
+MEDIA_OUTPUT_TTL_S = env_positive_int(
+    "MEDIA_OUTPUT_TTL_S", _LIMITS["media_output_ttl_s"]
+)
+_MEDIA_CONFIG = CONTRACT.get("media") or {}
+MEDIA_MIME_TYPES = tuple(str(item) for item in (_MEDIA_CONFIG.get("mime_types") or ()))
+MEDIA_KINDS = tuple(str(item) for item in (_MEDIA_CONFIG.get("kinds") or ("image",)))
+MEDIA_VISION = bool(_MEDIA_CONFIG.get("vision", False))
+MEDIA_ENDPOINTS = dict(_MEDIA_CONFIG.get("endpoints") or {})
 REQUEST_EVENT_MAX = env_positive_int(
     "REQUEST_EVENT_MAX", _LIMITS["request_event_max"]
 )

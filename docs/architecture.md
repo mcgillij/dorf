@@ -68,7 +68,10 @@ request state, and health heartbeats.
 
 1. Godot or Android sends `POST /api/process_query` with `query`, optional
    `client` (`android`), optional follow-up `context`, optional `session_id`,
-   and an `Idempotency-Key` header for retries. The API authenticates the
+   optional `attachments` (up to 4 image attachment IDs from `POST /api/attachments`),
+   and an `Idempotency-Key` header for retries. The API validates attachment
+   ownership/TTL/format and includes bounded descriptors in the queued task.
+   The API authenticates the
    caller (desktop token or Tailscale login), enforces per-caller rate limits
    and the target queue's bound, records `pet_submission:<key>` for one hour,
    and pushes a queued task to its source queue:
@@ -91,7 +94,16 @@ request state, and health heartbeats.
 3. The API returns results via `/api/pet/requests/{id}` (mobile stage),
    `/api/fetch_response` or `/api/pet/requests/{id}` (result), and Godot
    polls `/api/pet/requests/{id}`/`/api/tts/{id}`. `/api/requests` exposes
-   metadata-only history bounded by `REQUEST_HISTORY_MAX`/TTL.
+   metadata-only history bounded by `REQUEST_HISTORY_MAX`/TTL. Mobile results
+   may include a bounded `media` array for generated images served by
+   `GET /api/media/{id}`.
+4. Image attachments upload raw bytes to authenticated `POST /api/attachments`;
+   validation uses stdlib magic/header parsing, writes files atomically under
+   `API_MEDIA_DIR`, and stores metadata at `api_attachment:<id>` with TTL and
+   per-caller bounds. `DELETE /api/attachments/{id}` discards unused uploads.
+   The worker includes metadata-only attachment markers (vision is not
+   implemented) and generated images from the public image tool register
+   `api_media:<id>` keys; purge removes request media keys/files.
 
 ### Discord text
 
@@ -213,6 +225,8 @@ worker's claimed item is recoverable; text response workers also use the
 | `pet_response:<id>`, `pet_result:<id>` | Response worker / API | Desktop and mobile query results |
 | `pet_stage:<id>`, `request_stage:<id>` | API/worker | Plain mobile stage and rich unified stage JSON |
 | `pet_submission:<key>` | API | Idempotency record (one hour, includes client mode/digest) |
+| `api_attachment:<id>` | API | Uploaded image metadata (TTL `MEDIA_ATTACHMENT_TTL_S`, owner label, bounded descriptors; no bytes/paths) |
+| `api_media:<id>` | Client image tool/API | Generated image metadata (TTL `MEDIA_OUTPUT_TTL_S`; optional `request_id` for purge cleanup) |
 | `pet_tts:<id>`, `pet_tts_requested:<id>`, `pet_tts_error:<id>` | Worker/API | Pet WAV path/result, pending marker, failure marker |
 | `request_cancel:<id>` | API/worker | Cancellation marker |
 | `request_history:<id>`, `request_history_index:recent`, `request_caller:<id>` | API | Metadata history and caller label |
@@ -236,8 +250,12 @@ worker's claimed item is recoverable; text response workers also use the
 
 ## Storage ownership
 
-The API has no SQLite database. It reads/writes Redis keys and the pet speech
-WAV directory (`AUDIO_OUTPUT_DIR/pet-speech`). The client process owns and
+The API has no SQLite database. It reads/writes Redis keys, the pet speech
+WAV directory (`AUDIO_OUTPUT_DIR/pet-speech`), and image media files under
+`API_MEDIA_DIR` (default `client/output/api-media`; shared with the client image
+tool, atomic writes, no symlinks/path escapes). Attachment/output metadata
+expires via Redis TTL; purge and delete remove keys/files, and expired files are
+swept opportunistically. The client process owns and
 migrates every SQLite database under `client/` (or the configured override
 paths) using `client/bot/migrations.py`; existing populated databases are
 backed up under `client/backups/pre-migration/` before pending migrations.

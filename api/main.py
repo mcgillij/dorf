@@ -35,6 +35,7 @@ from contract import (
     normalize_language,
 )
 from log_config import request_id_context, setup_logging
+import media as media_utils
 
 # Load the api/.env that lives next to this file so the service is not
 # CWD-sensitive (running `uvicorn main:app` from the repo root previously
@@ -136,6 +137,12 @@ _LANGUAGE_CATALOG = [
     {"code": str(entry["code"]), "label": str(entry["label"])}
     for entry in (_LANGUAGE_CONFIG.get("catalog") or [])
 ]
+_MEDIA_CONFIG = CONTRACT.get("media") or {}
+_MEDIA_MIME_TYPES = tuple(
+    str(item) for item in (_MEDIA_CONFIG.get("mime_types") or ())
+)
+_MEDIA_ENDPOINTS = dict(_MEDIA_CONFIG.get("endpoints") or {})
+_MEDIA_VISION = bool(_MEDIA_CONFIG.get("vision", False))
 
 RESPONSE_QUEUE = _QUEUES["response"]
 ANDROID_RESPONSE_QUEUE = _QUEUES["android_response"]
@@ -162,6 +169,8 @@ REQUEST_EVENT_KEY_PREFIX = _KEY_PREFIXES["request_event"]
 REQUEST_EVENT_SEQ_KEY_PREFIX = _KEY_PREFIXES["request_event_seq"]
 CLIENT_RATE_KEY_PREFIX = _KEY_PREFIXES["client_rate"]
 WORKER_READY_KEY_PREFIX = _KEY_PREFIXES["worker_ready"]
+ATTACHMENT_KEY_PREFIX = _KEY_PREFIXES["attachment"]
+MEDIA_KEY_PREFIX = _KEY_PREFIXES["media"]
 _SUBMISSION_TTL_S = _LIMITS["submission_ttl_s"]
 _QUEUE_LIMIT = _LIMITS["queue_limit"]
 _RESPONSE_WORK_QUEUES = (
@@ -180,6 +189,25 @@ def _queue_limit(queue: str) -> int:
 
 _MAX_PROMPT_CHARS = _LIMITS["prompt_max_chars"]
 _MAX_QUERY_BODY_BYTES = _LIMITS["query_body_max_bytes"]
+_MEDIA_MAX_BYTES = _env_positive_int("MEDIA_MAX_BYTES", _LIMITS["media_max_bytes"])
+_MEDIA_MAX_DIMENSION = _env_positive_int(
+    "MEDIA_MAX_DIMENSION", _LIMITS["media_max_dimension"]
+)
+_MEDIA_MAX_REQUEST_ATTACHMENTS = _env_positive_int(
+    "MEDIA_MAX_REQUEST_ATTACHMENTS", _LIMITS["media_max_request_attachments"]
+)
+_MEDIA_ATTACHMENT_TTL_S = _env_positive_int(
+    "MEDIA_ATTACHMENT_TTL_S", _LIMITS["media_attachment_ttl_s"]
+)
+_MEDIA_ATTACHMENT_MAX_PER_CALLER = _env_positive_int(
+    "MEDIA_ATTACHMENT_MAX_PER_CALLER",
+    _LIMITS["media_attachment_max_per_caller"],
+)
+_MEDIA_OUTPUT_TTL_S = _env_positive_int(
+    "MEDIA_OUTPUT_TTL_S", _LIMITS["media_output_ttl_s"]
+)
+_MEDIA_SWEEP_GRACE_S = 60
+_MEDIA_SWEEP_LIMIT = 200
 _PET_TTS_TTL_S = _env_positive_int("PET_TTS_TTL_S", _LIMITS["pet_tts_ttl_s"])
 _PET_TTS_RETRY_COOLDOWN_S = _LIMITS["pet_tts_retry_cooldown_s"]
 _RESPONSE_JOB_DEADLINE_S = _LIMITS["response_job_deadline_s"]
@@ -342,6 +370,8 @@ _MAX_FOLLOWUP_QUESTION_CHARS = _LIMITS["followup_question_max_chars"]
 _MAX_FOLLOWUP_ANSWER_CHARS = _LIMITS["followup_answer_max_chars"]
 _REQUEST_ID = re.compile(_PATTERNS["request_id"])
 _ID_PATTERN = f"^{_PATTERNS['id']}$"
+_MEDIA_ID_PATTERN = f"^{_PATTERNS['media_id']}$"
+_MEDIA_ID_RE = re.compile(_PATTERNS["media_id"])
 
 _PROCESS_START_MONOTONIC = time.monotonic()
 _DETECTED_GIT_SHA = None
@@ -485,6 +515,32 @@ class ProcessQueryRequest(BaseModel):
         default=None,
         description="Desktop speech preference. Set false to defer synthesis until the client requests /api/pet/requests/{id}/speech.",
     )
+    attachments: Annotated[
+        list[StrictStr] | None,
+        Field(
+            default=None,
+            max_length=_MEDIA_MAX_REQUEST_ATTACHMENTS,
+            description="Optional uploaded attachment IDs (up to 4) created with POST /api/attachments.",
+        ),
+    ] = None
+
+    @field_validator("attachments")
+    @classmethod
+    def _validate_attachments(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if len(value) > _MEDIA_MAX_REQUEST_ATTACHMENTS:
+            raise ValueError(
+                f"At most {_MEDIA_MAX_REQUEST_ATTACHMENTS} attachments are allowed"
+            )
+        seen: set[str] = set()
+        for item in value:
+            if not _MEDIA_ID_RE.fullmatch(item):
+                raise ValueError("Invalid attachment ID")
+            if item in seen:
+                raise ValueError("Duplicate attachment ID")
+            seen.add(item)
+        return value
 
     @field_validator("client", mode="before")
     @classmethod
@@ -528,12 +584,50 @@ class ProcessQueryResponse(BaseModel):
     unique_id: str
 
 
+class MediaDescriptor(BaseModel):
+    """Bounded metadata for one generated or attached media object."""
+
+    id: str
+    url: str
+    kind: str = "image"
+    mime: str = "image/png"
+    bytes: int
+    width: int
+    height: int
+
+
+class AttachmentResponse(BaseModel):
+    """Metadata returned after uploading an image attachment."""
+
+    attachment_id: str
+    media_id: str
+    kind: str = "image"
+    mime: str
+    bytes: int
+    width: int
+    height: int
+    expires_at: int
+    url: str
+
+
+class AttachmentDeleteResponse(BaseModel):
+    """Result of discarding an unused attachment."""
+
+    attachment_id: str
+    status: str = "deleted"
+    deleted: bool = True
+
+
 class FetchResponse(BaseModel):
-    """A query result. Mobile results may add card, speech_on_demand, and other fields."""
+    """A query result. Mobile results may add card, links, media, speech_on_demand, and other fields."""
 
     model_config = ConfigDict(extra="allow")
 
     response: str | None = Field(default=None, description="The generated reply text.")
+    media: list[MediaDescriptor] | None = Field(
+        default=None,
+        description="Generated images for pet/API replies, served from /api/media/{id}.",
+    )
 
 
 class RequestStatusResponse(BaseModel):
@@ -650,6 +744,7 @@ class VersionResponse(BaseModel):
     admission: dict[str, object] = Field(default_factory=dict)
     rate_limits: dict[str, object] = Field(default_factory=dict)
     history: dict[str, object] = Field(default_factory=dict)
+    media: dict[str, object] = Field(default_factory=dict)
     uptime_seconds: float
     timestamp: str
 
@@ -669,6 +764,7 @@ class CapabilitiesResponse(BaseModel):
     admission: dict[str, object] = Field(default_factory=dict)
     rate_limits: dict[str, object] = Field(default_factory=dict)
     history: dict[str, object] = Field(default_factory=dict)
+    media: dict[str, object] = Field(default_factory=dict)
     purge: dict[str, object] = Field(default_factory=dict)
     ttls: dict[str, object] = Field(default_factory=dict)
     error_codes: dict[str, int] = Field(default_factory=dict)
@@ -683,6 +779,9 @@ class CapabilitiesResponse(BaseModel):
     language_preferences: bool = True
     translation: bool = True
     links: bool = True
+    attachments: bool = True
+    media_input: bool = True
+    media_output: bool = True
     desktop_followup_context: bool = True
     desktop_quick_checks: bool = True
     context_clients: list[str] = Field(default_factory=lambda: ["android", "godot"])
@@ -959,6 +1058,7 @@ _ERROR_CODES = {
     404: "not_found",
     409: "conflict",
     413: "payload_too_large",
+    415: "unsupported_media_type",
     422: "unprocessable_entity",
     429: "too_many_requests",
     499: "client_disconnected",
@@ -971,8 +1071,9 @@ _ERROR_DESCRIPTIONS = {
     403: "Credentials are not allowed to access this route (code: forbidden).",
     404: "Resource not found or expired (code: not_found).",
     409: "Conflict: idempotency key reuse or a request that cannot be cancelled (code: conflict).",
-    413: "Request body exceeds the 128 KiB limit (code: payload_too_large).",
-    422: "Request validation failed (code: unprocessable_entity).",
+    413: "Request body exceeds the 128 KiB limit (code: payload_too_large) or an attachment exceeds the media size limit (code: media_too_large).",
+    415: "Unsupported attachment media type (code: unsupported_media_type).",
+    422: "Request validation failed (code: unprocessable_entity), or an attachment/media request is invalid (code: invalid_media/invalid_attachment).",
     429: "Per-client admission rate limit exceeded (code: rate_limited) or speech retry cooling down (code: too_many_requests); see Retry-After and rate limit headers.",
     503: "Request worker offline (code: worker_offline), queue full (code: queue_full), Redis/queue unavailable (code: queue_unavailable), or service unavailable.",
     504: "Timed out waiting for a response (code: gateway_timeout).",
@@ -1072,6 +1173,7 @@ app = FastAPI(
         {"name": "requests", "description": "Unified request stage, queue position, history, cancellation, and purge."},
         {"name": "mobile", "description": "Mobile request status and speech scheduling."},
         {"name": "tts", "description": "Synthesized speech download, providers, and voices."},
+        {"name": "media", "description": "Image attachment upload and stored media serving."},
         {"name": "avatar", "description": "Godot avatar state."},
         {"name": "system", "description": "API version and capability discovery."},
         {"name": "health", "description": "Service, worker, queue, and dependency health."},
@@ -3442,6 +3544,482 @@ async def _sse_event_stream(request_id: str, request: Request, cursor: int):
         raise
 
 
+# ---------------------------------------------------------------------------
+# Image attachments and stored media
+# ---------------------------------------------------------------------------
+
+def _media_directory() -> Path:
+    return media_utils.resolve_media_dir()
+
+
+def _media_metadata_valid(meta: object, media_id: str) -> bool:
+    if not isinstance(meta, dict):
+        return False
+    identity = meta.get("media_id")
+    if identity is None:
+        identity = meta.get("id")
+    if identity != media_id:
+        return False
+    attachment_id = meta.get("attachment_id")
+    if attachment_id is not None and attachment_id != media_id:
+        return False
+    if meta.get("kind") != "image":
+        return False
+    if meta.get("mime") not in _MEDIA_MIME_TYPES:
+        return False
+    if meta.get("ext") not in media_utils.ALLOWED_EXTENSIONS:
+        return False
+    size = meta.get("bytes")
+    if not isinstance(size, int) or isinstance(size, bool) or not (0 < size <= _MEDIA_MAX_BYTES):
+        return False
+    for field in ("width", "height"):
+        value = meta.get(field)
+        if (
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or not (0 < value <= _MEDIA_MAX_DIMENSION)
+        ):
+            return False
+    expires_at = meta.get("expires_at")
+    if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool):
+        return False
+    return expires_at > 0
+
+
+def _load_media_meta_sync(
+    media_id: str, *, prefixes: tuple[str, ...] | None = None
+) -> dict | None:
+    if not isinstance(media_id, str) or not _MEDIA_ID_RE.fullmatch(media_id):
+        return None
+    now = time.time()
+    search = prefixes or (MEDIA_KEY_PREFIX, ATTACHMENT_KEY_PREFIX)
+    for prefix in search:
+        key = f"{prefix}:{media_id}"
+        raw = redis_client.get(key)
+        if raw is None:
+            continue
+        meta = _decode_marker(raw)
+        if not _media_metadata_valid(meta, media_id):
+            try:
+                redis_client.delete(key)
+            except redis.exceptions.RedisError:
+                pass
+            continue
+        if float(meta.get("expires_at", 0)) <= now:
+            try:
+                redis_client.delete(key)
+            except redis.exceptions.RedisError:
+                pass
+            media_utils.delete_media_file(
+                _media_directory(), media_id, str(meta.get("ext"))
+            )
+            continue
+        return meta
+    return None
+
+
+def _store_attachment_sync(meta: dict, data: bytes) -> None:
+    media_id = str(meta["media_id"])
+    ext = str(meta["ext"])
+    media_utils.write_media_atomic(_media_directory(), media_id, ext, data)
+    try:
+        redis_client.set(
+            f"{ATTACHMENT_KEY_PREFIX}:{media_id}",
+            json.dumps(meta),
+            ex=_MEDIA_ATTACHMENT_TTL_S,
+        )
+    except Exception:
+        media_utils.delete_media_file(_media_directory(), media_id, ext)
+        raise
+
+
+def _count_caller_attachments_sync(owner: str) -> int:
+    now = time.time()
+    count = 0
+    for index, key in enumerate(
+        redis_client.scan_iter(match=f"{ATTACHMENT_KEY_PREFIX}:*", count=100)
+    ):
+        if index >= 500:
+            break
+        raw = redis_client.get(key)
+        meta = _decode_marker(raw)
+        if (
+            meta.get("owner") == owner
+            and isinstance(meta.get("expires_at"), (int, float))
+            and float(meta["expires_at"]) > now
+        ):
+            count += 1
+            if count >= _MEDIA_ATTACHMENT_MAX_PER_CALLER:
+                break
+    return count
+
+
+def _resolve_attachments_sync(
+    attachment_ids: list[str], owner: str
+) -> list[dict]:
+    descriptors: list[dict] = []
+    for attachment_id in attachment_ids:
+        meta = _load_media_meta_sync(
+            attachment_id, prefixes=(ATTACHMENT_KEY_PREFIX,)
+        )
+        if meta is None or meta.get("owner") != owner:
+            raise media_utils.MediaValidationError(
+                "Attachment is missing, expired, or not owned by this caller",
+                code="invalid_attachment",
+                status_code=422,
+            )
+        if not media_utils.media_file_exists(
+            _media_directory(),
+            attachment_id,
+            str(meta["ext"]),
+            max_bytes=_MEDIA_MAX_BYTES,
+        ):
+            raise media_utils.MediaValidationError(
+                "Attachment is missing, expired, or not owned by this caller",
+                code="invalid_attachment",
+                status_code=422,
+            )
+        descriptors.append(
+            {
+                "attachment_id": attachment_id,
+                "media_id": attachment_id,
+                "kind": "image",
+                "mime": str(meta["mime"]),
+                "bytes": int(meta["bytes"]),
+                "width": int(meta["width"]),
+                "height": int(meta["height"]),
+                "name": str(meta.get("name") or f"image.{meta['ext']}"),
+                "expires_at": int(meta["expires_at"]),
+            }
+        )
+    return descriptors
+
+
+def _delete_media_id_sync(media_id: str) -> tuple[int, int]:
+    if not _MEDIA_ID_RE.fullmatch(media_id):
+        return 0, 0
+    removed_keys = 0
+    removed_files = 0
+    ext: str | None = None
+    for prefix in (MEDIA_KEY_PREFIX, ATTACHMENT_KEY_PREFIX):
+        key = f"{prefix}:{media_id}"
+        raw = redis_client.get(key)
+        if raw is None:
+            continue
+        meta = _decode_marker(raw)
+        candidate = meta.get("ext")
+        if candidate in media_utils.ALLOWED_EXTENSIONS:
+            ext = str(candidate)
+        removed_keys += int(redis_client.delete(key) or 0)
+    if ext is not None:
+        removed_files += media_utils.delete_media_file(
+            _media_directory(), media_id, ext
+        )
+    else:
+        for candidate in sorted(media_utils.ALLOWED_EXTENSIONS):
+            removed_files += media_utils.delete_media_file(
+                _media_directory(), media_id, candidate
+            )
+    return removed_keys, removed_files
+
+
+def _cleanup_request_media_sync(
+    request_id: str, known_ids: list[str] | None = None
+) -> tuple[int, int]:
+    media_ids = {
+        media_id
+        for media_id in (known_ids or [])
+        if isinstance(media_id, str) and _MEDIA_ID_RE.fullmatch(media_id)
+    }
+    try:
+        for index, key in enumerate(
+            redis_client.scan_iter(match=f"{MEDIA_KEY_PREFIX}:*", count=100)
+        ):
+            if index >= _MEDIA_SWEEP_LIMIT:
+                break
+            if isinstance(key, bytes):
+                key = key.decode("utf-8", "replace")
+            if not isinstance(key, str):
+                continue
+            raw = redis_client.get(key)
+            meta = _decode_marker(raw)
+            if meta.get("request_id") != request_id:
+                continue
+            suffix = key.split(":", 1)[1] if ":" in key else ""
+            if _MEDIA_ID_RE.fullmatch(suffix):
+                media_ids.add(suffix)
+    except Exception:
+        pass
+    removed_keys = 0
+    removed_files = 0
+    for media_id in sorted(media_ids):
+        try:
+            keys, files = _delete_media_id_sync(media_id)
+        except Exception:
+            continue
+        removed_keys += keys
+        removed_files += files
+    return removed_keys, removed_files
+
+
+def _sweep_media_files_sync() -> int:
+    directory = _media_directory()
+    files = media_utils.iter_media_files(directory, limit=_MEDIA_SWEEP_LIMIT)
+    if not files:
+        return 0
+    cutoff = time.time() - _MEDIA_SWEEP_GRACE_S
+    candidates = []
+    for path, media_id, ext in files:
+        try:
+            info = path.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if info.st_mtime <= cutoff:
+            candidates.append((path, media_id, ext))
+    if not candidates:
+        return 0
+    keys: list[str] = []
+    for _path, media_id, _ext in candidates:
+        keys.append(f"{MEDIA_KEY_PREFIX}:{media_id}")
+        keys.append(f"{ATTACHMENT_KEY_PREFIX}:{media_id}")
+    raws = redis_client.mget(keys)
+    removed = 0
+    for index, (path, _media_id, _ext) in enumerate(candidates):
+        if raws[index * 2] is not None or raws[index * 2 + 1] is not None:
+            continue
+        try:
+            path.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _media_payload() -> dict:
+    return {
+        "enabled": True,
+        "input": True,
+        "output": True,
+        "vision": _MEDIA_VISION,
+        "max_bytes": _MEDIA_MAX_BYTES,
+        "max_dimension": _MEDIA_MAX_DIMENSION,
+        "max_request_attachments": _MEDIA_MAX_REQUEST_ATTACHMENTS,
+        "max_attachments_per_caller": _MEDIA_ATTACHMENT_MAX_PER_CALLER,
+        "attachment_ttl_s": _MEDIA_ATTACHMENT_TTL_S,
+        "output_ttl_s": _MEDIA_OUTPUT_TTL_S,
+        "mime_types": list(_MEDIA_MIME_TYPES),
+        "kinds": list(_MEDIA_CONFIG.get("kinds") or ["image"]),
+        "endpoints": dict(_MEDIA_ENDPOINTS),
+        "status_codes": {
+            "uploaded": 201,
+            "deleted": 200,
+            "invalid_media": 422,
+            "invalid_attachment": 422,
+            "unsupported_media_type": 415,
+            "media_too_large": 413,
+            "attachment_limit": 429,
+            "unknown": 404,
+            "unavailable": 503,
+        },
+    }
+
+
+@app.post(
+    "/api/attachments",
+    status_code=201,
+    tags=["media"],
+    summary="Upload an image attachment",
+    response_model=AttachmentResponse,
+    responses=error_responses(400, 401, 403, 413, 415, 422, 429, 503),
+)
+async def upload_attachment(
+    request: Request,
+    _: bool = Depends(require_pet_access),
+) -> AttachmentResponse:
+    """Accept raw image bytes and store bounded metadata plus an atomic file."""
+    content_type = request.headers.get("content-type")
+    try:
+        mime = media_utils.normalize_mime(content_type)
+    except media_utils.MediaValidationError as exc:
+        raise APIError(exc.status_code, exc.detail, code=exc.code) from exc
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > _MEDIA_MAX_BYTES:
+                raise APIError(
+                    413,
+                    "Image attachment exceeds the size limit",
+                    code="media_too_large",
+                )
+        except ValueError:
+            pass
+    data = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > _MEDIA_MAX_BYTES:
+                raise APIError(
+                    413,
+                    "Image attachment exceeds the size limit",
+                    code="media_too_large",
+                )
+            data.extend(chunk)
+    except ClientDisconnect as exc:
+        raise APIError(400, "Client disconnected", code="bad_request") from exc
+    try:
+        mime, ext, width, height = media_utils.parse_image(
+            bytes(data),
+            content_type,
+            max_bytes=_MEDIA_MAX_BYTES,
+            max_dimension=_MEDIA_MAX_DIMENSION,
+        )
+    except media_utils.MediaValidationError as exc:
+        raise APIError(exc.status_code, exc.detail, code=exc.code) from exc
+    caller_label = getattr(request.state, "caller_label", "legacy")
+    try:
+        existing = await asyncio.to_thread(
+            _count_caller_attachments_sync, caller_label
+        )
+    except redis.exceptions.RedisError as exc:
+        raise APIError(503, "Media store unavailable", code="media_unavailable") from exc
+    if existing >= _MEDIA_ATTACHMENT_MAX_PER_CALLER:
+        raise APIError(
+            429,
+            "Attachment limit reached; discard unused attachments or wait for expiry",
+            code="attachment_limit",
+            headers={"Retry-After": "60"},
+        )
+    media_id = uuid.uuid4().hex
+    now = time.time()
+    expires_at = int(now) + _MEDIA_ATTACHMENT_TTL_S
+    name = media_utils.sanitize_filename(request.headers.get("x-file-name"), mime)
+    meta = {
+        "attachment_id": media_id,
+        "media_id": media_id,
+        "kind": "image",
+        "mime": mime,
+        "bytes": len(data),
+        "width": width,
+        "height": height,
+        "ext": ext,
+        "name": name,
+        "owner": caller_label,
+        "created_at": now,
+        "expires_at": expires_at,
+    }
+    try:
+        await asyncio.to_thread(_store_attachment_sync, meta, bytes(data))
+    except media_utils.MediaValidationError as exc:
+        raise APIError(exc.status_code, exc.detail, code=exc.code) from exc
+    except redis.exceptions.RedisError as exc:
+        raise APIError(503, "Media store unavailable", code="media_unavailable") from exc
+    try:
+        await asyncio.to_thread(_sweep_media_files_sync)
+    except Exception:
+        pass
+    return {
+        "attachment_id": media_id,
+        "media_id": media_id,
+        "kind": "image",
+        "mime": mime,
+        "bytes": len(data),
+        "width": width,
+        "height": height,
+        "expires_at": expires_at,
+        "url": f"/api/media/{media_id}",
+    }
+
+
+@app.delete(
+    "/api/attachments/{attachment_id}",
+    tags=["media"],
+    summary="Discard an unused image attachment",
+    response_model=AttachmentDeleteResponse,
+    responses=error_responses(401, 403, 404, 422, 503),
+)
+async def delete_attachment(
+    request: Request,
+    attachment_id: str = PathParam(..., pattern=_MEDIA_ID_PATTERN),
+    _: bool = Depends(require_pet_access),
+) -> AttachmentDeleteResponse:
+    """Remove an unused attachment owned by the caller."""
+    caller_label = getattr(request.state, "caller_label", "legacy")
+    try:
+        meta = await asyncio.to_thread(
+            _load_media_meta_sync,
+            attachment_id,
+            prefixes=(ATTACHMENT_KEY_PREFIX,),
+        )
+    except redis.exceptions.RedisError as exc:
+        raise APIError(503, "Media store unavailable", code="media_unavailable") from exc
+    if meta is None or meta.get("owner") != caller_label:
+        raise APIError(404, "Attachment not found or expired", code="not_found")
+    try:
+        await asyncio.to_thread(_delete_media_id_sync, attachment_id)
+    except redis.exceptions.RedisError as exc:
+        raise APIError(503, "Media store unavailable", code="media_unavailable") from exc
+    return {"attachment_id": attachment_id, "status": "deleted", "deleted": True}
+
+
+@app.get(
+    "/api/media/{media_id}",
+    tags=["media"],
+    summary="Download a stored image attachment or generated image",
+    responses={
+        200: {
+            "description": "Stored image bytes.",
+            "content": {"image/*": {"schema": {"type": "string", "format": "binary"}}},
+        },
+        **error_responses(401, 403, 404, 422, 503),
+    },
+)
+async def get_media(
+    media_id: str = PathParam(..., pattern=_MEDIA_ID_PATTERN),
+    _: bool = Depends(require_pet_access),
+):
+    """Serve an image with its validated MIME type and no path disclosure."""
+    try:
+        meta = await asyncio.to_thread(_load_media_meta_sync, media_id)
+    except redis.exceptions.RedisError as exc:
+        raise APIError(503, "Media store unavailable", code="media_unavailable") from exc
+    if meta is None:
+        try:
+            await asyncio.to_thread(_sweep_media_files_sync)
+        except Exception:
+            pass
+        raise APIError(404, "Media not found or expired", code="not_found")
+    ext = str(meta["ext"])
+    mime = str(meta["mime"])
+    try:
+        data = await asyncio.to_thread(
+            media_utils.read_media_file,
+            _media_directory(),
+            media_id,
+            ext,
+            max_bytes=_MEDIA_MAX_BYTES,
+        )
+    except redis.exceptions.RedisError as exc:
+        raise APIError(503, "Media store unavailable", code="media_unavailable") from exc
+    if data is None:
+        try:
+            await asyncio.to_thread(
+                redis_client.delete,
+                f"{MEDIA_KEY_PREFIX}:{media_id}",
+                f"{ATTACHMENT_KEY_PREFIX}:{media_id}",
+            )
+        except redis.exceptions.RedisError:
+            pass
+        raise APIError(404, "Media not found or expired", code="not_found")
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={
+            "Content-Disposition": f'inline; filename="{media_id}.{ext}"',
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @app.post(
     "/api/process_query",
     tags=["queries"],
@@ -3495,12 +4073,27 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
         }
         if "language" in locations:
             detail = "Unsupported language"
+        elif "attachments" in locations or query.get("attachments") is not None:
+            detail = "Invalid attachments"
         elif "context" in locations or query.get("context") is not None:
             detail = "Invalid follow-up context"
         else:
             detail = "Invalid query request"
         raise HTTPException(status_code=422, detail=detail) from exc
     caller_label = getattr(request.state, "caller_label", "legacy")
+    attachment_ids = list(validated.attachments or [])
+    descriptors: list[dict] = []
+    if attachment_ids:
+        try:
+            descriptors = await asyncio.to_thread(
+                _resolve_attachments_sync, attachment_ids, caller_label
+            )
+        except media_utils.MediaValidationError as exc:
+            raise APIError(exc.status_code, exc.detail, code=exc.code) from exc
+        except redis.exceptions.RedisError as exc:
+            raise APIError(
+                503, "Media store unavailable", code="media_unavailable"
+            ) from exc
     task = {"unique_id": unique_id, "message": validated.query, "source": "android" if mobile else "godot"}
     if authenticated:
         task["allow_diagnostics"] = True
@@ -3513,8 +4106,12 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
         task["language"] = validated.language
     if validated.speech is False:
         task["speech"] = False
+    if descriptors:
+        task["attachments"] = descriptors
     quick_check = (
-        context is None and text.strip().casefold() in PET_CHECKS
+        context is None
+        and not descriptors
+        and text.strip().casefold() in PET_CHECKS
     )
     if quick_check and (mobile or authenticated):
         queue = PET_CHECK_QUEUE
@@ -3546,6 +4143,12 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
             [*identity, "speech", False]
             if isinstance(identity, list)
             else [identity, "speech", False]
+        )
+    if descriptors:
+        identity = (
+            [*identity, "attachments", attachment_ids]
+            if isinstance(identity, list)
+            else [identity, "attachments", attachment_ids]
         )
     digest = legacy_digest = ""
     if retry_key is not None:
@@ -3876,6 +4479,8 @@ def _ttl_values() -> dict:
         "pet_tts_retry_cooldown_s": _PET_TTS_RETRY_COOLDOWN_S,
         "request_history_ttl_s": _REQUEST_HISTORY_TTL_S,
         "request_event_ttl_s": _REQUEST_EVENT_TTL_S,
+        "media_attachment_ttl_s": _MEDIA_ATTACHMENT_TTL_S,
+        "media_output_ttl_s": _MEDIA_OUTPUT_TTL_S,
     }
 
 
@@ -3955,7 +4560,7 @@ def _purge_payload() -> dict:
             "pet_result", "pet_response", "response", "request_stage", "pet_stage",
             "request_cancel", "pet_tts", "pet_tts_requested", "pet_tts_error",
             "request_history", "request_caller", "queues", "inflight", "pet_wav",
-            "request_event", "request_event_seq",
+            "request_event", "request_event_seq", "api_media", "api_media_files",
         ],
     }
 
@@ -3979,6 +4584,10 @@ def _capabilities_values() -> tuple[dict, dict]:
         "language_preferences": True,
         "translation": True,
         "links": True,
+        "attachments": True,
+        "media": True,
+        "media_input": True,
+        "media_output": True,
         "desktop_followup_context": True,
         "desktop_quick_checks": True,
         "source_queues": True,
@@ -4018,6 +4627,12 @@ def _capabilities_values() -> tuple[dict, dict]:
         "admin_deadletter_sample_max": _ADMIN_DEADLETTER_SAMPLE_MAX,
         "admin_deadletter_action_default": _ADMIN_DEADLETTER_ACTION_DEFAULT,
         "admin_deadletter_action_max": _ADMIN_DEADLETTER_ACTION_MAX,
+        "media_max_bytes": _MEDIA_MAX_BYTES,
+        "media_max_dimension": _MEDIA_MAX_DIMENSION,
+        "media_max_request_attachments": _MEDIA_MAX_REQUEST_ATTACHMENTS,
+        "media_attachment_ttl_s": _MEDIA_ATTACHMENT_TTL_S,
+        "media_attachment_max_per_caller": _MEDIA_ATTACHMENT_MAX_PER_CALLER,
+        "media_output_ttl_s": _MEDIA_OUTPUT_TTL_S,
     }
     return caps, limits
 
@@ -4037,6 +4652,7 @@ def _capabilities_payload() -> dict:
         "admission": _admission_payload(),
         "rate_limits": _rate_limits_payload(),
         "history": _history_payload(),
+        "media": _media_payload(),
         "purge": _purge_payload(),
         "stream": {
             "enabled": bool(caps.get("streaming", True)),
@@ -4066,6 +4682,9 @@ def _capabilities_payload() -> dict:
         "language_preferences": bool(caps.get("language_preferences", True)),
         "translation": bool(caps.get("translation", True)),
         "links": bool(caps.get("links", True)),
+        "attachments": bool(caps.get("attachments", True)),
+        "media_input": bool(caps.get("media_input", True)),
+        "media_output": bool(caps.get("media_output", True)),
         "desktop_followup_context": bool(caps.get("desktop_followup_context", True)),
         "desktop_quick_checks": bool(caps.get("desktop_quick_checks", True)),
         "source_queues": bool(caps.get("source_queues", True)),
@@ -4138,6 +4757,7 @@ async def version() -> VersionResponse:
         "admission": _admission_payload(),
         "rate_limits": _rate_limits_payload(),
         "history": _history_payload(),
+        "media": _media_payload(),
         "uptime_seconds": round(time.monotonic() - _PROCESS_START_MONOTONIC, 3),
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
@@ -4873,6 +5493,29 @@ def _delete_pet_audio_files(request_id: str, stored_value: object) -> int:
 async def _purge_request_impl(request_id: str) -> PurgeRequestResponse:
     if not _IDEMPOTENCY_KEY.fullmatch(request_id):
         raise HTTPException(status_code=422, detail="Invalid request ID")
+    result_media_ids: list[str] = []
+    try:
+        result_raws = await asyncio.to_thread(
+            redis_client.mget,
+            [
+                f"{PET_RESULT_KEY_PREFIX}:{request_id}",
+                f"{PET_RESPONSE_KEY_PREFIX}:{request_id}",
+                f"{RESPONSE_KEY_PREFIX}:{request_id}",
+            ],
+        )
+    except redis.exceptions.RedisError:
+        result_raws = []
+    for raw in result_raws or []:
+        parsed = _decode_marker(raw) if isinstance(raw, str) else {}
+        media_items = parsed.get("media") if isinstance(parsed, dict) else None
+        if not isinstance(media_items, list):
+            continue
+        for item in media_items:
+            if not isinstance(item, dict):
+                continue
+            media_id = item.get("id")
+            if isinstance(media_id, str) and _MEDIA_ID_RE.fullmatch(media_id):
+                result_media_ids.append(media_id)
     keys = [
         f"{REQUEST_STAGE_KEY_PREFIX}:{request_id}",
         f"{PET_STAGE_KEY_PREFIX}:{request_id}",
@@ -4933,6 +5576,16 @@ async def _purge_request_impl(request_id: str) -> PurgeRequestResponse:
     removed_files = await asyncio.to_thread(
         _delete_pet_audio_files, request_id, pet_tts_value
     )
+    removed_media_keys = 0
+    try:
+        removed_media_keys, removed_media_files = await asyncio.to_thread(
+            _cleanup_request_media_sync, request_id, result_media_ids
+        )
+        removed_files += removed_media_files
+    except Exception:
+        logger.warning(
+            "request_purge.media_cleanup_failed request_id=%s", request_id
+        )
     try:
         await asyncio.to_thread(
             redis_client.delete,
@@ -4949,7 +5602,7 @@ async def _purge_request_impl(request_id: str) -> PurgeRequestResponse:
         removed=True,
         removed_queues=[item for item in removed_queues_text.split(",") if item],
         removed_inflight=[item for item in removed_inflight_text.split(",") if item],
-        removed_keys=deleted_keys,
+        removed_keys=deleted_keys + removed_media_keys,
         removed_files=removed_files,
     )
 
@@ -5122,6 +5775,9 @@ _OPENAPI_MODELS = (
     FetchResponseRequest,
     ProcessQueryResponse,
     FetchResponse,
+    MediaDescriptor,
+    AttachmentResponse,
+    AttachmentDeleteResponse,
     RequestStatusResponse,
     RequestStateResponse,
     CancelRequestResponse,

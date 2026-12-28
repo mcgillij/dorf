@@ -211,6 +211,12 @@ class _FakeAsyncRedis:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_media_dir(tmp_path, monkeypatch):
+    """Keep generated media files out of the checkout during unit tests."""
+    monkeypatch.setenv("API_MEDIA_DIR", str(tmp_path / "api-media"))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_server_config(tmp_path, monkeypatch):
     """Give every test a fresh server-config database and drop cached rules."""
     monkeypatch.setenv("SERVER_CONFIG_DB", str(tmp_path / "server_config.db"))
