@@ -8,16 +8,21 @@ reference, see [environment.md](environment.md).
 ## First response
 
 ```sh
-just doctor          # env files, permissions, required keys, Docker/FFmpeg/model, optional Kokoro
+just doctor          # env files, prerequisites, optional Kokoro, launcher-vs-systemd workflow + log command
 just status          # API deep health + local process/container status; non-zero on unhealthy
 just check           # stack sanity check (Redis, Whisper, model, processes, API/Redis)
-(journalctl --user -n 200 --no-pager 2>/dev/null || true)
+just logs all --lines 200 --since "30 min ago"
 ```
 
-Logs: `just logs` tails Redis, Whisper, worker, and bot logs; `client/just
-up-logs` shows the same set; `client/just bot-logs` shows captured stdout/stderr
-from the background launcher. Logs redact prompts/audio/attachment payloads and
-include request IDs. `LOG_FORMAT=json` emits one JSON object per line.
+Logs: `just logs [all|apps|bot|worker|api|redis|whisper|containers]` detects
+whether the stack runs under the manage_stack launcher or systemd user units
+and follows the launcher files, `journalctl --user`, or `docker compose logs`
+accordingly. Use `--lines N` and `--since` (journal/Compose) to inspect recent
+output; `just doctor` prints the matching command for the detected workflow.
+`client/just up-logs`, `bot-logs`, `worker-logs`, and `docker-logs` remain
+aliases. Logs redact prompts/audio/attachment payloads and include request IDs.
+`LOG_FORMAT=json` emits one JSON object per line. For UI-only work without a
+stack, `just mock-api` runs the in-memory mock API.
 
 ## Symptom table
 
@@ -42,12 +47,21 @@ include request IDs. `LOG_FORMAT=json` emits one JSON object per line.
 
 ## Component-specific recovery notes
 
-- **Launcher vs systemd:** do not run `./startup` while systemd user units are
-  enabled (they will fight over processes). Stop the other workflow first:
-  `client/just stop`/`kill` for launcher processes or `systemctl --user stop
+- **Launcher vs systemd:** do not run `just up` while systemd user units are
+  enabled (they will fight over processes). `just doctor` and `just status`
+  report the detected workflow; `just logs` selects launcher files or
+  `journalctl --user`/`docker compose logs` and refuses an ambiguous mixed
+  state. Stop the other workflow first: `just stop` (or
+  `just stop --apps-only`) for launcher processes, or `systemctl --user stop
   derfbot.service derf-whisper-worker.service dorf-api.service`. For systemd
-  logs use `journalctl --user -u <unit> --since "30 min ago"`. Re-render units
-  after moving the checkout with `client/just install-services`.
+  logs use `just logs bot`/`worker`/`api` or
+  `journalctl --user -u <unit> --since "30 min ago"`. Units are installed
+  hardened (private tmp, strict read-only system, `UMask=0077`, restricted
+  address families, 35 s stop timeout, optional `.env` file); add optional
+  limits such as `MemoryMax=2G` with `systemctl --user edit <unit>`. Re-render
+  units after moving the checkout with `client/just install-services`. The old
+  `client/startup`, `client/kill`, and `client/restart` shims warn and delegate
+  to `manage_stack.py`.
 - **Redis queue recovery:** preserve the Redis volume. To inspect queues
   without mutating, use `docker compose -f client/docker-compose.yml exec redis
   redis-cli -a "$REDIS_PASSWORD" --no-auth-warning LLEN response_queue` (also

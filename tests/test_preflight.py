@@ -283,3 +283,52 @@ class PreflightTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkflowCheckTest(unittest.TestCase):
+    def test_workflow_check_reports_mode_and_log_command(self):
+        class FakeWorkflow:
+            mode = "launcher"
+
+        class FakePlan:
+            commands = [["tail", "-F", "-n", "100", "client/bot.log"]]
+
+        class FakeLogs:
+            @staticmethod
+            def detect_workflow(_):
+                return FakeWorkflow()
+
+            @staticmethod
+            def resolve_log_mode(_):
+                return "launcher", "launcher processes are active"
+
+            @staticmethod
+            def build_log_plan(*args, **kwargs):
+                return FakePlan()
+
+        with mock.patch.object(preflight, "_load_client_logs", return_value=FakeLogs):
+            level, message = preflight.workflow_check(Path("/tmp/repo"))
+        self.assertEqual(level, "PASS")
+        self.assertIn("Stack workflow: launcher", message)
+        self.assertIn("tail -F -n 100 client/bot.log", message)
+
+    def test_workflow_check_warns_on_mixed_stack(self):
+        class FakeWorkflow:
+            mode = "mixed"
+
+        class FakeLogs:
+            @staticmethod
+            def detect_workflow(_):
+                return FakeWorkflow()
+
+        with mock.patch.object(preflight, "_load_client_logs", return_value=FakeLogs):
+            level, message = preflight.workflow_check(Path("/tmp/repo"))
+        self.assertEqual(level, "WARN")
+        self.assertIn("mixed", message)
+
+    def test_workflow_check_handles_missing_helper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            level, message = preflight.workflow_check(Path(tmp))
+        self.assertEqual(level, "PASS")
+        self.assertIn("unavailable", message)
+        self.assertIn("just logs", message)

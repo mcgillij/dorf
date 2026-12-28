@@ -1,10 +1,14 @@
 # derf-whisper-worker.service — user unit for the STT queue consumer.
-# OPT-IN: do NOT enable while ./startup (nohup) is running. ./startup's
-# guards prevent double-launch of itself, but systemd auto-restart would
-# fight ./kill (it would keep respawning the worker after a kill). Enabling
-# this unit replaces the nohup workflow entirely. Install with
-# `just install-services`, enable with:
+# OPT-IN: do NOT enable while the manage_stack launcher (just up) is running.
+# The launcher's guards prevent double-launch of itself, but systemd
+# auto-restart would fight `just down` (it would keep respawning the worker
+# after a stop). Enabling this unit replaces the launcher workflow entirely.
+# Install with `just install-services`, enable with:
 #   systemctl --user enable --now derf-whisper-worker.service
+# Follow logs with: journalctl --user -u derf-whisper-worker.service -f
+# Or from the repo root: just logs worker
+# The unit is rendered for this checkout; re-run `just install-services` after
+# moving the checkout or changing the Poetry executable.
 
 [Unit]
 Description=whisper STT queue worker (poetry venv, client stack)
@@ -14,7 +18,18 @@ After=network-online.target
 WorkingDirectory={root}/client
 # poetry shim, not the hashed venv path (breaks on any re-lock).
 ExecStart={poetry} run python whisper_worker.py
+# Optional .env loading is safe for KEY=VALUE files; the worker also loads
+# client/.env itself. Use `systemctl --user edit derf-whisper-worker.service`
+# for local overrides or optional caps such as MemoryMax=1G.
+EnvironmentFile=-{client_env}
 NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+ProtectSystem=strict
+# Checkout runtime data (audio, output, SQLite, logs) plus Poetry/Python caches.
+ReadWritePaths={client_path} -%h/.cache -%h/.local/share -%h/.config/pypoetry
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TimeoutStopSec=35
 Restart=on-failure
 RestartSec=5
 

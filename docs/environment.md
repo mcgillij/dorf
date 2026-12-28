@@ -35,6 +35,7 @@ not automatically loaded by the bot or API; export `DORF_API_URL` and
 | `DORF_API_VERSION` / `API_VERSION` / `APP_VERSION` | no | shared contract | Overrides reported by API `/api/health`, `/api/version`, `/api/capabilities`; `DORF_API_VERSION` is checked first. |
 | `GIT_SHA` / `DORF_GIT_SHA` | no | auto-detected | Git SHA override reported by `/api/health` and `/api/version`. |
 | `DORF_BACKGROUND_BOT` | internal | empty | Set to `1` by `client/scripts/manage_stack.py` for background bot logs; not normally set by hand. |
+| `XDG_CONFIG_HOME` | no | `~/.config` | Standard base directory used by `client/scripts/logs.py` to detect installed systemd user unit files under `systemd/user/`. |
 
 ## Discord bot client (`client/.env`)
 

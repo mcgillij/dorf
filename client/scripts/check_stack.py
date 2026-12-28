@@ -19,7 +19,10 @@ from redis.retry import Retry
 
 from bot.contract import CONTRACT
 
-from .manage_stack import checkout_app_pids
+try:
+    from .manage_stack import checkout_app_pids
+except ImportError:
+    from manage_stack import checkout_app_pids
 
 CLIENT_DIR = Path(__file__).resolve().parents[1]
 TIMEOUT_S = 2
