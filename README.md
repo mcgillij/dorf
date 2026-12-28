@@ -76,10 +76,13 @@ stop the bot, worker, and API while leaving Redis and Whisper available.
 
 ## Run the desktop pet
 
-Start Godot in the same shell that exports `DORF_API_URL` and `DORF_API_TOKEN`.
-The pet defaults to `http://localhost:8100`. If you set `DORF_API_TOKEN` in
+Start Godot in the same shell that exports `DORF_API_URL` and `DORF_API_TOKEN`,
+or open **Settings** from the prompt window or the pet's right-click menu. The
+pet defaults to `http://localhost:8100`. If you set `DORF_API_TOKEN` in
 `api/.env`, use the same token for the pet. The [sample pet environment](.env.example)
-shows both variables.
+shows both variables. `DORF_API_URL` and `DORF_API_TOKEN` override the saved
+connection on launch; otherwise the pet restores the last saved URL and
+per-server token from `user://dorf_settings.cfg`.
 
 ```sh
 godot --path . --editor
@@ -88,6 +91,25 @@ godot --path . --editor
 Run the main scene in the editor or use `godot --path .` after importing the
 project. `just export` builds the Linux binary once the Godot export templates
 are installed. The [API reference](api/README.md) describes the pet endpoints.
+
+The desktop pet discovers `/api/capabilities` (falling back to `/api/version`)
+and uses conservative local behavior when a server does not advertise optional
+features. When available, the prompt window shows request stages, queue
+position, elapsed time, TTS progress, server result links, quick-check buttons,
+and a follow-up reference strip. **Pause waiting** stops the local wait while
+keeping the accepted request ID recoverable; **Cancel request** asks the server
+to cancel an accepted request. **Check for reply** resumes waiting after a
+pause, a timeout, or a restart. Accepted requests, per-server transcript
+history, audio volume/mute preferences, and window positions persist under
+`user://` (`DORF_SETTINGS_FILE`, `DORF_REQUEST_FILE`, `DORF_HISTORY_FILE`,
+`DORF_STATE_FILE` and `DORF_WINDOW_FILE` override individual files). The
+Settings dialog tests `/api/health` and shows server capabilities and version;
+**Test** works before saving and **Save offline** persists a connection without
+the server being reachable. The connection indicator reconnects with bounded
+backoff, honors `Retry-After`, and offers a manual retry. Right-click the pet
+for Settings, History, Mute, Reset position, Always on top and Quit; drag the
+pet to move it. Hidden replies show a badge on the pet and can optionally open
+the prompt window when they arrive.
 
 ## Verify changes
 

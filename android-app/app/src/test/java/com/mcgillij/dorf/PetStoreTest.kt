@@ -1,6 +1,9 @@
 package com.mcgillij.dorf
 
 import android.content.Context
+import java.io.File
+import java.util.UUID
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -195,4 +198,80 @@ class PetStoreTest {
         assertEquals("New draft", second.draft)
         assertEquals(reference, second.reference)
     }
+    @Test
+    fun `pins migrate labels to canonical ids and expose localized labels`() {
+        val store = PetStore(context)
+        store.saveServer(connection)
+        prefs.edit().putString("pins:${connection.url}", """["Service health","GPU load"]""").commit()
+        assertEquals(listOf("service health", "gpu load"), store.pinnedIds())
+        assertEquals(
+            listOf(context.getString(R.string.check_service_health), context.getString(R.string.check_gpu_load)),
+            store.pinned(),
+        )
+        store.savePins(listOf("Service health", "gpu load", "When was the backup?"))
+        assertEquals(
+            listOf("service health", "gpu load", "When was the backup?"),
+            PetStore(context).pinnedIds(),
+        )
+    }
+
+    @Test
+    fun `saved servers switch delete per-server data and remove cached audio`() {
+        val store = PetStore(context)
+        val one = Server.fromInput("https://one.example")
+        val two = Server.fromInput("https://two.example")
+        assertTrue(store.saveServer(one))
+        assertTrue(store.saveServer(two))
+        assertEquals(listOf(two.url, one.url), store.savedServers())
+        assertTrue(store.saveServer(one))
+        store.draft = "One draft"
+        assertTrue(store.saveAnswer(Answer("one-answer", "One")))
+        val cacheFile = File(
+            context.cacheDir,
+            "dorf-${UUID.nameUUIDFromBytes(one.url.toByteArray())}-one-answer.wav",
+        )
+        cacheFile.writeText("wav")
+        assertEquals(listOf(one.url, two.url), store.savedServers())
+
+        assertTrue(store.removeServer(one.url))
+        assertEquals(two.url, store.serverUrl)
+        assertEquals(listOf(two.url), store.savedServers())
+        assertEquals("", store.draft)
+        assertNull(store.answer())
+        assertFalse(cacheFile.exists())
+    }
+
+    @Test
+    fun `pending auto retry fields persist and legacy records default off`() {
+        val pending = PendingRequest(
+            "Question", "key", System.currentTimeMillis(), id = "request-1",
+            resume = false, autoRetry = true, retryAttempt = 3, serverUrl = connection.url,
+        )
+        assertEquals(pending, PendingRequest.decode(pending.encode()))
+        val legacy = JSONObject(pending.encode()).apply {
+            remove("auto_retry")
+            remove("retry_attempt")
+        }.toString()
+        val decoded = PendingRequest.decode(legacy)
+        assertFalse(decoded.autoRetry)
+        assertEquals(0, decoded.retryAttempt)
+    }
+
+    @Test
+    fun `saved answers keep links and timestamps and trim orphaned audio`() {
+        val store = PetStore(context)
+        store.saveServer(connection)
+        val answer = Answer(
+            "linked", "Reply", "Question", links = listOf("https://example.com/source"), savedAt = 123456L,
+        )
+        assertTrue(store.saveAnswer(answer))
+        assertEquals(answer, PetStore(context).answer())
+        val prefix = "dorf-${UUID.nameUUIDFromBytes(connection.url.toByteArray())}-"
+        val orphan = File(context.cacheDir, "${prefix}orphan.wav")
+        orphan.writeText("wav")
+        for (i in 1..20) store.saveAnswer(Answer("id-$i", "Answer $i"))
+        assertFalse(orphan.exists())
+        assertEquals(20, store.recentReplies().size)
+    }
+
 }

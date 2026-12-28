@@ -19,10 +19,14 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.TextView
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -483,4 +487,248 @@ class MainActivityTest {
             assertEquals("https://draft.example", restored.findViewById<EditText>(R.id.url).text.toString())
         }
     }
+    @Test
+    fun `answer links render markdown code and open in the browser`() {
+        val store = PetStore(RuntimeEnvironment.getApplication())
+        val connection = Server.fromInput("https://links.example")
+        store.saveServer(connection)
+        store.saveCapabilities(connection.url, ServerCapabilities.FALLBACK)
+        store.saveAnswer(
+            Answer(
+                "linked-id", "See **bold** and `code` at https://example.com/docs",
+                "Question", links = listOf("https://example.com/source"),
+            )
+        )
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            shadowOf(Looper.getMainLooper()).idle()
+            val answer = activity.findViewById<TextView>(R.id.answer)
+            assertEquals("See bold and code at https://example.com/docs", answer.text.toString())
+            val copyCode = activity.findViewById<Button>(R.id.copy_code)
+            assertEquals(View.VISIBLE, copyCode.visibility)
+            copyCode.performClick()
+            val clipboard = activity.getSystemService(ClipboardManager::class.java)
+            assertEquals("code", clipboard.primaryClip!!.getItemAt(0).text.toString())
+            val links = activity.findViewById<LinearLayout>(R.id.answer_links)
+            assertEquals(View.VISIBLE, links.visibility)
+            assertEquals(2, links.childCount)
+            (links.getChildAt(0) as Button).performClick()
+            val started = shadowOf(activity).nextStartedActivity
+            assertEquals(Intent.ACTION_VIEW, started.action)
+            assertEquals("https://example.com/source", started.data.toString())
+        }
+    }
+
+    @Test
+    fun `pins fill the prompt with localized labels and visible unpin controls`() {
+        val store = PetStore(RuntimeEnvironment.getApplication())
+        val connection = Server.fromInput("https://pins.example")
+        store.saveServer(connection)
+        store.saveCapabilities(connection.url, ServerCapabilities.FALLBACK)
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            shadowOf(Looper.getMainLooper()).idle()
+            val input = activity.findViewById<EditText>(R.id.prompt)
+            input.setText("Draft")
+            val strip = activity.findViewById<View>(R.id.pin_strip)
+            assertEquals(View.VISIBLE, strip.visibility)
+            val pins = activity.findViewById<LinearLayout>(R.id.pins)
+            assertEquals(2, pins.childCount)
+            val wrap = pins.getChildAt(0) as ViewGroup
+            val pinButton = wrap.getChildAt(0) as Button
+            val unpin = wrap.getChildAt(1) as Button
+            val serviceLabel = activity.getString(R.string.check_service_health)
+            assertEquals(serviceLabel, pinButton.text.toString())
+            assertEquals(activity.getString(R.string.unpin_pin_description, serviceLabel), unpin.contentDescription.toString())
+            pinButton.performClick()
+            assertEquals("Service health", input.text.toString())
+            assertNull(store.pending())
+            assertEquals(2, pins.childCount)
+            unpin.performClick()
+            assertEquals(1, pins.childCount)
+            assertFalse("service health" in store.pinnedIds())
+            val manage = activity.findViewById<Button>(R.id.manage_pins)
+            assertEquals(View.VISIBLE, manage.visibility)
+            manage.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val dialog = ShadowAlertDialog.getLatestAlertDialog()
+            assertTrue(dialog.isShowing)
+            dialog.dismiss()
+        }
+    }
+
+    @Test
+    fun `server cancel distinguishes accepted and expired requests`() {
+        for (status in listOf(202, 404)) {
+            MockWebServer().use { api ->
+                val endpoint = Server(api.url("/").toString().trimEnd('/'))
+                val store = PetStore(RuntimeEnvironment.getApplication())
+                store.saveServer(endpoint)
+                store.muted = true
+                api.enqueue(MockResponse().setBody("""{"unique_id":"ack"}"""))
+                api.enqueue(MockResponse().setHeadersDelay(5, TimeUnit.SECONDS).setBody("""{"response":"late"}"""))
+                if (status == 202) {
+                    api.enqueue(MockResponse().setResponseCode(202).setBody("""{"request_id":"ack","status":"accepted","stage":"cancelled"}"""))
+                } else {
+                    api.enqueue(MockResponse().setResponseCode(404).setBody("""{"detail":"Request expired or unknown"}"""))
+                }
+                Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+                    val activity = controller.setup().get()
+                    shadowOf(Looper.getMainLooper()).idle()
+                    ReflectionHelpers.setField(activity, "server", endpoint)
+                    activity.applyCapabilities(ServerCapabilities(requestCancel = true, unifiedStages = false))
+                    shadowOf(Looper.getMainLooper()).idle()
+                    val input = activity.findViewById<EditText>(R.id.prompt)
+                    input.setText("Cancel me")
+                    activity.findViewById<Button>(R.id.send).performClick()
+                    awaitUi {
+                        api.requestCount == 2 && store.pending()?.id == "ack" &&
+                            activity.findViewById<Button>(R.id.cancel_request).isShown
+                    }
+                    assertTrue(activity.findViewById<Button>(R.id.stop_waiting).isShown)
+                    activity.findViewById<Button>(R.id.cancel_request).performClick()
+                    val expected = activity.getString(
+                        if (status == 202) R.string.cancel_request_done else R.string.cancel_request_expired
+                    )
+                    awaitUi { activity.findViewById<TextView>(R.id.status).text.toString() == expected }
+                    assertNull(store.pending())
+                    assertEquals("", input.text.toString())
+                    val requests = List(3) { api.takeRequest(1, TimeUnit.SECONDS)!! }
+                    assertEquals(
+                        listOf("/api/process_query", "/api/fetch_response", "/api/pet/requests/ack/cancel"),
+                        requests.map { it.path },
+                    )
+                    assertEquals("POST", requests[2].method)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `structured diagnostics are separate from progress and copyable`() {
+        MockWebServer().use { api ->
+            val endpoint = Server(api.url("/").toString().trimEnd('/'))
+            val store = PetStore(RuntimeEnvironment.getApplication())
+            store.saveServer(endpoint)
+            store.muted = true
+            api.enqueue(
+                MockResponse().setResponseCode(503).setHeader("Retry-After", "5")
+                    .setBody("""{"detail":"Request queue is full","code":"queue_full","request_id":"req-1"}""")
+            )
+            Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+                val activity = controller.setup().get()
+                shadowOf(Looper.getMainLooper()).idle()
+                ReflectionHelpers.setField(activity, "server", endpoint)
+                activity.findViewById<EditText>(R.id.prompt).setText("Hi")
+                activity.findViewById<Button>(R.id.send).performClick()
+                awaitUi {
+                    activity.findViewById<TextView>(R.id.status).text.toString().contains("queue is full")
+                }
+                val copy = activity.findViewById<Button>(R.id.copy_status)
+                assertEquals(View.VISIBLE, copy.visibility)
+                copy.performClick()
+                val clipboard = activity.getSystemService(ClipboardManager::class.java)
+                val details = clipboard.primaryClip!!.getItemAt(0).text.toString()
+                assertTrue(details.contains("category=QUEUE_FULL"))
+                assertTrue(details.contains("code=queue_full"))
+                assertTrue(details.contains("retry_after_s=5"))
+                assertTrue(details.contains("server=${endpoint.url}"))
+            }
+        }
+    }
+
+    @Test
+    fun `saved server picker switches servers and paste previews normalized URLs`() {
+        val store = PetStore(RuntimeEnvironment.getApplication())
+        val one = Server.fromInput("https://one.example")
+        val two = Server.fromInput("https://two.example")
+        store.saveServer(one)
+        store.saveCapabilities(one.url, ServerCapabilities.FALLBACK)
+        store.saveServer(two)
+        store.saveCapabilities(two.url, ServerCapabilities.FALLBACK)
+        store.saveServer(one)
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            shadowOf(Looper.getMainLooper()).idle()
+            activity.findViewById<Button>(R.id.settings).performClick()
+            val dialog = ShadowAlertDialog.getLatestAlertDialog()
+            val url = dialog.findViewById<EditText>(R.id.url)
+            val preview = dialog.findViewById<TextView>(R.id.url_preview)
+            url.setText("https://draft.example/path/")
+            assertEquals(
+                activity.getString(R.string.url_preview, "https://draft.example/path"),
+                preview.text.toString(),
+            )
+            val clipboard = activity.getSystemService(ClipboardManager::class.java)
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("url", "https://pasted.example/dorf"))
+            dialog.findViewById<Button>(R.id.paste_url).performClick()
+            assertEquals("https://pasted.example/dorf", url.text.toString())
+            assertEquals(
+                activity.getString(R.string.url_preview, "https://pasted.example/dorf"),
+                preview.text.toString(),
+            )
+            dialog.findViewById<Button>(R.id.saved_servers).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val picker = ShadowAlertDialog.getLatestAlertDialog()
+            assertTrue(picker.isShowing)
+            picker.listView.performItemClick(null, 1, 1)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(two.url, PetStore(activity).serverUrl)
+            assertEquals(two.url, ReflectionHelpers.getField<Server>(activity, "server")?.url)
+        }
+    }
+
+    @Test
+    fun `unified progress text includes queue elapsed and speech state`() {
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            val queued = RequestState(
+                "id", "queued", queuePosition = 2, queueDepth = 3,
+                elapsedSeconds = 1.5, ttsStatus = "tts_queued",
+            )
+            val label = activity.stageProgressLabel(queued)
+            assertTrue(label.contains(activity.getString(R.string.progress_queued, 2, 3)))
+            assertTrue(label.contains("1.5s"))
+            assertTrue(label.contains(activity.getString(R.string.progress_tts)))
+            val working = activity.stageProgressLabel(RequestState("id", "generating", elapsedSeconds = 4.0))
+            assertTrue(working.contains("4.0s"))
+        }
+    }
+
+    @Test
+    fun `unified stage polling updates progress from the request state endpoint`() {
+        MockWebServer().use { api ->
+            val endpoint = Server(api.url("/").toString().trimEnd('/'))
+            val store = PetStore(RuntimeEnvironment.getApplication())
+            store.saveServer(endpoint)
+            store.muted = true
+            api.enqueue(MockResponse().setBody("""{"unique_id":"ack"}"""))
+            api.enqueue(MockResponse().setHeadersDelay(4, TimeUnit.SECONDS).setBody("""{"response":"late"}"""))
+            api.enqueue(
+                MockResponse().setBody(
+                    """{"request_id":"ack","stage":"queued","queue_position":1,"queue_depth":2,"elapsed_seconds":3.5,"tts_status":"tts_queued"}"""
+                )
+            )
+            Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+                val activity = controller.setup().get()
+                shadowOf(Looper.getMainLooper()).idle()
+                ReflectionHelpers.setField(activity, "server", endpoint)
+                activity.applyCapabilities(ServerCapabilities(requestCancel = true, unifiedStages = true))
+                shadowOf(Looper.getMainLooper()).idle()
+                activity.findViewById<EditText>(R.id.prompt).setText("Poll")
+                activity.findViewById<Button>(R.id.send).performClick()
+                awaitUi { api.requestCount == 2 && store.pending()?.id == "ack" }
+                val poll = ReflectionHelpers.getField<Runnable>(activity, "stagePoll")
+                activity.runOnUiThread { poll.run() }
+                awaitUi {
+                    val text = activity.findViewById<TextView>(R.id.status).text.toString()
+                    text.contains("position 1 of 2") && text.contains("3.5s") &&
+                        text.contains(activity.getString(R.string.progress_tts))
+                }
+                val paths = List(3) { api.takeRequest(1, TimeUnit.SECONDS)!!.path }
+                assertEquals("/api/requests/ack", paths[2])
+            }
+        }
+    }
+
 }

@@ -88,6 +88,7 @@ class PreflightTest(unittest.TestCase):
             (401, b'{}', "Access denied"),
             (503, b'{"detail":"The request queue is unavailable"}', "could not reach Redis"),
             (503, b'{"detail":"The server has no pet API token configured"}', "no pet token configured"),
+            (503, b'{"detail":"Pet authentication is not configured"}', "Configure the allowed Tailscale login"),
             (502, b'{}', "Serve can reach the pet API"),
             (404, b'{}', "readiness endpoint is missing"),
             (200, b'<html>Wrong target</html>', "unexpected readiness response"),

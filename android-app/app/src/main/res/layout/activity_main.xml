@@ -29,12 +29,23 @@
                     android:layout_height="wrap_content"
                     android:text="@string/app_name"
                     android:textSize="38sp" />
-                <Button
-                    android:id="@+id/settings"
-                    style="@style/Action"
-                    android:layout_width="wrap_content"
+                <LinearLayout
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="@string/connection" />
+                    android:orientation="horizontal">
+                    <Button
+                        android:id="@+id/settings"
+                        style="@style/Action"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/connection" />
+                    <Button
+                        android:id="@+id/about"
+                        style="@style/Action"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/help_about" />
+                </LinearLayout>
             </LinearLayout>
             <ImageView
                 android:id="@+id/pet"
@@ -44,6 +55,17 @@
                 android:importantForAccessibility="no"
                 android:scaleType="fitCenter" />
         </LinearLayout>
+
+        <TextView
+            android:id="@+id/offline_banner"
+            style="@style/Detail"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:accessibilityLiveRegion="polite"
+            android:text="@string/offline_banner"
+            android:textColor="@color/gold"
+            android:visibility="gone" />
 
         <LinearLayout style="@style/Panel">
             <TextView
@@ -63,8 +85,8 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:maxLines="2"
-                    android:ellipsize="end" />
+                    android:ellipsize="end"
+                    android:maxLines="2" />
                 <Button
                     android:id="@+id/remove_reference"
                     style="@style/Action"
@@ -102,17 +124,31 @@
                     android:layout_height="wrap_content"
                     android:text="@string/clear_prompt" />
             </LinearLayout>
-            <HorizontalScrollView
-                android:id="@+id/pin_strip"
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:scrollbars="none">
-                <LinearLayout
-                    android:id="@+id/pins"
+                android:gravity="center_vertical">
+                <HorizontalScrollView
+                    android:id="@+id/pin_strip"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:fadingEdge="horizontal"
+                    android:requiresFadingEdge="horizontal"
+                    android:scrollbars="horizontal">
+                    <LinearLayout
+                        android:id="@+id/pins"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal" />
+                </HorizontalScrollView>
+                <Button
+                    android:id="@+id/manage_pins"
+                    style="@style/Action"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:orientation="horizontal" />
-            </HorizontalScrollView>
+                    android:text="@string/manage_pins" />
+            </LinearLayout>
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -142,12 +178,31 @@
                 android:textColor="@color/gold"
                 android:visibility="gone" />
             <Button
-                android:id="@+id/stop_waiting"
+                android:id="@+id/copy_status"
                 style="@style/Action"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="@string/stop_waiting"
+                android:text="@string/copy_details"
                 android:visibility="gone" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+                <Button
+                    android:id="@+id/stop_waiting"
+                    style="@style/Action"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/stop_waiting"
+                    android:visibility="gone" />
+                <Button
+                    android:id="@+id/cancel_request"
+                    style="@style/Action"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/cancel_request"
+                    android:visibility="gone" />
+            </LinearLayout>
             <Button
                 android:id="@+id/retry"
                 style="@style/Action"
@@ -224,6 +279,13 @@
                 android:textIsSelectable="true"
                 android:textSize="18sp" />
             <LinearLayout
+                android:id="@+id/answer_links"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="vertical"
+                android:visibility="gone" />
+            <LinearLayout
                 android:id="@+id/result_card"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -266,6 +328,14 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:text="@string/copy_reply" />
+                <Button
+                    android:id="@+id/copy_code"
+                    style="@style/Action"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="@string/copy_code"
+                    android:visibility="gone" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>

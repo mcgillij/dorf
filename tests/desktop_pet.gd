@@ -174,6 +174,218 @@ func _ready() -> void:
 	_press_prompt_key(KEY_ESCAPE)
 	assert(not pw.visible)
 
+	# ---- Batch 3 client parity ----
+	await _wait_for(func(): return pet._caps_loaded, 4.0)
+	assert(bool(pet._capabilities.get("request_cancel", false)))
+	assert(bool(pet._capabilities.get("unified_stages", false)))
+	assert(bool(pet._capabilities.get("desktop_followup", false)))
+	assert(bool(pet._capabilities.get("desktop_quick_checks", false)))
+	pet._on_history_clear()
+	assert(not pw.cancel_button.visible)
+
+	# Unified stages show stage, queue position and elapsed time in the status line.
+	pet._on_input_window_send("stage-me")
+	await _wait_for(func(): return "Queued" in pw.status.text and "position" in pw.status.text, 5.0)
+	await _wait_for(func(): return pw.response.text == "answer stage-me", 5.0)
+	assert(not pet._request_in_progress)
+
+	# Result links, follow-up reference strip, and per-server history.
+	pet._on_input_window_send("linked")
+	await _wait_for(func(): return pw.response.text.begins_with("See [docs]"), 5.0)
+	assert(pw.links_box.visible and pw.links_box.get_child_count() == 3)
+	var link_urls: Array = []
+	for button in pw.links_box.get_children():
+		link_urls.append(button.tooltip_text)
+	assert("https://example.com/source" in link_urls)
+	assert("https://example.com/docs" in link_urls)
+	assert("https://example.com/extra" in link_urls)
+	assert(pw.follow_up_button.visible)
+	assert(pet._history.size() >= 2)
+	assert(pet._history[0]["prompt"] == "linked" and pet._history[0]["id"] == "linked")
+	assert("https://example.com/source" in pet._history[0]["links"])
+	pet._on_follow_up_requested()
+	assert(pw.reference_row.visible)
+	pw.text_input.text = "more detail"
+	pw._on_text_changed()
+	pet._on_input_window_send("more detail")
+	await _wait_for(func(): return pw.response.text == "answer more detail", 5.0)
+	assert(pet._followup_question == "linked")
+	assert(pet._followup_answer.contains("https://example.com/extra"))
+	pet._on_reference_removed()
+	assert(not pw.reference_row.visible)
+	assert(pw.follow_up_button.visible)
+
+	# History window lists, copies and exports the per-server transcript.
+	pet._on_history_requested()
+	await get_tree().process_frame
+	assert(pet._history_window.visible)
+	assert(pet._history_window.list.item_count == pet._history.size())
+	pet._history_window.list.select(0)
+	pet._history_window._on_item_selected(0)
+	assert(not pet._history_window.copy_button.disabled)
+	pet._history_window.copy_button.emit_signal("pressed")
+	assert(pet._history_window.summary_label.text == "Copied reply.")
+	pet._history_window.export_button.emit_signal("pressed")
+	assert(FileAccess.file_exists(pet.last_export_path))
+	pet._history_window.hide()
+	assert(FileAccess.file_exists(pet.history_path))
+
+	# Advertised quick-check buttons send the canonical quick-check payload.
+	pw.quick_buttons.get_child(1).emit_signal("pressed")
+	await _wait_for(func(): return pw.response.text == "answer GPU load", 5.0)
+	assert(pet._history[0]["prompt"] == "GPU load")
+
+	# Legacy server without capability discovery uses conservative local fallbacks.
+	var current_base: String = pet.fastapi_endpoint
+	var legacy_url := OS.get_environment("DORF_LEGACY_URL")
+	pet._on_settings_saved(legacy_url, "", false)
+	await _wait_for(func(): return pet.fastapi_endpoint == legacy_url and pet._caps_loaded, 5.0)
+	assert(not bool(pet._capabilities.get("request_cancel", true)))
+	assert(not bool(pet._capabilities.get("unified_stages", true)))
+	assert(not bool(pet._capabilities.get("desktop_followup", true)))
+	assert(not bool(pet._capabilities.get("desktop_quick_checks", true)))
+	assert(not pw.cancel_button.visible)
+	assert(pet._history.is_empty())
+	# Quick check falls back to a normal question without a quick_check field.
+	pw.quick_buttons.get_child(0).emit_signal("pressed")
+	await _wait_for(func(): return pw.response.text == "answer Service health", 5.0)
+	assert(pet._history[0]["prompt"] == "Service health")
+	assert(not pw.follow_up_button.visible)
+	# Legacy long-poll wait can be paused, persisted, recovered after "restart", and resumed.
+	pet._on_input_window_send("legacy-slow")
+	await _wait_for(func(): return pet._response_id == "legacy-slow" and pet._request_in_progress, 3.0)
+	assert(pw.pause_button.visible)
+	assert(not pw.cancel_button.visible)
+	pet._on_request_pause_requested()
+	assert(pet._paused and "paused" in pw.status.text.to_lower())
+	assert(pw.retry_button.visible and pw.retry_button.text == "Check for reply")
+	assert(FileAccess.file_exists(pet.request_path))
+	pet._request_key = ""
+	pet._response_id = ""
+	pet._submitted_prompt = ""
+	pet._load_request_record()
+	assert(pet._paused and pet._response_id == "legacy-slow")
+	assert(pw.retry_button.text == "Check for reply")
+	pet._on_input_window_retry()
+	await _wait_for(func(): return pw.response.text == "answer legacy-slow", 5.0)
+	assert(not pet._paused)
+	# Text URLs are still clickable/displayed with local link extraction.
+	pet._on_input_window_send("legacy-link")
+	await _wait_for(func(): return pw.response.text.begins_with("Visit https://example.com/legacy"), 5.0)
+	assert(pw.links_box.visible and pw.links_box.get_child_count() >= 1)
+	# Clearing legacy history does not touch the base server transcript.
+	pet._on_history_clear()
+	assert(pet._history.is_empty())
+	pet._on_settings_saved(current_base, "", false)
+	await _wait_for(func(): return pet.fastapi_endpoint == current_base and pet._caps_loaded and bool(pet._capabilities.get("request_cancel", false)), 5.0)
+	assert(pet._history.size() >= 3)
+
+	# Server cancel accepted, 404 and 409 semantics.
+	var history_before_cancel: int = pet._history.size()
+	pet._on_input_window_send("cancel-me")
+	await _wait_for(func(): return pet._response_id == "cancel-me" and pet._request_in_progress and pw.cancel_button.visible, 5.0)
+	pet._on_request_cancel_requested()
+	await _wait_for(func(): return pw.status.text.contains("cancelled"), 5.0)
+	assert(not pet._request_in_progress and pet._response_id == "")
+	assert(pet._history.size() == history_before_cancel)
+
+	pet._on_input_window_send("cancel-404")
+	await _wait_for(func(): return pet._response_id == "cancel-404" and pet._request_in_progress and pw.cancel_button.visible, 5.0)
+	pet._on_request_cancel_requested()
+	await _wait_for(func(): return pw.status.text.contains("expired") or pw.status.text.contains("unknown"), 5.0)
+	assert(not pet._request_in_progress and pet._response_id == "")
+
+	pet._on_input_window_send("cancel-409")
+	await _wait_for(func(): return pet._response_id == "cancel-409" and pet._request_in_progress and pw.cancel_button.visible, 5.0)
+	pet._on_request_cancel_requested()
+	await _wait_for(func(): return pet._paused and pw.retry_button.text == "Check for reply", 5.0)
+	assert(pw.retry_button.visible)
+	pet._on_input_window_retry()
+	await _wait_for(func(): return pw.response.text == "answer cancel-409", 5.0)
+
+	# Muted submit uses on-demand speech and requests audio lazily on Replay.
+	pw.volume_slider.value = 0.5
+	assert(is_equal_approx(pw.audio_volume, 0.5))
+	assert(is_equal_approx(pet._audio_volume, 0.5))
+	pet._set_audio_muted(true)
+	pw.flush_state()
+	pw.load_state()
+	assert(pw.audio_muted and is_equal_approx(pw.audio_volume, 0.5))
+	pet._on_input_window_send("quiet-new")
+	await _wait_for(func(): return pw.response.text == "quiet answer", 5.0)
+	await pet._sleep_s(0.4)
+	assert(pet._speech_needs_request and not pet._tts_loading)
+	assert(pet._answer_audio_id == "quiet-new")
+	assert(pw.replay_button.disabled)
+	pet._set_audio_muted(false)
+	assert(not pw.replay_button.disabled)
+	pet._replay_answer_audio()
+	await _wait_for(func(): return pet._tts_player.playing, 4.0)
+	pet._stop_answer_audio()
+	pw.volume_slider.value = 1.0
+
+	# New reply while hidden shows a badge; opening the window clears it.
+	if pw.visible:
+		pet.toggle_window()
+	assert(not pw.visible)
+	pet._on_input_window_send("hidden-reply")
+	await _wait_for(func(): return pw.response.text == "answer hidden-reply", 5.0)
+	assert(pet._unseen_reply and pet._new_reply_badge.visible)
+	pet.toggle_window()
+	assert(pw.visible and not pet._unseen_reply and not pet._new_reply_badge.visible)
+	pet.toggle_window()
+	assert(not pw.visible)
+
+	# Settings dialog: health diagnostics, offline save and persisted per-server token.
+	pet._on_settings_requested()
+	await get_tree().process_frame
+	assert(pet._settings_window.visible)
+	pet._settings_window.url_edit.text = current_base
+	pet._settings_window.token_edit.text = "test-token"
+	pet._settings_window.test_button.emit_signal("pressed")
+	await _wait_for(func(): return "Connected" in pet._settings_window.feedback_label.text and "test-1" in pet._settings_window.feedback_label.text, 5.0)
+	pet._settings_window.auto_open_check.button_pressed = true
+	pet._settings_window.save_button.emit_signal("pressed")
+	await pet._sleep_s(0.2)
+	assert(FileAccess.file_exists(pet.settings_path))
+	assert(pet.api_token == "test-token" and pet._auto_open)
+	pet._load_connection_settings(false)
+	assert(pet.fastapi_endpoint == current_base and pet.api_token == "test-token")
+	pet._on_settings_saved("http://127.0.0.1:1", "", false)
+	await _wait_for(func(): return pw.reconnect_button.visible, 8.0)
+	assert(pet.fastapi_endpoint == "http://127.0.0.1:1")
+	pet._on_settings_saved(current_base, "test-token", false)
+	await _wait_for(func(): return pet.fastapi_endpoint == current_base and pet._caps_loaded and bool(pet._capabilities.get("request_cancel", false)), 5.0)
+
+	# Connection health retry honors Retry-After with bounded backoff and manual retry.
+	pet.set_process(false)
+	var retry_url := OS.get_environment("DORF_RETRY_URL")
+	pet._on_settings_saved(retry_url, "", false)
+	await _wait_for(func(): return pet.fastapi_endpoint == retry_url and pet._state_poll_interval >= 2.0 and pw.reconnect_button.visible, 6.0)
+	assert(pet._state_poll_interval <= pet.STATE_BACKOFF_HARD_MAX_S)
+	pet._on_connection_retry_requested()
+	await _wait_for(func(): return pw.connection_label.text == "Connected", 5.0)
+	pet.set_process(true)
+
+	# Advertised limits update the prompt guard instead of hardcoded 4,000.
+	var small_url := OS.get_environment("DORF_SMALL_URL")
+	pet._on_settings_saved(small_url, "", false)
+	await _wait_for(func(): return pet.fastapi_endpoint == small_url and pet._caps_loaded and int(pet._capabilities.get("max_prompt_chars", 0)) == 250, 5.0)
+	assert(pw.max_prompt_chars == 250)
+	pw.text_input.text = "x".repeat(260)
+	pw._on_text_changed()
+	assert(pw.send_button.disabled)
+	assert(pw.char_counter.text == "260 / 250")
+	pw.text_input.text = ""
+	pw._on_text_changed()
+
+	# Context menu and window state persistence hooks.
+	assert(pet._pet_menu.item_count >= 6)
+	pet._on_pet_menu_id_pressed(pet.MENU_ALWAYS_ON_TOP)
+	pet._on_pet_menu_id_pressed(pet.MENU_ALWAYS_ON_TOP)
+	pet._save_window_state()
+	assert(FileAccess.file_exists(pet.window_path))
+
 	print("Desktop pet checks passed")
 	get_tree().quit()
 
