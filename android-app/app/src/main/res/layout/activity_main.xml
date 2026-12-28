@@ -3,6 +3,7 @@
     android:id="@+id/screen"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
+    android:background="@color/canvas"
     android:fillViewport="true">
     <LinearLayout
         android:layout_width="match_parent"
@@ -46,13 +47,26 @@
                         android:layout_height="wrap_content"
                         android:text="@string/help_about" />
                 </LinearLayout>
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+                    <Button
+                        android:id="@+id/local_data"
+                        style="@style/Action"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/local_data" />
+                </LinearLayout>
             </LinearLayout>
             <ImageView
                 android:id="@+id/pet"
                 android:layout_width="88dp"
                 android:layout_height="88dp"
                 android:layout_marginStart="8dp"
-                android:importantForAccessibility="no"
+                android:accessibilityLiveRegion="polite"
+                android:contentDescription="@string/pet_idle"
+                android:importantForAccessibility="yes"
                 android:scaleType="fitCenter" />
         </LinearLayout>
 
@@ -67,276 +81,7 @@
             android:textColor="@color/gold"
             android:visibility="gone" />
 
-        <LinearLayout style="@style/Panel">
-            <TextView
-                style="@style/Heading"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/prompt_label" />
-            <LinearLayout
-                android:id="@+id/reference_panel"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:visibility="gone">
-                <TextView
-                    android:id="@+id/reference_label"
-                    style="@style/Detail"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:ellipsize="end"
-                    android:maxLines="2" />
-                <Button
-                    android:id="@+id/remove_reference"
-                    style="@style/Action"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/remove_reference" />
-            </LinearLayout>
-            <EditText
-                android:id="@+id/prompt"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:gravity="top|start"
-                android:hint="@string/prompt_hint"
-                android:imeOptions="actionSend"
-                android:importantForAutofill="no"
-                android:inputType="textMultiLine|textCapSentences"
-                android:maxLines="6"
-                android:minLines="2"
-                android:textSize="18sp" />
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center_vertical">
-                <TextView
-                    android:id="@+id/prompt_counter"
-                    style="@style/Detail"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1" />
-                <Button
-                    android:id="@+id/prompt_action"
-                    style="@style/Action"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/clear_prompt" />
-            </LinearLayout>
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center_vertical">
-                <HorizontalScrollView
-                    android:id="@+id/pin_strip"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:fadingEdge="horizontal"
-                    android:requiresFadingEdge="horizontal"
-                    android:scrollbars="horizontal">
-                    <LinearLayout
-                        android:id="@+id/pins"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal" />
-                </HorizontalScrollView>
-                <Button
-                    android:id="@+id/manage_pins"
-                    style="@style/Action"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/manage_pins" />
-            </LinearLayout>
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp">
-                <Button
-                    android:id="@+id/send"
-                    style="@style/Action.Send"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="@string/send" />
-                <Button
-                    android:id="@+id/dictate"
-                    style="@style/Action"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="@string/dictate" />
-            </LinearLayout>
-            <TextView
-                android:id="@+id/status"
-                style="@style/Detail"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:accessibilityLiveRegion="polite"
-                android:textColor="@color/gold"
-                android:visibility="gone" />
-            <Button
-                android:id="@+id/copy_status"
-                style="@style/Action"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/copy_details"
-                android:visibility="gone" />
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal">
-                <Button
-                    android:id="@+id/stop_waiting"
-                    style="@style/Action"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/stop_waiting"
-                    android:visibility="gone" />
-                <Button
-                    android:id="@+id/cancel_request"
-                    style="@style/Action"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/cancel_request"
-                    android:visibility="gone" />
-            </LinearLayout>
-            <Button
-                android:id="@+id/retry"
-                style="@style/Action"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/retry_previous"
-                android:visibility="gone" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:paddingHorizontal="8dp">
-            <Switch
-                android:id="@+id/read_aloud"
-                style="@style/Detail"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:minHeight="52dp"
-                android:saveEnabled="false"
-                android:switchPadding="8dp"
-                android:text="@string/read_aloud" />
-            <Button
-                android:id="@+id/stop"
-                style="@style/Action"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:text="@string/stop"
-                android:visibility="gone" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:id="@+id/answer_panel"
-            style="@style/Panel"
-            android:layout_marginTop="0dp"
-            android:visibility="gone">
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center_vertical">
-                <TextView
-                    style="@style/Heading"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="@string/reply" />
-                <Button
-                    android:id="@+id/history"
-                    style="@style/Action"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/recent_replies" />
-            </LinearLayout>
-            <TextView
-                android:id="@+id/answered_prompt"
-                style="@style/Detail"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:ellipsize="end"
-                android:maxLines="3"
-                android:textColor="@color/gold" />
-            <TextView
-                android:id="@+id/answer"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:accessibilityLiveRegion="polite"
-                android:lineSpacingExtra="3dp"
-                android:textColor="@color/ink"
-                android:textIsSelectable="true"
-                android:textSize="18sp" />
-            <LinearLayout
-                android:id="@+id/answer_links"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:orientation="vertical"
-                android:visibility="gone" />
-            <LinearLayout
-                android:id="@+id/result_card"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:orientation="vertical"
-                android:visibility="gone" />
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content">
-                <Button
-                    android:id="@+id/follow_up"
-                    style="@style/Action"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="@string/follow_up" />
-                <Button
-                    android:id="@+id/pin_question"
-                    style="@style/Action"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="@string/pin_question" />
-            </LinearLayout>
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp">
-                <Button
-                    android:id="@+id/replay"
-                    style="@style/Action"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="@string/replay" />
-                <Button
-                    android:id="@+id/copy"
-                    style="@style/Action"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="@string/copy_reply" />
-                <Button
-                    android:id="@+id/copy_code"
-                    style="@style/Action"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="@string/copy_code"
-                    android:visibility="gone" />
-            </LinearLayout>
-        </LinearLayout>
+        <include layout="@layout/pane_prompt" />
+        <include layout="@layout/pane_answer" />
     </LinearLayout>
 </ScrollView>

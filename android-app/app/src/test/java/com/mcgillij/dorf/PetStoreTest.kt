@@ -294,4 +294,107 @@ class PetStoreTest {
         assertEquals(20, store.recentReplies().size)
     }
 
+    @Test
+    fun `appearance preference persists and falls back to system`() {
+        val store = PetStore(context)
+        assertEquals(AppearanceMode.SYSTEM, store.appearance)
+        store.appearance = AppearanceMode.DARK
+        assertEquals(AppearanceMode.DARK, PetStore(context).appearance)
+        store.appearance = AppearanceMode.LIGHT
+        assertEquals(AppearanceMode.LIGHT, PetStore(context).appearance)
+        prefs.edit().putString(AppearanceMode.KEY, "unknown").commit()
+        assertEquals(AppearanceMode.SYSTEM, PetStore(context).appearance)
+    }
+
+    @Test
+    fun `export and import round trip settings history pins and capabilities`() {
+        val store = PetStore(context, defaultUrl = "")
+        assertTrue(store.saveServer(connection))
+        store.appearance = AppearanceMode.LIGHT
+        store.muted = true
+        store.draft = "Saved draft"
+        store.savePins(listOf("Service health", "When was the backup?"))
+        store.saveCapabilities(connection.url, ServerCapabilities(requestCancel = true, maxPromptChars = 2222))
+        val answer = Answer("answer-1", "Saved reply", "Saved question", links = listOf("https://example.com/x"), savedAt = 1234L)
+        assertTrue(store.saveAnswer(answer))
+        val encoded = store.exportData().toString()
+
+        assertTrue(store.clearAllLocalData())
+        assertNull(store.answer())
+        store.appearance = AppearanceMode.DARK
+        assertTrue(store.importData(encoded))
+
+        val restored = PetStore(context, defaultUrl = "")
+        assertEquals(connection, restored.server())
+        assertEquals(listOf(connection.url), restored.savedServers())
+        assertEquals("Saved draft", restored.draft)
+        assertEquals(listOf("service health", "When was the backup?"), restored.pinnedIds())
+        assertEquals(listOf(answer), restored.recentReplies())
+        assertEquals(AppearanceMode.LIGHT, restored.appearance)
+        assertTrue(restored.muted)
+        assertTrue(restored.capabilities()?.requestCancel == true)
+        assertEquals(2222, restored.capabilities()?.maxPromptChars)
+    }
+
+    @Test
+    fun `invalid backups are rejected without changing local data`() {
+        val store = PetStore(context, defaultUrl = "")
+        assertTrue(store.saveServer(connection))
+        store.saveAnswer(Answer("keep", "Keep"))
+        assertFalse(store.importData("not json"))
+        assertFalse(store.importData("""{"format":"other","version":1,"servers":{}}"""))
+        assertFalse(store.importData("""{"format":"dorf-backup","version":9,"servers":{}}"""))
+        assertFalse(store.importData("""{"format":"dorf-backup","version":1,"servers":{"https://x.example":"bad"}}"""))
+        assertEquals(connection, store.server())
+        assertEquals(listOf("keep"), store.recentReplies().map { it.id })
+    }
+
+    @Test
+    fun `local data tools clear cached audio prune orphans and clear everything`() {
+        val store = PetStore(context, defaultUrl = "")
+        assertTrue(store.saveServer(connection))
+        store.appearance = AppearanceMode.DARK
+        store.draft = "Draft"
+        store.savePins(listOf("Service health"))
+        store.saveAnswer(Answer("keep", "Keep"))
+        val prefix = "dorf-${UUID.nameUUIDFromBytes(connection.url.toByteArray())}-"
+        val keep = File(context.cacheDir, "${prefix}keep.wav").apply { writeText("wav") }
+        val orphan = File(context.cacheDir, "${prefix}orphan.wav").apply { writeText("wav") }
+        val speech = File(context.cacheDir, "speech-stale.tmp").apply { writeText("tmp") }
+        assertEquals(1, store.localDataSummary().orphanAudioFiles)
+        assertEquals(2, store.pruneOrphanedAudio())
+        assertTrue(keep.exists())
+        assertFalse(orphan.exists())
+        assertFalse(speech.exists())
+
+        assertEquals(1, store.clearAudioCache())
+        assertFalse(keep.exists())
+        assertEquals(0, store.audioCacheFiles().size)
+
+        keep.writeText("wav")
+        assertTrue(store.clearAllLocalData())
+        assertNull(store.server())
+        assertEquals("", store.draft)
+        assertTrue(store.recentReplies().isEmpty())
+        assertTrue(store.pinnedIds().isNotEmpty()) // built-in pins fall back after reset
+        assertEquals(AppearanceMode.SYSTEM, store.appearance)
+        assertFalse(keep.exists())
+    }
+
+    @Test
+    fun `deleted replies can be restored at their old position`() {
+        val store = PetStore(context)
+        store.saveServer(connection)
+        val first = Answer("first", "First", savedAt = 2L)
+        val second = Answer("second", "Second", savedAt = 1L)
+        store.saveAnswer(second)
+        store.saveAnswer(first)
+        assertEquals(listOf("first", "second"), store.recentReplies().map { it.id })
+        val removed = store.recentReplies()[1]
+        assertTrue(store.deleteReply(removed.id))
+        assertEquals(listOf("first"), store.recentReplies().map { it.id })
+        assertTrue(store.restoreReply(removed, 1))
+        assertEquals(listOf("first", "second"), store.recentReplies().map { it.id })
+    }
+
 }

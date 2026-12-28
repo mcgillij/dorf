@@ -1,5 +1,5 @@
 <resources>
-    <style name="Theme.Dorf" parent="android:style/Theme.Material.NoActionBar">
+    <style name="DorfThemeBase">
         <item name="android:fontFamily">sans-serif</item>
         <item name="android:windowBackground">@color/canvas</item>
         <item name="android:colorAccent">@color/sage</item>
@@ -7,10 +7,11 @@
         <item name="android:textColorSecondary">@color/muted_ink</item>
         <item name="android:statusBarColor">@color/canvas</item>
         <item name="android:navigationBarColor">@color/canvas</item>
-        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightStatusBar">true</item>
         <item name="android:alertDialogTheme">@style/ConnectionDialogTheme</item>
     </style>
-    <style name="ConnectionDialogTheme" parent="@android:style/Theme.Material.Dialog.Alert">
+    <style name="Theme.Dorf" parent="DorfThemeBase" />
+    <style name="ConnectionDialogTheme" parent="@android:style/Theme.Material.Light.Dialog.Alert">
         <item name="android:colorAccent">@color/sage</item>
         <item name="android:colorBackground">@color/surface</item>
         <item name="android:buttonBarButtonStyle">@style/DialogAction</item>

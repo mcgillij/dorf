@@ -1,6 +1,7 @@
 package com.mcgillij.dorf
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Looper
@@ -147,4 +148,44 @@ class PetAudioTest {
         assertEquals(1, errors)
         assertFalse(file.exists())
     }
+    @Test
+    fun `playback supports pause resume seek speed and becoming noisy`() {
+        val file = File(context.cacheDir, "controls.wav").apply { writeText("wav") }
+        shadowOf(context.getSystemService(AudioManager::class.java))
+            .setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        var changes = 0
+        var errors = 0
+        var shadow: ShadowMediaPlayer? = null
+        ShadowMediaPlayer.setCreateListener { _, created -> shadow = created }
+        val audio = PetAudio(context, { changes++ }, { errors++ })
+
+        audio.play(file)
+        shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
+        val created = requireNotNull(shadow)
+        assertTrue(audio.isPlaying)
+        assertTrue(audio.durationMs > 0)
+
+        audio.pause()
+        assertTrue(audio.isPaused)
+        assertEquals(ShadowMediaPlayer.State.PAUSED, created.state)
+        audio.resume()
+        assertFalse(audio.isPaused)
+        assertTrue(audio.isPlaying)
+        assertEquals(ShadowMediaPlayer.State.STARTED, created.state)
+
+        audio.setSpeed(1.5f)
+        assertEquals(1.5f, audio.speed, 0.001f)
+        audio.seekTo(4_000)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(audio.positionMs >= 0)
+
+        context.sendBroadcast(Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(audio.isPaused)
+        assertEquals(0, errors)
+        assertTrue(changes >= 4)
+        audio.stop()
+        assertFalse(audio.active)
+    }
+
 }

@@ -15,6 +15,18 @@ the root `VERSION` file.
   in-memory `api/mock_app.py` sandbox (`just mock-api`).
 - Root `just test-client`/`just test-api` recipes and updated UI development
   guidance.
+- Android remaining UX/platform batch: foreground `dataSync` reply monitor and
+  reply-ready notifications (deep link, clear-on-open, `POST_NOTIFICATIONS`
+  runtime flow), playback pause/resume/seek/speed/progress with audio-focus,
+  becoming-noisy, rotation and background continuity, in-app `SpeechRecognizer`
+  dictation with runtime `RECORD_AUDIO` and external fallback, `ACTION_SEND`/
+  `ACTION_PROCESS_TEXT` share target, static/dynamic launcher shortcuts and a
+  Quick Settings tile, System/Light/Dark appearance with light/night palettes,
+  Local data management (counts/sizes, cache clear, orphan pruning, SAF JSON
+  export/import, clear-all), history search/timestamps/share/replay/delete/undo,
+  accessibility/i18n improvements, a `sw600dp` two-pane layout, adaptive/
+  monochrome launcher icon, splash theme attributes and API 30+ edge-to-edge
+  insets.
 
 ### Changed
 

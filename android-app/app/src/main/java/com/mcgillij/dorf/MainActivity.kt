@@ -1,14 +1,21 @@
 package com.mcgillij.dorf
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
@@ -16,18 +23,22 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.text.Editable
 import android.text.InputFilter
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextWatcher
+import android.text.format.Formatter
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
 import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -35,11 +46,13 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
 import java.io.InterruptedIOException
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 
@@ -67,6 +80,13 @@ class MainActivity : Activity() {
     private lateinit var managePinsButton: Button
     private lateinit var answerLinks: LinearLayout
     private lateinit var copyCodeButton: Button
+    private lateinit var dictate: Button
+    private lateinit var playbackControls: View
+    private lateinit var playPause: Button
+    private lateinit var speedButton: Button
+    private lateinit var playbackTime: TextView
+    private lateinit var seekBar: SeekBar
+    private lateinit var undoDelete: Button
     private val sprites by lazy {
         listOf(R.drawable.dorf, R.drawable.dorf_thinking, R.drawable.dorf_talking).map { sprite ->
             BitmapFactory.decodeResource(
@@ -107,6 +127,19 @@ class MainActivity : Activity() {
     private var renderedCard: ResultCard? = null
     private var frame = 0
     private var displayedSprite = -1
+    private var lastPetDescription: String? = null
+    private var seeking = false
+    private var askedNotificationPermission = false
+    private var localDataDialog: AlertDialog? = null
+    private var lastDeletedReply: Answer? = null
+    private var lastDeletedIndex = 0
+    private var undoDeleteRunnable: Runnable? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var inAppListening = false
+    private var dictationBase = ""
+    internal var canUseInAppDictation: () -> Boolean = {
+        SpeechRecognizer.isRecognitionAvailable(this)
+    }
 
     private var draftDirty = false
     private val writeDraft = Runnable { flushDraft() }
@@ -151,11 +184,11 @@ class MainActivity : Activity() {
             getString(R.string.progress_elapsed, base, it)
         } ?: base
         val tts = when (state.ttsStatus) {
-            "tts_queued", "tts_generating" -> " · " + getString(R.string.progress_tts)
-            "tts_ready" -> " · " + getString(R.string.progress_tts_ready)
+            "tts_queued", "tts_generating" -> getString(R.string.progress_tts)
+            "tts_ready" -> getString(R.string.progress_tts_ready)
             else -> ""
         }
-        return withElapsed + tts
+        return if (tts.isEmpty()) withElapsed else getString(R.string.progress_suffix, withElapsed, tts)
     }
 
     private val stagePoll = object : Runnable {
@@ -232,6 +265,14 @@ class MainActivity : Activity() {
         }
     }
 
+    private val playbackProgress = object : Runnable {
+        override fun run() {
+            if (!::playbackControls.isInitialized) return
+            updatePlaybackControls()
+            if (audio.active && visible) main.postDelayed(this, 250)
+        }
+    }
+
     private fun updateAnimation() {
         if (!visible) return
         val talking = audio.active
@@ -241,13 +282,18 @@ class MainActivity : Activity() {
             thinking -> 1
             else -> 0
         }
-        pet.contentDescription = getString(
+        val description = getString(
             when (sprite) {
                 2 -> R.string.pet_talking
                 1 -> R.string.pet_thinking
                 else -> R.string.pet_idle
             }
         )
+        if (pet.contentDescription?.toString() != description) {
+            pet.contentDescription = description
+            if (lastPetDescription != null && visible) pet.announceForAccessibility(description)
+            lastPetDescription = description
+        }
         if (sprite == 0) {
             main.removeCallbacks(animate)
             animationRunning = false
@@ -263,10 +309,16 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppearanceMode.wrap(newBase))
+    }
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         setContentView(R.layout.activity_main)
         applyInsets()
+        ReplyNotifier.cancelAll(this)
+        ReplyMonitorService.stop(this)
         store = PetStore(this)
         server = try {
             store.server()
@@ -305,7 +357,17 @@ class MainActivity : Activity() {
         managePinsButton = findViewById(R.id.manage_pins)
         answerLinks = findViewById(R.id.answer_links)
         copyCodeButton = findViewById(R.id.copy_code)
-        audio = PetAudio(this, ::render) { setError(getString(R.string.audio_play_failed), null) }
+        dictate = findViewById(R.id.dictate)
+        playbackControls = findViewById(R.id.playback_controls)
+        playPause = findViewById(R.id.play_pause)
+        speedButton = findViewById(R.id.speed)
+        playbackTime = findViewById(R.id.playback_time)
+        seekBar = findViewById(R.id.seek)
+        undoDelete = findViewById(R.id.undo_delete)
+        val retainedAudio = lastNonConfigurationInstance as? PetAudio
+        audio = retainedAudio?.also {
+            it.setCallbacks(::render, ::onAudioPlaybackError)
+        } ?: PetAudio(this, ::render, ::onAudioPlaybackError)
         // Android's default EditText restoration is not scoped to the saved server.
         prompt.isSaveEnabled = false
         prompt.filters = arrayOf(InputFilter.LengthFilter(maxPromptChars))
@@ -334,7 +396,29 @@ class MainActivity : Activity() {
         }
         findViewById<Button>(R.id.settings).setOnClickListener { showSettings() }
         findViewById<Button>(R.id.about).setOnClickListener { showAbout() }
-        findViewById<Button>(R.id.dictate).setOnClickListener { dictatePrompt() }
+        findViewById<Button>(R.id.local_data).setOnClickListener { showLocalData() }
+        dictate.setOnClickListener { dictatePrompt() }
+        playPause.setOnClickListener { handlePlayPause() }
+        speedButton.setOnClickListener { cyclePlaybackSpeed() }
+        undoDelete.setOnClickListener { undoDeleteReply() }
+        seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser && ::playbackTime.isInitialized) {
+                    playbackTime.text = getString(
+                        R.string.playback_time, formatClipTime(progress), formatClipTime(audio.durationMs)
+                    )
+                }
+            }
+
+            override fun onStartTrackingTouch(bar: SeekBar?) {
+                seeking = true
+            }
+
+            override fun onStopTrackingTouch(bar: SeekBar?) {
+                seeking = false
+                bar?.progress?.let(audio::seekTo)
+            }
+        })
         send.setOnClickListener {
             val request = pending
             if (request?.canRetry == true && request.prompt == prompt.text.toString() && request.reference == reference) {
@@ -386,12 +470,27 @@ class MainActivity : Activity() {
         server?.let { connection ->
             if (store.capabilities(connection.url) == null) loadCapabilities(connection)
         }
+        if (state == null) handleIntent(intent)
         state?.getString(CONNECTION_URL)?.let { showSettings(it) } ?: offerLegacyDraft()
+    }
+
+    private fun onAudioPlaybackError() {
+        if (::status.isInitialized) setError(getString(R.string.audio_play_failed), null)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        ReplyNotifier.cancelAll(this)
+        ReplyMonitorService.stop(this)
+        handleIntent(intent)
     }
 
     override fun onStart() {
         super.onStart()
         visible = true
+        ReplyNotifier.cancelAll(this)
+        ReplyMonitorService.stop(this)
         registerConnectivity()
         render()
         server?.let { connection ->
@@ -441,18 +540,39 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun startBackgroundMonitorIfWaiting() {
+        val request = pending
+        val activeUrl = server?.url.orEmpty()
+        if (request?.resume == true && request.id != null && request.serverUrl == activeUrl &&
+            activeUrl.isNotEmpty() && !saving
+        ) {
+            ReplyMonitorService.start(this, activeUrl, request.key, request.prompt)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // Starting from onPause keeps the foreground-service start allowed on
+        // Android 12+ while the activity is still considered foreground.
+        startBackgroundMonitorIfWaiting()
+    }
+
     override fun onStop() {
         flushDraft()
         visible = false
         animationRunning = false
         main.removeCallbacks(animate)
         main.removeCallbacks(stagePoll)
+        main.removeCallbacks(playbackProgress)
         cancelAutoRetry()
         unregisterConnectivity()
         cancelCalls()
-        stopSpeech()
+        if (!audio.active) playWhenReady = false
         super.onStop()
     }
+
+    override fun onRetainNonConfigurationInstance(): Any? =
+        if (::audio.isInitialized) audio else null
 
     override fun onSaveInstanceState(state: Bundle) {
         super.onSaveInstanceState(state)
@@ -466,12 +586,22 @@ class MainActivity : Activity() {
         main.removeCallbacks(clearUndoTimeout)
         main.removeCallbacks(animate)
         main.removeCallbacks(stagePoll)
+        main.removeCallbacks(playbackProgress)
+        undoDeleteRunnable?.let { main.removeCallbacks(it) }
         cancelAutoRetry()
         unregisterConnectivity()
         settingsCall?.cancel()
         capabilitiesCall?.cancel()
         cancelCall?.cancel()
         settingsDialog?.dismiss()
+        localDataDialog?.dismiss()
+        cancelInAppDictation(keepPrompt = true)
+        if (!isChangingConfigurations) {
+            audio.setCallbacks({}, {})
+            audio.release()
+        } else {
+            audio.setCallbacks({}, {})
+        }
         workers.shutdown()
         super.onDestroy()
     }
@@ -508,39 +638,231 @@ class MainActivity : Activity() {
         render()
     }
 
-    @Suppress("DEPRECATION")
     private fun dictatePrompt() {
+        if (inAppListening) {
+            cancelInAppDictation(keepPrompt = false)
+            return
+        }
+        if (canUseInAppDictation()) startInAppDictation() else startExternalDictation()
+    }
+
+    private fun startInAppDictation() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_RECORD_AUDIO)
+            return
+        }
+        val recognizer = try {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        } catch (_: Exception) {
+            startExternalDictation()
+            return
+        }
+        speechRecognizer = recognizer
+        inAppListening = true
+        dictationBase = prompt.text.toString()
+        setProgress(getString(R.string.dictation_listening))
+        render()
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) = Unit
+            override fun onBeginningOfSpeech() = Unit
+            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onEndOfSpeech() = Unit
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                if (!inAppListening) return
+                val partial = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()?.trim().orEmpty()
+                if (partial.isEmpty()) return
+                val separator = if (dictationBase.lastOrNull()?.isWhitespace() == false) " " else ""
+                val next = (dictationBase + separator + partial).take(maxPromptChars)
+                internalEdit = true
+                prompt.setText(next)
+                prompt.setSelection(prompt.length())
+                internalEdit = false
+                render()
+            }
+
+            override fun onResults(results: Bundle?) {
+                if (!inAppListening) return
+                val words = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()?.trim().orEmpty()
+                val base = dictationBase
+                finishInAppDictation()
+                if (words.isNotEmpty()) applyDictationResult(base, words)
+            }
+
+            override fun onError(error: Int) {
+                if (!inAppListening) return
+                finishInAppDictation()
+                restoreDictationBase()
+                when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                        setError(getString(R.string.dictation_no_match), null)
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                        setError(getString(R.string.dictation_permission), null)
+                        startExternalDictation(permissionFallback = true)
+                    }
+                    else -> {
+                        setProgress(getString(R.string.dictation_unavailable_fallback))
+                        startExternalDictation()
+                    }
+                }
+            }
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, getString(R.string.prompt_hint))
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+        }
+        try {
+            recognizer.startListening(intent)
+        } catch (_: Exception) {
+            finishInAppDictation()
+            startExternalDictation()
+        }
+    }
+
+    private fun finishInAppDictation() {
+        inAppListening = false
+        speechRecognizer?.let { recognizer ->
+            runCatching { recognizer.cancel() }
+            runCatching { recognizer.destroy() }
+        }
+        speechRecognizer = null
+        if (::dictate.isInitialized) render()
+    }
+
+    private fun cancelInAppDictation(keepPrompt: Boolean) {
+        if (!inAppListening && speechRecognizer == null) return
+        val base = dictationBase
+        finishInAppDictation()
+        if (!keepPrompt) {
+            dictationBase = base
+            restoreDictationBase()
+        }
+    }
+
+    private fun restoreDictationBase() {
+        if (dictationBase == prompt.text.toString()) return
+        internalEdit = true
+        prompt.setText(dictationBase.take(maxPromptChars))
+        prompt.setSelection(prompt.length())
+        internalEdit = false
+        render()
+    }
+
+    private fun startExternalDictation(permissionFallback: Boolean = false) {
+        @Suppress("DEPRECATION")
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PROMPT, getString(R.string.prompt_hint))
         }
         try {
+            @Suppress("DEPRECATION")
             startActivityForResult(intent, DICTATE_PROMPT)
         } catch (_: ActivityNotFoundException) {
-            setError(getString(R.string.dictation_no_app), null)
+            setError(getString(if (permissionFallback) R.string.dictation_permission else R.string.dictation_no_app), null)
         } catch (_: SecurityException) {
             setError(getString(R.string.dictation_permission), null)
         }
     }
 
-    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != DICTATE_PROMPT || resultCode == RESULT_CANCELED) return
-        if (resultCode != RESULT_OK) {
-            setError(getString(R.string.dictation_failed), null)
-            return
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        when (requestCode) {
+            REQUEST_RECORD_AUDIO -> {
+                if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                    startInAppDictation()
+                } else {
+                    setError(getString(R.string.dictation_permission), null)
+                    startExternalDictation(permissionFallback = true)
+                }
+            }
+            REQUEST_NOTIFICATIONS -> Unit
         }
-        val words = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()
-        if (words.isNullOrEmpty()) return
+    }
 
+    internal fun applyDictationResult(base: String, words: String) {
         val before = prompt.text.toString()
+        if (base != before) {
+            internalEdit = true
+            prompt.setText(base.take(maxPromptChars))
+            prompt.setSelection(prompt.length())
+            internalEdit = false
+        }
         val separator = if (prompt.text.lastOrNull()?.isWhitespace() == false) " " else ""
         internalEdit = true
         prompt.append(separator + words)
         prompt.setSelection(prompt.length())
         internalEdit = false
         if (prompt.text.toString() != before) offerUndo(before)
+    }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        when (requestCode) {
+            DICTATE_PROMPT -> {
+                if (resultCode == RESULT_CANCELED) return
+                if (resultCode != RESULT_OK) {
+                    setError(getString(R.string.dictation_failed), null)
+                    return
+                }
+                val words = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()
+                if (words.isNullOrEmpty()) return
+                applyDictationResult(prompt.text.toString(), words)
+            }
+            REQUEST_EXPORT_DATA -> {
+                if (resultCode != RESULT_OK) return
+                val uri = data?.data ?: return
+                val saved = runCatching {
+                    contentResolver.openOutputStream(uri, "w")?.use { output ->
+                        output.write(store.exportData().toString(2).toByteArray(Charsets.UTF_8))
+                    } ?: error("no stream")
+                }.isSuccess
+                if (saved) Toast.makeText(this, R.string.export_done, Toast.LENGTH_SHORT).show()
+                else setError(getString(R.string.export_failed), null)
+            }
+            REQUEST_IMPORT_DATA -> {
+                if (resultCode != RESULT_OK) return
+                val uri = data?.data ?: return
+                val imported = runCatching {
+                    val encoded = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+                        val builder = StringBuilder()
+                        val buffer = CharArray(4096)
+                        var total = 0
+                        while (true) {
+                            val count = reader.read(buffer)
+                            if (count < 0) break
+                            total += count
+                            if (total > MAX_BACKUP_CHARS) error("backup too large")
+                            builder.append(buffer, 0, count)
+                        }
+                        builder.toString()
+                    } ?: error("no stream")
+                    store.importData(encoded)
+                }.getOrDefault(false)
+                if (imported) {
+                    val previousAppearance = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
+                    reloadAfterLocalDataChange()
+                    setStatus(getString(R.string.import_done))
+                    val nextNight = if (store.appearance == AppearanceMode.DARK) {
+                        android.content.res.Configuration.UI_MODE_NIGHT_YES
+                    } else if (store.appearance == AppearanceMode.LIGHT) {
+                        android.content.res.Configuration.UI_MODE_NIGHT_NO
+                    } else {
+                        previousAppearance
+                    }
+                    if (nextNight != previousAppearance && store.appearance != AppearanceMode.SYSTEM) recreate()
+                } else {
+                    setError(getString(R.string.import_failed), null)
+                }
+            }
+        }
     }
 
     private fun sendNewPrompt() {
@@ -626,8 +948,16 @@ class MainActivity : Activity() {
         render()
     }
 
+    private fun ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33 || askedNotificationPermission) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        askedNotificationPermission = true
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+    }
+
     private fun startNetwork(connection: Server, request: PendingRequest) {
         pending = request
+        if (request.id != null) ensureNotificationPermission()
         val call = ApiCall()
         requestCall = call
         stageAttempt = 0
@@ -728,10 +1058,14 @@ class MainActivity : Activity() {
             }
         }
         flushDraft()
-        (fragmentManager.findFragmentByTag(ReplyHistoryDialog.LIST) as? ReplyHistoryDialog)
-            ?.updateRows(store.recentReplies())
+        refreshHistoryDialogs()
         render()
         if (playWhenReady && !muted && pending == null) playReply(reply)
+    }
+
+    private fun refreshHistoryDialogs() {
+        (fragmentManager.findFragmentByTag(ReplyHistoryDialog.LIST) as? ReplyHistoryDialog)
+            ?.updateRows(store.recentReplies())
     }
 
     private fun playReply(reply: Answer) {
@@ -741,6 +1075,85 @@ class MainActivity : Activity() {
         } else {
             downloadSpeech(reply)
         }
+    }
+
+    internal fun replaySavedReply(reply: Answer) {
+        if (answer?.id != reply.id) {
+            answer = reply
+            renderedAnswerKey = null
+            renderedLinksKey = null
+            render()
+        }
+        playReply(reply)
+    }
+
+    private fun handlePlayPause() {
+        if (audio.active) {
+            audio.toggle()
+            return
+        }
+        val reply = answer ?: return
+        playReply(reply)
+    }
+
+    private fun cyclePlaybackSpeed() {
+        val speeds = listOf(1.0f, 1.25f, 1.5f, 2.0f)
+        val next = speeds.firstOrNull { it > audio.speed + 0.01f } ?: speeds.first()
+        audio.setSpeed(next)
+        render()
+    }
+
+    private fun formatClipTime(millis: Int): String {
+        val totalSeconds = (millis.coerceAtLeast(0) / 1000)
+        return String.format(Locale.US, "%d:%02d", totalSeconds / 60, totalSeconds % 60)
+    }
+
+    private fun formatSpeed(speed: Float): String = when {
+        kotlin.math.abs(speed - 1.0f) < 0.01f -> "1.0"
+        kotlin.math.abs(speed - 1.25f) < 0.01f -> "1.25"
+        kotlin.math.abs(speed - 1.5f) < 0.01f -> "1.5"
+        kotlin.math.abs(speed - 2.0f) < 0.01f -> "2.0"
+        else -> String.format(Locale.US, "%.2g", speed)
+    }
+
+    private fun updatePlaybackControls() {
+        if (!::playbackControls.isInitialized) return
+        val reply = answer
+        playbackControls.visibility = if (reply == null) View.GONE else View.VISIBLE
+        playPause.isEnabled = reply != null
+        playPause.setText(
+            when {
+                audio.active && audio.isPaused -> R.string.playback_resume
+                audio.active -> R.string.playback_pause
+                else -> R.string.playback_play
+            }
+        )
+        playPause.contentDescription = getString(
+            when {
+                audio.active && audio.isPaused -> R.string.playback_resume
+                audio.active -> R.string.playback_pause
+                else -> R.string.playback_play
+            }
+        )
+        val speedLabel = formatSpeed(audio.speed)
+        speedButton.text = getString(R.string.playback_speed_short_format, speedLabel)
+        speedButton.contentDescription = getString(R.string.playback_speed, speedLabel)
+        val duration = audio.durationMs
+        if (!seeking) {
+            seekBar.max = duration.coerceAtLeast(1)
+            seekBar.progress = audio.positionMs.coerceIn(0, seekBar.max)
+        }
+        playbackTime.text = if (reply != null) {
+            getString(
+                R.string.playback_time,
+                formatClipTime(if (!seeking) audio.positionMs else seekBar.progress),
+                formatClipTime(duration),
+            )
+        } else {
+            ""
+        }
+        main.removeCallbacks(playbackProgress)
+        if (audio.active && visible) main.postDelayed(playbackProgress, 250)
     }
 
     private fun downloadSpeech(reply: Answer) {
@@ -894,6 +1307,29 @@ class MainActivity : Activity() {
             strip.addView(wrap)
         }
         managePinsButton.visibility = if (pins.isEmpty()) View.GONE else View.VISIBLE
+        updateDynamicShortcuts()
+    }
+
+    private fun updateDynamicShortcuts() {
+        runCatching {
+            val manager = getSystemService(ShortcutManager::class.java) ?: return
+            val limit = (manager.maxShortcutCountPerActivity - 2).coerceAtLeast(0)
+            val shortcuts = pins.take(limit).map { id ->
+                val label = pinLabel(id)
+                ShortcutInfo.Builder(this, "pin-" + Integer.toHexString(id.hashCode()))
+                    .setShortLabel(label.take(25))
+                    .setLongLabel(label)
+                    .setIcon(Icon.createWithResource(this, R.drawable.ic_stat_dorf))
+                    .setIntent(
+                        Intent(this, MainActivity::class.java).apply {
+                            action = ACTION_PIN
+                            putExtra(EXTRA_PIN_ID, id)
+                        }
+                    )
+                    .build()
+            }
+            manager.setDynamicShortcuts(shortcuts)
+        }
     }
 
     private fun renderCard(reply: Answer?) {
@@ -911,7 +1347,7 @@ class MainActivity : Activity() {
             row.findViewById<TextView>(R.id.result_label).text = reading.label
             row.findViewById<TextView>(R.id.result_detail).text = reading.detail
             val stateLabel = getString(if (reading.attention) R.string.needs_attention else R.string.reading_ok)
-            row.contentDescription = "${reading.label}: ${reading.detail}. $stateLabel"
+            row.contentDescription = getString(R.string.reading_description, reading.label, reading.detail, stateLabel)
             row.isFocusable = true
             row.findViewById<View>(R.id.indicator).apply {
                 setBackgroundColor(getColor(if (reading.attention) R.color.gold else R.color.sage))
@@ -931,15 +1367,47 @@ class MainActivity : Activity() {
     internal fun recentReplies(): List<Answer> = store.recentReplies()
 
     internal fun deleteReply(id: String): Boolean {
-        val removed = store.deleteReply(id)
-        if (!removed) return false
+        val before = store.recentReplies()
+        val index = before.indexOfFirst { it.id == id }
+        val removed = if (index >= 0) before[index] else null
+        if (!store.deleteReply(id)) return false
+        if (removed != null) {
+            lastDeletedReply = removed
+            lastDeletedIndex = index
+            undoDeleteRunnable?.let { main.removeCallbacks(it) }
+            val hide = Runnable {
+                lastDeletedReply = null
+                undoDeleteRunnable = null
+                if (::undoDelete.isInitialized) render()
+            }
+            undoDeleteRunnable = hide
+            main.postDelayed(hide, UNDO_TIMEOUT_MS)
+        }
         if (answer?.id == id) {
             answer = store.answer()
             if (answer == null) stopSpeech()
             if (reference != null && reference == answer?.reference()) reference = store.reference
-            render()
         }
+        refreshHistoryDialogs()
+        render()
         return true
+    }
+
+    private fun undoDeleteReply() {
+        val reply = lastDeletedReply ?: return
+        val index = lastDeletedIndex
+        clearUndoDelete()
+        if (store.restoreReply(reply, index)) {
+            if (answer == null || answer?.id == reply.id) answer = store.answer()
+            refreshHistoryDialogs()
+        }
+        render()
+    }
+
+    private fun clearUndoDelete() {
+        lastDeletedReply = null
+        undoDeleteRunnable?.let { main.removeCallbacks(it) }
+        undoDeleteRunnable = null
     }
 
     internal fun clearReplyHistory(): Boolean {
@@ -947,12 +1415,26 @@ class MainActivity : Activity() {
             Toast.makeText(this, R.string.clear_history_failed, Toast.LENGTH_SHORT).show()
             return false
         }
+        clearUndoDelete()
         if (requestCall == null) stopSpeech()
         answer?.let { wav(it).delete() }
         answer = null
         reference = null
+        refreshHistoryDialogs()
         render()
         return true
+    }
+
+    internal fun shareReply(text: String) {
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        try {
+            startActivity(Intent.createChooser(send, getString(R.string.share_reply_chooser)))
+        } catch (_: ActivityNotFoundException) {
+            copyReply(text)
+        }
     }
 
     private fun wav(reply: Answer) = File(
@@ -1205,7 +1687,13 @@ class MainActivity : Activity() {
         val canStop = audio.active || playWhenReady && (audioCall != null || requestCall != null)
         stop.visibility = if (canStop) View.VISIBLE else View.GONE
         copyStatus.visibility = if (statusIsError && status.text.isNotBlank()) View.VISIBLE else View.GONE
+        dictate.setText(if (inAppListening) R.string.stop_dictating else R.string.dictate)
+        dictate.contentDescription = getString(if (inAppListening) R.string.stop_dictating else R.string.dictate)
+        if (::undoDelete.isInitialized) {
+            undoDelete.visibility = if (lastDeletedReply != null) View.VISIBLE else View.GONE
+        }
         updateAnimation()
+        updatePlaybackControls()
     }
 
     private fun showSettings(draftUrl: String? = null) {
@@ -1232,6 +1720,7 @@ class MainActivity : Activity() {
             settingsDialog = null
         }
         dialog.show()
+        applyDialogSizing(dialog)
         val test = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
         fun report(message: String) {
             feedback.text = message
@@ -1336,12 +1825,12 @@ class MainActivity : Activity() {
                 result.fold(
                     onSuccess = { caps ->
                         val base = getString(R.string.test_ok)
-                        val extra = caps.apiVersion?.let { version ->
-                            " · " + (caps.gitSha?.take(7)?.let { sha ->
+                        val versionLabel = caps.apiVersion?.let { version ->
+                            caps.gitSha?.take(7)?.let { sha ->
                                 getString(R.string.server_version_sha, version, sha)
-                            } ?: getString(R.string.server_version, version))
-                        }.orEmpty()
-                        report(base + extra)
+                            } ?: getString(R.string.server_version, version)
+                        }
+                        report(if (versionLabel == null) base else getString(R.string.server_version_extra, base, versionLabel))
                         if (server?.url == connection.url) applyCapabilities(caps)
                     },
                     onFailure = { report(errorText(it)) },
@@ -1389,6 +1878,7 @@ class MainActivity : Activity() {
             .setNegativeButton(R.string.close, null)
             .create()
         dialog.show()
+        applyDialogSizing(dialog)
         val shown = dialog
         shown.listView.setOnItemLongClickListener { _, _, which, _ ->
             val target = servers.getOrNull(which) ?: return@setOnItemLongClickListener false
@@ -1551,7 +2041,7 @@ class MainActivity : Activity() {
             R.string.help_about_message,
             getString(R.string.serve_command), versionName, build,
         ) + "\n\n" + summary
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.help_about_title)
             .setMessage(message)
             .setNeutralButton(R.string.copy_serve_command) { _, _ ->
@@ -1560,7 +2050,225 @@ class MainActivity : Activity() {
                 Toast.makeText(this, R.string.serve_command_copied, Toast.LENGTH_SHORT).show()
             }
             .setPositiveButton(R.string.close, null)
-            .show()
+            .create()
+        dialog.show()
+        applyDialogSizing(dialog)
+    }
+
+    internal fun applyDialogSizing(dialog: AlertDialog) {
+        val metrics = resources.displayMetrics
+        val config = resources.configuration
+        val wide = config.smallestScreenWidthDp >= 600 || metrics.widthPixels > metrics.heightPixels
+        if (!wide) return
+        val maxWidth = resources.getDimensionPixelSize(R.dimen.dialog_max_width)
+        val target = minOf(maxWidth, (metrics.widthPixels * 0.9f).toInt())
+        dialog.window?.setLayout(target.coerceAtLeast(1), ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
+
+    private fun applySystemNightMode(mode: AppearanceMode) {
+        if (Build.VERSION.SDK_INT < 31) return
+        runCatching {
+            val manager = getSystemService(UiModeManager::class.java) ?: return@runCatching
+            manager.setApplicationNightMode(
+                when (mode) {
+                    AppearanceMode.SYSTEM -> UiModeManager.MODE_NIGHT_AUTO
+                    AppearanceMode.LIGHT -> UiModeManager.MODE_NIGHT_NO
+                    AppearanceMode.DARK -> UiModeManager.MODE_NIGHT_YES
+                }
+            )
+        }
+    }
+
+    private fun showLocalData() {
+        if (localDataDialog != null) return
+        val builder = AlertDialog.Builder(this)
+        val fields = LayoutInflater.from(builder.context).inflate(R.layout.local_data_fields, null)
+        val summary = fields.findViewById<TextView>(R.id.local_data_summary)
+        val appearance = fields.findViewById<Button>(R.id.local_data_appearance)
+        fun refreshSummary() {
+            val stats = store.localDataSummary()
+            summary.text = getString(
+                R.string.local_data_summary,
+                stats.replies,
+                stats.pins,
+                stats.servers,
+                stats.audioFiles,
+                Formatter.formatShortFileSize(this, stats.audioBytes),
+                stats.orphanAudioFiles,
+            )
+            appearance.text = getString(
+                R.string.appearance_setting,
+                getString(store.appearance.labelRes),
+            )
+        }
+        refreshSummary()
+        val dialog = builder.setTitle(R.string.local_data).setView(fields)
+            .setPositiveButton(R.string.close, null).create()
+        localDataDialog = dialog
+        dialog.setOnDismissListener { localDataDialog = null }
+        fields.findViewById<Button>(R.id.local_data_appearance).setOnClickListener {
+            val next = store.appearance.next()
+            store.appearance = next
+            applySystemNightMode(next)
+            dialog.dismiss()
+            recreate()
+        }
+        fields.findViewById<Button>(R.id.local_data_export).setOnClickListener {
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/json"
+                putExtra(Intent.EXTRA_TITLE, "dorf-backup-${System.currentTimeMillis()}.json")
+            }
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(intent, REQUEST_EXPORT_DATA)
+            } catch (_: ActivityNotFoundException) {
+                setError(getString(R.string.export_failed), null)
+            }
+        }
+        fields.findViewById<Button>(R.id.local_data_import).setOnClickListener {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/json"
+                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain"))
+            }
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(intent, REQUEST_IMPORT_DATA)
+            } catch (_: ActivityNotFoundException) {
+                setError(getString(R.string.import_failed), null)
+            }
+        }
+        fields.findViewById<Button>(R.id.local_data_clear_audio).setOnClickListener {
+            val removed = store.clearAudioCache()
+            render()
+            refreshSummary()
+            Toast.makeText(this, getString(R.string.local_data_audio_cleared, removed), Toast.LENGTH_SHORT).show()
+        }
+        fields.findViewById<Button>(R.id.local_data_prune_audio).setOnClickListener {
+            val removed = store.pruneOrphanedAudio()
+            refreshSummary()
+            Toast.makeText(this, getString(R.string.local_data_audio_pruned, removed), Toast.LENGTH_SHORT).show()
+        }
+        fields.findViewById<Button>(R.id.local_data_clear_all).setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle(R.string.local_data_clear_all_title)
+                .setMessage(R.string.local_data_clear_all_message)
+                .setPositiveButton(R.string.clear_all_data) { _, _ ->
+                    if (store.clearAllLocalData()) {
+                        reloadAfterLocalDataChange()
+                        dialog.dismiss()
+                        setStatus(getString(R.string.local_data_cleared))
+                        if (store.appearance != AppearanceMode.SYSTEM) recreate()
+                    } else {
+                        setError(getString(R.string.local_data_clear_failed), null)
+                    }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+        dialog.show()
+        applyDialogSizing(dialog)
+    }
+
+    private fun reloadAfterLocalDataChange() {
+        cancelCalls()
+        stopSpeech()
+        clearUndoDelete()
+        flushDraft()
+        server = runCatching { store.server() }.getOrNull()
+        restoreFailed = false
+        pending = runCatching { restoredPending() }.getOrNull()
+        answer = store.answer()
+        reference = store.reference
+        muted = store.muted
+        prompt.filters = arrayOf(InputFilter.LengthFilter(maxPromptChars))
+        internalEdit = true
+        prompt.setText(store.draft)
+        prompt.setSelection(prompt.length())
+        internalEdit = false
+        draftDirty = false
+        renderedAnswerKey = null
+        renderedLinksKey = null
+        renderedCard = null
+        refreshPins()
+        applyCapabilities(server?.let { store.capabilities(it.url) } ?: ServerCapabilities.FALLBACK)
+        render()
+        server?.let { loadCapabilities(it) }
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        when (intent?.action) {
+            Intent.ACTION_SEND -> {
+                val shared = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+                if (shared.isNotEmpty() && requestCall == null) {
+                    val before = prompt.text.toString()
+                    internalEdit = true
+                    prompt.setText(shared)
+                    prompt.setSelection(prompt.length())
+                    internalEdit = false
+                    draftDirty = true
+                    if (before != shared) offerUndo(before)
+                    setStatus(getString(R.string.shared_text_prefilled))
+                    render()
+                }
+            }
+            Intent.ACTION_PROCESS_TEXT -> {
+                val processed = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.trim().orEmpty()
+                if (processed.isNotEmpty() && requestCall == null) {
+                    val before = prompt.text.toString()
+                    internalEdit = true
+                    prompt.setText(processed)
+                    prompt.setSelection(prompt.length())
+                    internalEdit = false
+                    draftDirty = true
+                    if (before != processed) offerUndo(before)
+                    render()
+                }
+            }
+            ACTION_DICTATE -> main.post { dictatePrompt() }
+            ACTION_PINS -> main.post { showManagePins() }
+            ACTION_PIN -> {
+                val id = intent.getStringExtra(EXTRA_PIN_ID)?.let(PinCatalog::canonical) ?: return
+                pins = store.pinnedIds()
+                if (id in pins) fillPromptFromPin(id)
+            }
+            ACTION_OPEN_REPLY -> {
+                val targetServer = intent.getStringExtra(EXTRA_SERVER_URL)
+                if (!targetServer.isNullOrBlank() && targetServer != store.serverUrl) {
+                    val saved = runCatching { store.savedServers().contains(Server.fromInput(targetServer).url) }
+                        .getOrDefault(false)
+                    if (saved) {
+                        cancelCalls()
+                        stopSpeech()
+                        runCatching { store.saveServer(Server.fromInput(targetServer)) }
+                        server = runCatching { store.server() }.getOrNull()
+                        pending = restoredPending()
+                        answer = store.answer()
+                        reference = store.reference
+                        internalEdit = true
+                        prompt.setText(store.draft)
+                        internalEdit = false
+                        renderedAnswerKey = null
+                        renderedLinksKey = null
+                        renderedCard = null
+                        refreshPins()
+                        applyCapabilities(server?.let { store.capabilities(it.url) } ?: ServerCapabilities.FALLBACK)
+                    }
+                }
+                val replyId = intent.getStringExtra(EXTRA_REPLY_ID)
+                val saved = store.recentReplies().firstOrNull { it.id == replyId } ?: store.answer()
+                if (saved != null) {
+                    answer = saved
+                    renderedAnswerKey = null
+                    renderedLinksKey = null
+                    renderedCard = null
+                    setStatus(getString(R.string.reply_notification_opened))
+                    render()
+                }
+                ReplyNotifier.cancelAll(this)
+            }
+        }
     }
 
     private fun registerConnectivity() {
@@ -1714,24 +2422,51 @@ class MainActivity : Activity() {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun applyInsets() {
-        if (Build.VERSION.SDK_INT < 35) return
-        findViewById<View>(R.id.screen).setOnApplyWindowInsetsListener { view, insets ->
+        val root = findViewById<View>(R.id.screen) ?: return
+        if (Build.VERSION.SDK_INT < 30) return
+        val baseLeft = root.paddingLeft
+        val baseTop = root.paddingTop
+        val baseRight = root.paddingRight
+        val baseBottom = root.paddingBottom
+        window.setDecorFitsSystemWindows(false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        root.setOnApplyWindowInsetsListener { view, insets ->
             val safe = insets.getInsets(
                 WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime()
             )
-            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            view.setPadding(
+                baseLeft + safe.left,
+                baseTop + safe.top,
+                baseRight + safe.right,
+                baseBottom + safe.bottom,
+            )
             insets
         }
+        root.requestApplyInsets()
     }
 
-    private companion object {
+    internal companion object {
         val writer = Executors.newSingleThreadExecutor()
         var writesInFlight = 0 // main thread only
         const val CONNECTION_URL = "connection_url"
         const val DICTATE_PROMPT = 1
+        const val REQUEST_RECORD_AUDIO = 2
+        const val REQUEST_NOTIFICATIONS = 3
+        const val REQUEST_EXPORT_DATA = 4
+        const val REQUEST_IMPORT_DATA = 5
         const val MAX_PROMPT_CHARS = 4000
+        const val MAX_BACKUP_CHARS = 5 * 1024 * 1024
         const val MAX_AUTO_RETRIES = 5
         const val UNDO_TIMEOUT_MS = 6_000L
+        const val ACTION_DICTATE = "com.mcgillij.dorf.action.DICTATE"
+        const val ACTION_PINS = "com.mcgillij.dorf.action.PINS"
+        const val ACTION_PIN = "com.mcgillij.dorf.action.PIN"
+        const val ACTION_OPEN_REPLY = "com.mcgillij.dorf.action.OPEN_REPLY"
+        const val EXTRA_PIN_ID = "pin_id"
+        const val EXTRA_SERVER_URL = "server_url"
+        const val EXTRA_REPLY_ID = "reply_id"
     }
 }

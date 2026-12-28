@@ -26,6 +26,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -461,6 +462,246 @@ class MainActivityTest {
                 assertEquals(listOf("/api/process_query", "/api/fetch_response"), requests.map { it.path })
                 assertTrue(requests[0].body.readUtf8().contains("From keyboard"))
             }
+        }
+    }
+
+
+    @Test
+    fun `share target and pin shortcut prefill the prompt`() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val store = PetStore(context)
+        store.saveServer(Server.fromInput("https://share.example"))
+        store.saveCapabilities(store.serverUrl, ServerCapabilities.FALLBACK)
+        store.savePins(listOf("Service health", "When was the backup?"))
+        val send = Intent(context, MainActivity::class.java)
+            .setAction(Intent.ACTION_SEND)
+            .setType("text/plain")
+            .putExtra(Intent.EXTRA_TEXT, "Shared question")
+        Robolectric.buildActivity(MainActivity::class.java, send).use { controller ->
+            val activity = controller.setup().get()
+            val prompt = activity.findViewById<EditText>(R.id.prompt)
+            assertEquals("Shared question", prompt.text.toString())
+        }
+        val pin = Intent(context, MainActivity::class.java)
+            .setAction(MainActivity.ACTION_PIN)
+            .putExtra(MainActivity.EXTRA_PIN_ID, "When was the backup?")
+        Robolectric.buildActivity(MainActivity::class.java, pin).use { controller ->
+            val activity = controller.setup().get()
+            assertEquals("When was the backup?", activity.findViewById<EditText>(R.id.prompt).text.toString())
+        }
+    }
+
+    @Test
+    fun `dark appearance applies night palette and persists`() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val store = PetStore(context)
+        store.appearance = AppearanceMode.DARK
+        store.saveServer(Server.fromInput("https://theme.example"))
+        store.saveCapabilities(store.serverUrl, ServerCapabilities.FALLBACK)
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            val night = activity.resources.configuration.uiMode and
+                android.content.res.Configuration.UI_MODE_NIGHT_MASK
+            assertEquals(android.content.res.Configuration.UI_MODE_NIGHT_YES, night)
+            assertEquals(android.graphics.Color.parseColor("#151B18"), activity.getColor(R.color.canvas))
+            assertEquals(AppearanceMode.DARK, PetStore(activity).appearance)
+        }
+    }
+
+    @Test
+    fun `local data dialog shows counts clears cache and starts export`() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val store = PetStore(context, defaultUrl = "")
+        val connection = Server.fromInput("https://local-data.example")
+        store.saveServer(connection)
+        store.saveAnswer(Answer("data-answer", "Saved", "Question"))
+        val wav = java.io.File(
+            context.cacheDir,
+            "dorf-${java.util.UUID.nameUUIDFromBytes(connection.url.toByteArray())}-data-answer.wav",
+        ).apply { writeText("wav") }
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            shadowOf(Looper.getMainLooper()).idle()
+            activity.findViewById<Button>(R.id.local_data).performClick()
+            val dialog = ShadowAlertDialog.getLatestAlertDialog()
+            val summary = dialog.findViewById<TextView>(R.id.local_data_summary)
+            assertTrue(summary.text.toString().contains("1 saved replies"))
+            assertTrue(summary.text.toString().contains("1 cached audio files"))
+            dialog.findViewById<Button>(R.id.local_data_clear_audio).performClick()
+            assertFalse(wav.exists())
+            assertTrue(summary.text.toString().contains("0 cached audio files"))
+            dialog.findViewById<Button>(R.id.local_data_export).performClick()
+            val started = shadowOf(activity).nextStartedActivityForResult
+            assertNotNull(started)
+            assertEquals(Intent.ACTION_CREATE_DOCUMENT, started.intent.action)
+            assertEquals("application/json", started.intent.type)
+            dialog.dismiss()
+            shadowOf(Looper.getMainLooper()).idle()
+            activity.findViewById<Button>(R.id.local_data).performClick()
+            val reopen = ShadowAlertDialog.getLatestAlertDialog()
+            reopen.findViewById<Button>(R.id.local_data_clear_all).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val confirm = ShadowAlertDialog.getLatestAlertDialog()
+            confirm.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val reloaded = PetStore(context, defaultUrl = "")
+            assertTrue(reloaded.recentReplies().isEmpty())
+            assertNull(reloaded.server())
+        }
+    }
+
+    @Test
+    fun `history supports timestamps search share replay delete and undo`() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val store = PetStore(context)
+        val connection = Server.fromInput("https://history.example")
+        store.saveServer(connection)
+        store.saveCapabilities(connection.url, ServerCapabilities.FALLBACK)
+        store.saveAnswer(Answer("first", "First reply", "First question", savedAt = 1_700_000_000_000L))
+        store.saveAnswer(Answer("second", "Second reply", "Second question", savedAt = 1_700_000_100_000L))
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            shadowOf(Looper.getMainLooper()).idle()
+            activity.findViewById<Button>(R.id.history).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val list = ShadowAlertDialog.getLatestAlertDialog()
+            val adapter = list.listView.adapter
+            assertEquals(2, adapter.count)
+            val row = adapter.getView(1, null, list.listView)
+            assertTrue(row.findViewById<TextView>(R.id.history_time).text.toString().contains("Saved"))
+            val search = list.findViewById<EditText>(R.id.history_search)
+            search.setText("second")
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, adapter.count)
+            assertEquals("Second reply", (adapter.getItem(0) as Answer).text)
+            search.setText("")
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(2, adapter.count)
+            list.listView.performItemClick(null, 0, 0)
+            shadowOf(Looper.getMainLooper()).idle()
+            val detail = ShadowAlertDialog.getLatestAlertDialog()
+            detail.findViewById<Button>(R.id.history_share).performClick()
+            val chooser = shadowOf(activity).nextStartedActivity
+            assertEquals(Intent.ACTION_CHOOSER, chooser.action)
+            // Delete from the row detail, then undo restores the original order.
+            activity.findViewById<Button>(R.id.history).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val listAgain = ShadowAlertDialog.getLatestAlertDialog()
+            listAgain.listView.performItemClick(null, 0, 0)
+            shadowOf(Looper.getMainLooper()).idle()
+            ShadowAlertDialog.getLatestAlertDialog().findViewById<Button>(R.id.history_delete).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf("first"), store.recentReplies().map { it.id })
+            assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.undo_delete).visibility)
+            activity.findViewById<Button>(R.id.undo_delete).performClick()
+            assertEquals(listOf("second", "first"), store.recentReplies().map { it.id })
+            assertEquals(View.GONE, activity.findViewById<View>(R.id.undo_delete).visibility)
+        }
+    }
+
+    @Test
+    fun `dictation falls back to external app and requests microphone for in app`() {
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            activity.canUseInAppDictation = { false }
+            activity.findViewById<Button>(R.id.dictate).performClick()
+            val external = shadowOf(activity).nextStartedActivityForResult
+            assertNotNull(external)
+            assertEquals(RecognizerIntent.ACTION_RECOGNIZE_SPEECH, external.intent.action)
+
+            activity.canUseInAppDictation = { true }
+            activity.findViewById<Button>(R.id.dictate).performClick()
+            val request = shadowOf(activity).lastRequestedPermission
+            assertNotNull(request)
+            assertTrue(request.requestedPermissions.contains(android.Manifest.permission.RECORD_AUDIO))
+        }
+    }
+
+    @Test
+    fun `starting a wait requests notification permission and backgrounding starts the monitor`() {
+        MockWebServer().use { api ->
+            val endpoint = Server(api.url("/").toString().trimEnd('/'))
+            val store = PetStore(RuntimeEnvironment.getApplication())
+            store.saveServer(endpoint)
+            store.muted = true
+            api.enqueue(MockResponse().setBody("""{"unique_id":"bg-1"}"""))
+            api.enqueue(MockResponse().setHeadersDelay(4, java.util.concurrent.TimeUnit.SECONDS).setBody("""{"response":"late"}"""))
+            Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+                val activity = controller.setup().get()
+                shadowOf(Looper.getMainLooper()).idle()
+                ReflectionHelpers.setField(activity, "server", endpoint)
+                activity.applyCapabilities(ServerCapabilities(unifiedStages = false))
+                activity.findViewById<EditText>(R.id.prompt).setText("Background question")
+                activity.findViewById<Button>(R.id.send).performClick()
+                awaitUi { api.requestCount == 2 && store.pending()?.id == "bg-1" }
+                val permission = shadowOf(activity).lastRequestedPermission
+                assertNotNull(permission)
+                assertTrue(permission.requestedPermissions.contains(android.Manifest.permission.POST_NOTIFICATIONS))
+                controller.pause().stop()
+                val service = shadowOf(RuntimeEnvironment.getApplication()).nextStartedService
+                assertNotNull(service)
+                assertEquals(ReplyMonitorService::class.java.name, service.component?.className)
+                assertEquals(ReplyMonitorService.ACTION_START, service.action)
+            }
+        }
+    }
+
+    @Test
+    fun `avatar and measured rows expose accessible state descriptions`() {
+        val store = PetStore(RuntimeEnvironment.getApplication())
+        val reading = ResultRow("Workstation", "43°C", true)
+        store.saveAnswer(Answer("a11y", "GPU hot", "GPU load", ResultCard("gpu", 1, listOf(reading))))
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            val pet = activity.findViewById<android.widget.ImageView>(R.id.pet)
+            assertEquals(activity.getString(R.string.pet_idle), pet.contentDescription.toString())
+            val row = activity.findViewById<View>(R.id.result_label).parent.parent as View
+            assertTrue(row.contentDescription.toString().contains(activity.getString(R.string.needs_attention)))
+            assertTrue(row.contentDescription.toString().contains("Workstation"))
+        }
+    }
+
+
+    @Test
+    fun `rotation keeps the active playback controller and cached audio`() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        org.robolectric.shadows.ShadowMediaPlayer.resetStaticState()
+        org.robolectric.shadows.ShadowAudioManager.reset()
+        org.robolectric.shadows.ShadowMediaPlayer.setMediaInfoProvider {
+            org.robolectric.shadows.ShadowMediaPlayer.MediaInfo(10_000, 0)
+        }
+        try {
+            val store = PetStore(context)
+            val connection = Server.fromInput("https://rotate.example")
+            store.saveServer(connection)
+            store.saveCapabilities(connection.url, ServerCapabilities.FALLBACK)
+            store.saveAnswer(Answer("rot", "Rotate reply", "Question"))
+            val wav = java.io.File(
+                context.cacheDir,
+                "dorf-${java.util.UUID.nameUUIDFromBytes(connection.url.toByteArray())}-rot.wav",
+            ).apply { writeText("wav") }
+            shadowOf(context.getSystemService(AudioManager::class.java))
+                .setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+            Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+                val activity = controller.setup().get()
+                shadowOf(Looper.getMainLooper()).idle()
+                activity.findViewById<Button>(R.id.replay).performClick()
+                shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
+                val before = ReflectionHelpers.getField<PetAudio>(activity, "audio")
+                assertTrue(before.active)
+                controller.recreate()
+                val reopened = controller.get()
+                shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
+                val after = ReflectionHelpers.getField<PetAudio>(reopened, "audio")
+                assertTrue(before === after)
+                assertTrue(after.active)
+                assertTrue(wav.exists())
+                after.stop()
+            }
+        } finally {
+            org.robolectric.shadows.ShadowMediaPlayer.setCreateListener(null)
+            org.robolectric.shadows.ShadowMediaPlayer.resetStaticState()
+            org.robolectric.shadows.ShadowAudioManager.reset()
         }
     }
 
