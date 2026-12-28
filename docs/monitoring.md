@@ -94,7 +94,7 @@ groups:
           summary: "DORF API cannot reach Redis"
       - alert: DorfRequiredWorkerMissing
         expr: >
-          dorf_worker_ready{queue=~"response_queue|pet_check_queue"} == 0
+          dorf_worker_ready{queue=~"response_queue|response_android_queue|response_desktop_queue|pet_check_queue"} == 0
         for: 1m
         labels:
           severity: critical

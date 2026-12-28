@@ -30,6 +30,7 @@ from bot.constants import (
     CLIENT_RESPONSE_WAIT_MAX_S,
     MENTION_MAP_KEY_PREFIX,
     QUEUE_LIMIT,
+    QUEUE_LIMITS,
     RESPONSE_TTL_S,
 )
 
@@ -60,9 +61,10 @@ async def queue_message_processing(ctx, message: str, queue_name: str):
     session = sha256(scope.encode()).hexdigest() if channel else None
     mention_map_key = f"{MENTION_MAP_KEY_PREFIX}:{unique_id}"
     queued = time.time()
+    queue_limit = QUEUE_LIMITS.get(queue_name, _QUEUE_LIMIT)
     admitted = await asyncio.to_thread(
         redis_client.eval, _ENQUEUE_RESPONSE, 2, queue_name, mention_map_key,
-        _QUEUE_LIMIT, json.dumps(mention_map),
+        queue_limit, json.dumps(mention_map),
         json.dumps({
             "unique_id": unique_id,
             "message": message,

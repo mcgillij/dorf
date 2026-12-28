@@ -20,7 +20,7 @@ def live(monkeypatch):
         monkeypatch.setattr(main, "redis_client", db)
         monkeypatch.setattr(main, "DORF_API_TOKEN", "test")
         monkeypatch.setattr(main, "DORF_TAILSCALE_LOGIN", "")
-        for queue in (main.RESPONSE_QUEUE, main.PET_CHECK_QUEUE):
+        for queue in main._HEALTH_CONFIG["required_workers"]:
             db.set(f"worker_ready:{queue}", "1", ex=60)
         try:
             with TestClient(main.app, headers={"X-Dorf-Token": "test"}) as client:
@@ -42,15 +42,20 @@ def test_submit_stage_cancel_queue_removal_and_repeat(live):
     assert db.get(f"pet_stage:{second}") is None
 
     state = client.get(f"/api/requests/{first}").json()
+    assert state["queue"] == main.ANDROID_RESPONSE_QUEUE
     assert state["queue_position"] == 1
-    assert state["queue_depth"] == 2
+    assert state["queue_depth"] == 1
     assert state["elapsed_seconds"] >= 0
-    assert client.get(f"/api/requests/{second}").json()["queue_position"] == 2
+    second_state = client.get(f"/api/requests/{second}").json()
+    assert second_state["queue"] == main.DESKTOP_RESPONSE_QUEUE
+    assert second_state["queue_position"] == 1
+    assert second_state["queue_depth"] == 1
 
     cancelled = client.post(f"/api/pet/requests/{first}/cancel")
     assert cancelled.status_code == 202
-    assert cancelled.json()["removed_queues"] == [main.RESPONSE_QUEUE]
-    assert db.llen(main.RESPONSE_QUEUE) == 1
+    assert cancelled.json()["removed_queues"] == [main.ANDROID_RESPONSE_QUEUE]
+    assert db.llen(main.ANDROID_RESPONSE_QUEUE) == 0
+    assert db.llen(main.DESKTOP_RESPONSE_QUEUE) == 1
     assert json.loads(db.get(f"pet_result:{first}"))["cancelled"] is True
     assert 0 < db.ttl(f"request_cancel:{first}") <= main._REQUEST_CANCEL_TTL_S
     assert client.get(f"/api/pet/requests/{first}").json() == {"stage": "cancelled"}
@@ -71,13 +76,13 @@ def test_cancel_inflight_desktop_and_tts_stage(live):
     client, db = live
     desktop = client.post("/api/process_query", json={"query": "desktop"}).json()["unique_id"]
     raw = json.dumps({"unique_id": desktop, "message": "desktop", "source": "godot"})
-    db.lpush(f"{main.RESPONSE_QUEUE}:inflight", raw)
+    db.lpush(f"{main.DESKTOP_RESPONSE_QUEUE}:inflight", raw)
     # Remove the queued copy so this simulates a worker holding the claim.
-    db.rpop(main.RESPONSE_QUEUE)
+    db.rpop(main.DESKTOP_RESPONSE_QUEUE)
     cancelled = client.post(f"/api/requests/{desktop}/cancel")
     assert cancelled.status_code == 202
-    assert cancelled.json()["removed_inflight"] == [f"{main.RESPONSE_QUEUE}:inflight"]
-    assert db.llen(f"{main.RESPONSE_QUEUE}:inflight") == 0
+    assert cancelled.json()["removed_inflight"] == [f"{main.DESKTOP_RESPONSE_QUEUE}:inflight"]
+    assert db.llen(f"{main.DESKTOP_RESPONSE_QUEUE}:inflight") == 0
     assert db.get(f"pet_response:{desktop}") == ""
     assert client.post("/api/fetch_response", json={"unique_id": desktop}).json() == {"response": ""}
     assert client.delete(f"/api/requests/{desktop}").json()["status"] == "already_cancelled"
@@ -108,7 +113,11 @@ def test_real_per_client_queue_cap_and_stage_caller(live, monkeypatch):
         main, "CLIENT_TOKENS", {"phone": "phone-token", "tablet": "tablet-token"}
     )
     monkeypatch.setattr(main, "_CLIENT_QUEUE_LIMIT", 1)
-    monkeypatch.setattr(main, "_QUEUE_LIMIT", 4)
+    monkeypatch.setattr(
+        main,
+        "_QUEUE_LIMITS",
+        {**main._QUEUE_LIMITS, main.DESKTOP_RESPONSE_QUEUE: 4},
+    )
     monkeypatch.setattr(main, "_CLIENT_RATE_LIMIT_PER_MINUTE", 100)
 
     first = client.post(

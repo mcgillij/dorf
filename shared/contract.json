@@ -2,6 +2,8 @@
   "schema_version": 1,
   "queues": {
     "response": "response_queue",
+    "android_response": "response_android_queue",
+    "desktop_response": "response_desktop_queue",
     "pet_check": "pet_check_queue",
     "pet_tts": "pet_tts_queue",
     "derf_response": "response_queue",
@@ -21,6 +23,12 @@
     "voice_speech_dead": "voice_speech_dead_queue",
     "voice_control_derf": "voice_control_derf_queue",
     "voice_control_nic": "voice_control_nic_queue"
+  },
+  "queue_sources": {
+    "discord": "response_queue",
+    "android": "response_android_queue",
+    "desktop": "response_desktop_queue",
+    "quick": "pet_check_queue"
   },
   "key_prefixes": {
     "response": "response",
@@ -114,6 +122,8 @@
   },
   "queue_limits": {
     "response_queue": 8,
+    "response_android_queue": 8,
+    "response_desktop_queue": 8,
     "pet_check_queue": 8
   },
   "api": {
@@ -134,7 +144,8 @@
       "translation": true,
       "links": true,
       "desktop_followup_context": true,
-      "desktop_quick_checks": true
+      "desktop_quick_checks": true,
+      "source_queues": true
     },
     "request_stages": [
       "queued",
@@ -504,10 +515,14 @@
   "health": {
     "required_workers": [
       "response_queue",
+      "response_android_queue",
+      "response_desktop_queue",
       "pet_check_queue"
     ],
     "worker_queues": [
       "response_queue",
+      "response_android_queue",
+      "response_desktop_queue",
       "pet_check_queue",
       "pet_tts_queue",
       "voice_response_queue",
@@ -515,6 +530,8 @@
     ],
     "queues": [
       "response_queue",
+      "response_android_queue",
+      "response_desktop_queue",
       "pet_check_queue",
       "pet_tts_queue",
       "voice_response_queue",

@@ -32,8 +32,13 @@ def test_both_stacks_load_the_same_shared_contract():
 def test_api_constants_come_from_the_contract():
     data = shared_contract.CONTRACT
     assert main.RESPONSE_QUEUE == data["queues"]["response"] == "response_queue"
+    assert main.ANDROID_RESPONSE_QUEUE == data["queues"]["android_response"]
+    assert main.ANDROID_RESPONSE_QUEUE == "response_android_queue"
+    assert main.DESKTOP_RESPONSE_QUEUE == data["queues"]["desktop_response"]
+    assert main.DESKTOP_RESPONSE_QUEUE == "response_desktop_queue"
     assert main.PET_CHECK_QUEUE == data["queues"]["pet_check"] == "pet_check_queue"
     assert main.PET_TTS_QUEUE == data["queues"]["pet_tts"] == "pet_tts_queue"
+    assert main._QUEUE_SOURCES == data["queue_sources"]
     assert main.PET_CHECKS == set(shared_contract.PET_CHECK_IDS)
     assert main.PET_CHECKS == {"gpu load", "service health"}
     assert main.RESPONSE_KEY_PREFIX == data["key_prefixes"]["response"]
@@ -181,4 +186,17 @@ def test_contract_validation_rejects_inconsistent_limits():
     bad = copy.deepcopy(shared_contract.CONTRACT)
     bad["health"]["required_workers"] = ["missing_queue"]
     with pytest.raises(ValueError, match="unknown queues"):
+        shared_contract.validate_contract(bad)
+
+    bad = copy.deepcopy(shared_contract.CONTRACT)
+    bad["queue_sources"]["desktop"] = "missing_queue"
+    with pytest.raises(ValueError, match="queue_sources.desktop"):
+        shared_contract.validate_contract(bad)
+
+    bad = copy.deepcopy(shared_contract.CONTRACT)
+    bad["health"]["required_workers"] = [
+        queue for queue in bad["health"]["required_workers"]
+        if queue != bad["queue_sources"]["quick"]
+    ]
+    with pytest.raises(ValueError, match="source queues"):
         shared_contract.validate_contract(bad)

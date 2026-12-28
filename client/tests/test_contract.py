@@ -59,8 +59,11 @@ def test_client_constants_come_from_the_contract():
     assert constants.VOICE_CONTROL_NIC_QUEUE == queues["voice_control_nic"]
     assert constants.VOICE_STOP_KEY_PREFIX == prefixes["voice_stop_before"]
     assert constants.RESPONSE_QUEUE == queues["response"]
+    assert constants.ANDROID_RESPONSE_QUEUE == queues["android_response"]
+    assert constants.DESKTOP_RESPONSE_QUEUE == queues["desktop_response"]
     assert constants.PET_CHECK_QUEUE == queues["pet_check"]
     assert constants.PET_TTS_QUEUE == queues["pet_tts"]
+    assert constants.QUEUE_SOURCES == data["queue_sources"]
     assert constants.PET_RESPONSE_KEY_PREFIX == prefixes["pet_response"]
     assert constants.PET_RESULT_KEY_PREFIX == prefixes["pet_result"]
     assert constants.PET_STAGE_KEY_PREFIX == prefixes["pet_stage"]
@@ -99,6 +102,7 @@ def test_client_constants_come_from_the_contract():
     )
     assert constants.WORKER_READY_TTL_S == data["limits"]["worker_ready_ttl_s"]
     assert constants.QUEUE_LIMIT == data["limits"]["queue_limit"]
+    assert constants.QUEUE_LIMITS == data["queue_limits"]
     assert constants.PROMPT_MAX_CHARS == data["limits"]["prompt_max_chars"]
     assert constants.CLIENT_RESPONSE_WAIT_MAX_S == data["limits"]["client_response_wait_max_s"]
 
@@ -106,6 +110,7 @@ def test_client_constants_come_from_the_contract():
 def test_processing_uses_contract_queue_limit_and_wait_default():
     limits = client_contract.CONTRACT["limits"]
     assert processing._QUEUE_LIMIT == limits["queue_limit"] == 8
+    assert processing.QUEUE_LIMITS == client_contract.CONTRACT["queue_limits"]
     expected_wait = float(
         os.getenv("RESPONSE_WAIT_MAX_S", str(limits["client_response_wait_max_s"]))
     )
@@ -131,6 +136,8 @@ def test_worker_defines_the_same_pet_contract_values_for_now():
     assert worker.PET_TTS_KEY_PREFIX == data["key_prefixes"]["pet_tts"]
     assert worker.PET_TTS_QUEUE == data["queues"]["pet_tts"]
     assert worker.PET_CHECK_QUEUE == data["queues"]["pet_check"]
+    assert worker.ANDROID_RESPONSE_QUEUE == data["queues"]["android_response"]
+    assert worker.DESKTOP_RESPONSE_QUEUE == data["queues"]["desktop_response"]
     assert worker.PET_TTS_TTL_S == constants.PET_TTS_TTL_S
     assert worker._RESPONSE_TTL_S == constants.RESPONSE_TTL_S
     assert worker.REQUEST_STAGE_TTL_S == constants.REQUEST_STAGE_TTL_S
@@ -194,6 +201,16 @@ def test_contract_validation_rejects_inconsistent_limits():
     bad = copy.deepcopy(client_contract.CONTRACT)
     bad["limits"]["queue_limit"] = "eight"
     with pytest.raises(ValueError, match="queue_limit"):
+        client_contract.validate_contract(bad)
+
+    bad = copy.deepcopy(client_contract.CONTRACT)
+    bad["queue_sources"]["android"] = "missing_queue"
+    with pytest.raises(ValueError, match="queue_sources.android"):
+        client_contract.validate_contract(bad)
+
+    bad = copy.deepcopy(client_contract.CONTRACT)
+    bad["queue_sources"]["quick"] = bad["queue_sources"]["discord"]
+    with pytest.raises(ValueError, match="queue_sources queues must be unique"):
         client_contract.validate_contract(bad)
 
 

@@ -16,12 +16,16 @@ from urllib.request import urlopen
 import discord
 
 from bot.constants import (
+    ANDROID_RESPONSE_QUEUE,
     DERF_AUDIO_QUEUE,
     DERF_PLAYBACK_QUEUE,
     DERF_RESPONSE_KEY_PREFIX,
+    DESKTOP_RESPONSE_QUEUE,
     NIC_AUDIO_QUEUE,
     NIC_PLAYBACK_QUEUE,
     NIC_RESPONSE_KEY_PREFIX,
+    PET_CHECK_QUEUE,
+    PET_TTS_QUEUE,
     VOICE_CONTROL_DERF_QUEUE,
     VOICE_CONTROL_NIC_QUEUE,
     VOICE_NIC_RESPONSE_QUEUE,
@@ -32,9 +36,6 @@ from bot.constants import (
     WHISPER_INFLIGHT_QUEUE,
     WHISPER_QUEUE,
 )
-
-PET_CHECK_QUEUE = "pet_check_queue"
-PET_TTS_QUEUE = "pet_tts_queue"
 DEFAULT_TTS_PROVIDER = "kokoro"
 WORKER_READY_TTL_S = 15
 PROBE_TIMEOUT_S = 2.0
@@ -67,6 +68,8 @@ DEADLETTER_MAX_ACTION_ITEMS = 200
 
 RESPONSE_QUEUES = {
     DERF_RESPONSE_KEY_PREFIX,
+    ANDROID_RESPONSE_QUEUE,
+    DESKTOP_RESPONSE_QUEUE,
     NIC_RESPONSE_KEY_PREFIX,
     PET_CHECK_QUEUE,
     VOICE_RESPONSE_QUEUE,
@@ -82,6 +85,8 @@ SPEECH_QUEUES = {
 }
 HEALTH_QUEUES = (
     DERF_RESPONSE_KEY_PREFIX,
+    ANDROID_RESPONSE_QUEUE,
+    DESKTOP_RESPONSE_QUEUE,
     NIC_RESPONSE_KEY_PREFIX,
     PET_CHECK_QUEUE,
     PET_TTS_QUEUE,
@@ -96,6 +101,8 @@ HEALTH_QUEUES = (
 )
 WORKER_READY_QUEUES = (
     DERF_RESPONSE_KEY_PREFIX,
+    ANDROID_RESPONSE_QUEUE,
+    DESKTOP_RESPONSE_QUEUE,
     NIC_RESPONSE_KEY_PREFIX,
     PET_CHECK_QUEUE,
 )
@@ -827,10 +834,12 @@ def build_requeue_payload(raw, queue_key, persona):
 
     Mapping:
     - whisper dead -> whisper_queue
-    - response dead -> original text/voice response queue where known; wrapper
-      records use their recorded queue, full voice jobs go back to the matching
-      voice response queue, generic response payloads use the invoking bot's
-      response queue (response_queue for Derf, response_nic_queue for Nic).
+    - response dead -> original text/source/voice response queue where known;
+      wrapper records use their recorded queue (including
+      response_android_queue, response_desktop_queue, and pet_check_queue),
+      full voice jobs go back to the matching voice response queue, generic
+      response payloads use the invoking bot's response queue (response_queue
+      for Derf, response_nic_queue for Nic).
     - speech dead -> the recorded audio/playback/control queue if its persona
       matches, otherwise inferred from the job persona. Refuses when neither
       queue nor persona can be trusted.

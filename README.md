@@ -10,7 +10,12 @@ Documentation: [architecture](docs/architecture.md) ·
 [Discord setup](docs/discord-setup.md) · [voice pipeline](docs/voice-pipeline.md) ·
 [contributing](CONTRIBUTING.md) · [changelog](CHANGELOG.md) · [MIT license](LICENSE).
 The running API serves interactive OpenAPI docs at
-`http://127.0.0.1:8100/docs` and the schema at `/openapi.json`.
+`http://127.0.0.1:8100/docs` and the schema at `/openapi.json`. Reply work is
+split into explicit source queues (Discord text, Android generation, desktop
+generation, and quick checks) with independent single-consumer workers, per-queue
+bounds/readiness keys, and legacy pet-job drain on `response_queue`; see the
+[architecture and source-priority notes](docs/architecture.md#sourcepriority-semantics)
+and [upgrade boundaries](docs/upgrade.md).
 
 ## Set up a checkout
 

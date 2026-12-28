@@ -185,3 +185,146 @@ def test_interrupted_invalid_settlement_then_good_and_blank_replies(monkeypatch)
             assert not await db.exists(queue.inflight, queue.name)
 
     asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_source_queue_consumers_publish_results_stages_tts_and_legacy_jobs(monkeypatch):
+    async def scenario():
+        import json
+        import time
+        from unittest.mock import AsyncMock
+
+        from bot import constants
+        from bot.workers import process_response_worker as worker
+
+        async with Redis(host="127.0.0.1", port=int(PORT), decode_responses=True) as db:
+            monkeypatch.setattr(worker, "async_redis_client", db)
+            monkeypatch.setattr(worker, "uses_tools", lambda _message: False)
+            monkeypatch.setattr(worker, "model_tool_selection_enabled", lambda: False)
+            queues = (
+                constants.RESPONSE_QUEUE,
+                constants.ANDROID_RESPONSE_QUEUE,
+                constants.DESKTOP_RESPONSE_QUEUE,
+                constants.PET_TTS_QUEUE,
+            )
+            for queue in queues:
+                await db.delete(queue, f"{queue}:inflight")
+
+            bot = SimpleNamespace(
+                llm=SimpleNamespace(get_response=AsyncMock(return_value="source answer")),
+                persona="derf",
+            )
+            tasks = [
+                asyncio.create_task(worker.process_android_response_queue(bot)),
+                asyncio.create_task(worker.process_desktop_response_queue(bot)),
+                asyncio.create_task(
+                    worker.process_response_queue(
+                        constants.RESPONSE_QUEUE, constants.DERF_RESPONSE_KEY, bot
+                    )
+                ),
+            ]
+            try:
+                for queue in (
+                    constants.RESPONSE_QUEUE,
+                    constants.ANDROID_RESPONSE_QUEUE,
+                    constants.DESKTOP_RESPONSE_QUEUE,
+                ):
+                    async with asyncio.timeout(2):
+                        while not await db.exists(f"worker_ready:{queue}"):
+                            await asyncio.sleep(0.01)
+
+                now = time.time()
+                jobs = [
+                    (constants.ANDROID_RESPONSE_QUEUE, "src-android", "android"),
+                    (constants.DESKTOP_RESPONSE_QUEUE, "src-desktop", "godot"),
+                    # Legacy pet jobs already on response_queue still drain.
+                    (constants.RESPONSE_QUEUE, "src-legacy-phone", "android"),
+                    (constants.RESPONSE_QUEUE, "src-legacy-pet", "godot"),
+                ]
+                for queue, uid, source in jobs:
+                    await db.lpush(
+                        queue,
+                        json.dumps({
+                            "unique_id": uid,
+                            "message": "hello",
+                            "source": source,
+                            "queued_at": now,
+                            "deadline": now + 120,
+                        }),
+                    )
+
+                expected_keys = [
+                    "pet_result:src-android",
+                    "pet_response:src-desktop",
+                    "pet_result:src-legacy-phone",
+                    "pet_response:src-legacy-pet",
+                ]
+                async with asyncio.timeout(5):
+                    while not all(
+                        [await db.exists(key) for key in expected_keys]
+                    ):
+                        await asyncio.sleep(0.02)
+
+                android_result = json.loads(await db.get("pet_result:src-android"))
+                assert android_result == {
+                    "response": "source answer",
+                    "speech_on_demand": True,
+                }
+                legacy_phone = json.loads(await db.get("pet_result:src-legacy-phone"))
+                assert legacy_phone["response"] == "source answer"
+                assert await db.get("pet_response:src-desktop") == "source answer"
+                assert await db.get("pet_response:src-legacy-pet") == "source answer"
+
+                android_stage = json.loads(await db.get("request_stage:src-android"))
+                assert android_stage["queue"] == constants.ANDROID_RESPONSE_QUEUE
+                assert android_stage["stage"] == "ready"
+                assert android_stage["source"] == "android"
+                desktop_stage = json.loads(await db.get("request_stage:src-desktop"))
+                assert desktop_stage["queue"] == constants.DESKTOP_RESPONSE_QUEUE
+                assert desktop_stage["stage"] == "ready"
+                assert desktop_stage["tts_status"] == "tts_queued"
+                legacy_stage = json.loads(await db.get("request_stage:src-legacy-phone"))
+                assert legacy_stage["queue"] == constants.RESPONSE_QUEUE
+                assert legacy_stage["stage"] == "ready"
+
+                audio_jobs = [
+                    json.loads(item)
+                    for item in await db.lrange(constants.PET_TTS_QUEUE, 0, -1)
+                ]
+                audio_ids = {job["unique_id"] for job in audio_jobs}
+                assert {"src-desktop", "src-legacy-pet"} <= audio_ids
+                assert "src-android" not in audio_ids
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                for uid in (
+                    "src-android",
+                    "src-desktop",
+                    "src-legacy-phone",
+                    "src-legacy-pet",
+                ):
+                    await db.delete(
+                        f"pet_result:{uid}",
+                        f"pet_response:{uid}",
+                        f"request_stage:{uid}",
+                        f"pet_stage:{uid}",
+                        f"request_event:{uid}",
+                        f"request_event_seq:{uid}",
+                    )
+                for queue in queues:
+                    await db.delete(queue, f"{queue}:inflight")
+                for queue in (
+                    constants.RESPONSE_QUEUE,
+                    constants.ANDROID_RESPONSE_QUEUE,
+                    constants.DESKTOP_RESPONSE_QUEUE,
+                ):
+                    await db.delete(f"worker_ready:{queue}")
+
+            for queue in (
+                constants.RESPONSE_QUEUE,
+                constants.ANDROID_RESPONSE_QUEUE,
+                constants.DESKTOP_RESPONSE_QUEUE,
+            ):
+                assert not await db.exists(f"worker_ready:{queue}")
+
+    asyncio.run(asyncio.wait_for(scenario(), 15))

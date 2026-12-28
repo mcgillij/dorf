@@ -21,7 +21,7 @@ def api(monkeypatch):
     # .get returns bytes and str-valued keys (pet_tts wav paths) behave
     # differently than in prod.
     fake = FakeStrictRedis(decode_responses=True)
-    for queue in (main.RESPONSE_QUEUE, main.PET_CHECK_QUEUE):
+    for queue in main._HEALTH_CONFIG["required_workers"]:
         fake.set(f"worker_ready:{queue}", "1")
 
     def enqueue(
@@ -103,9 +103,14 @@ def test_health_ok(api):
     assert components["redis"]["ok"] is True
     assert components["redis"]["latency_ms"] >= 0
     assert components["workers"]["ok"] is True
-    assert components["workers"]["queues"][main.RESPONSE_QUEUE]["ready"] is True
-    assert components["workers"]["queues"][main.PET_CHECK_QUEUE]["ready"] is True
-    assert components["queues"]["items"][main.RESPONSE_QUEUE] == {"depth": 0, "limit": 8}
+    for queue in (
+        main.RESPONSE_QUEUE,
+        main.ANDROID_RESPONSE_QUEUE,
+        main.DESKTOP_RESPONSE_QUEUE,
+        main.PET_CHECK_QUEUE,
+    ):
+        assert components["workers"]["queues"][queue]["ready"] is True
+        assert components["queues"]["items"][queue] == {"depth": 0, "limit": 8}
     assert components["queues"]["items"][main.PET_TTS_QUEUE] == {"depth": 0, "limit": None}
     assert components["dead_letters"]["total"] == 0
     assert components["tts"]["status"] == "unknown"
@@ -192,6 +197,8 @@ def test_health_reports_queue_depths_limits_and_full_queue(api):
     body = c.get("/api/health").json()
     queues = body["components"]["queues"]
     assert queues["items"][main.RESPONSE_QUEUE] == {"depth": 8, "limit": 8}
+    assert queues["items"][main.ANDROID_RESPONSE_QUEUE] == {"depth": 0, "limit": 8}
+    assert queues["items"][main.DESKTOP_RESPONSE_QUEUE] == {"depth": 0, "limit": 8}
     assert queues["items"][main.PET_CHECK_QUEUE] == {"depth": 0, "limit": 8}
     assert queues["items"][main.PET_TTS_QUEUE] == {"depth": 1, "limit": None}
     assert queues["ok"] is False
@@ -302,7 +309,11 @@ def test_pet_status_checks_token_and_queue_without_submitting(api, monkeypatch):
     assert client.get("/api/pet/status", headers=headers).json() == {"status": "ok"}
     fake.delete(f"worker_ready:{main.PET_CHECK_QUEUE}")
     assert client.get("/api/pet/status", headers=headers).status_code == 503
-    assert fake.llen(main.RESPONSE_QUEUE) == 0
+    fake.set(f"worker_ready:{main.PET_CHECK_QUEUE}", "1")
+    fake.delete(f"worker_ready:{main.ANDROID_RESPONSE_QUEUE}")
+    assert client.get("/api/pet/status", headers=headers).status_code == 503
+    fake.set(f"worker_ready:{main.ANDROID_RESPONSE_QUEUE}", "1")
+    assert fake.llen(main.ANDROID_RESPONSE_QUEUE) == 0
 
 
 def test_serve_identity_and_desktop_token(api, monkeypatch):
@@ -313,9 +324,9 @@ def test_serve_identity_and_desktop_token(api, monkeypatch):
         assert local.get("/api/pet/status", headers=identity).json() == {"status": "ok"}
         for headers, status in [({}, 401), ({"Tailscale-User-Login": "other@example.com"}, 403)]:
             assert local.post("/api/process_query", json={"query": "hi"}, headers=headers).status_code == status
-        assert fake.llen(main.RESPONSE_QUEUE) == 0
+        assert fake.llen(main.DESKTOP_RESPONSE_QUEUE) == 0
         assert local.post("/api/process_query", json={"query": "hi"}, headers=identity).status_code == 200
-        assert json.loads(fake.rpop(main.RESPONSE_QUEUE))["allow_diagnostics"] is True
+        assert json.loads(fake.rpop(main.DESKTOP_RESPONSE_QUEUE))["allow_diagnostics"] is True
         monkeypatch.setattr(main, "DORF_API_TOKEN", "desktop-token")
         assert local.get("/api/pet/status", headers=identity).status_code == 200
         assert local.get("/api/pet/status", headers={"X-Dorf-Token": "desktop-token"}).status_code == 200
@@ -337,7 +348,7 @@ def test_process_query_pushes_plain_text(api):
     assert resp.status_code == 200
     unique_id = resp.json()["unique_id"]
     assert len(unique_id) == 32  # uuid4 hex
-    raw = fake.rpop("response_queue")
+    raw = fake.rpop(main.DESKTOP_RESPONSE_QUEUE)
     assert raw is not None
     payload = json.loads(raw)
     assert payload.pop("deadline") - payload.pop("queued_at") == 120
@@ -359,7 +370,7 @@ def test_process_query_pushes_session_id(api):
     c, fake = api
     resp = c.post("/api/process_query", json={"query": "remember this", "session_id": "pet_session-1"})
     assert resp.status_code == 200
-    payload = json.loads(fake.rpop("response_queue"))
+    payload = json.loads(fake.rpop(main.DESKTOP_RESPONSE_QUEUE))
     payload.pop("deadline")
     payload.pop("queued_at")
     assert payload == {
@@ -378,7 +389,7 @@ def test_process_query_rejects_invalid_session_id(api, session_id):
     c, fake = api
     resp = c.post("/api/process_query", json={"query": "hi", "session_id": session_id})
     assert resp.status_code == 422
-    assert fake.llen("response_queue") == 0
+    assert fake.llen(main.DESKTOP_RESPONSE_QUEUE) == 0
 
 
 def test_process_query_idempotency_includes_session_id(api, monkeypatch):
@@ -434,7 +445,10 @@ def test_process_query_uses_the_recorded_submission_id(api, monkeypatch):
     assert first.json() == again.json() == {"unique_id": "previous-id"}
     first_args, again_args = [call.args for call in operation.call_args_list]
     assert first_args[1:7] == again_args[1:7]  # Redis keys and prompt digest are stable.
-    assert first_args[2:4] == ("pet_submission:picked-for-this-query", "response_queue")
+    assert first_args[2:4] == (
+        "pet_submission:picked-for-this-query",
+        main.DESKTOP_RESPONSE_QUEUE,
+    )
     assert json.loads(first_args[7])["message"] == "same"
     assert first_args[9] == 3600
 
@@ -444,7 +458,7 @@ def test_process_query_rejects_invalid_retry_key(api, key):
     client, fake = api
     response = client.post("/api/process_query", json={"query": "hi"}, headers={"Idempotency-Key": key})
     assert response.status_code == 422
-    assert fake.llen("response_queue") == 0
+    assert fake.llen(main.DESKTOP_RESPONSE_QUEUE) == 0
 
 
 def test_process_query_reports_conflict_and_queue_unavailable(api, monkeypatch):
@@ -552,14 +566,14 @@ def test_token_auth_accepts_valid_header(api, monkeypatch):
         headers={"X-Dorf-Token": "sekrit"},
     )
     assert resp.status_code == 200
-    assert json.loads(fake.rpop(main.RESPONSE_QUEUE))["allow_diagnostics"] is True
+    assert json.loads(fake.rpop(main.DESKTOP_RESPONSE_QUEUE))["allow_diagnostics"] is True
 
 
 def test_unconfigured_pet_cannot_request_diagnostic_permissions_in_payload(api):
     c, fake = api
     result = c.post("/api/process_query", json={"query": "hi", "allow_diagnostics": True})
     assert result.status_code == 200
-    assert not json.loads(fake.rpop(main.RESPONSE_QUEUE)).get("allow_diagnostics")
+    assert not json.loads(fake.rpop(main.DESKTOP_RESPONSE_QUEUE)).get("allow_diagnostics")
 
 
 def test_tts_missing_key_404(api):
@@ -710,7 +724,7 @@ def test_mobile_request_context_and_stages(api, monkeypatch):
         invalid = dict(question, context={**question["context"], key: "a" * (limit + 1)})
         assert c.post("/api/process_query", json=invalid).status_code == 422
     uid = c.post("/api/process_query", json=question).json()["unique_id"]
-    payload = json.loads(fake.rpop(main.RESPONSE_QUEUE))
+    payload = json.loads(fake.rpop(main.ANDROID_RESPONSE_QUEUE))
     assert payload.pop("deadline") - payload.pop("queued_at") == 120
     assert payload == {
         "source": "android", "message": question["query"], "unique_id": uid,
@@ -804,7 +818,7 @@ def test_builtin_phone_checks_have_an_independent_queue(api, monkeypatch, text):
     payload["context"] = {"question": "q", "answer": "a"}
     client.post("/api/process_query", json=payload)
     assert fake.llen("pet_check_queue") == 0
-    assert fake.llen(main.RESPONSE_QUEUE) == 1
+    assert fake.llen(main.ANDROID_RESPONSE_QUEUE) == 1
 
 
 def test_timed_out_pet_request_can_be_fetched_later(api, monkeypatch):

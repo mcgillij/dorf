@@ -114,6 +114,25 @@ Tune history with `CHAT_HISTORY_MAX_MESSAGES` (default `40`),
 older than the retention window. `CHAT_HISTORY_DB` overrides the database
 path (keep it under `client/` so `just backup` includes it).
 `LLM_TIMEOUT_S` (`120`) and `LLM_MAX_CONCURRENCY` (`2`) tune LM Studio calls.
+`LLM_MAX_CONCURRENCY` still caps concurrent model work across all independent
+Discord/Android/desktop/quick response consumers and voice workers.
+
+## Source reply queues
+
+The bot process runs one single consumer task per reply queue:
+`response_queue` (Discord text and legacy pet jobs draining from older APIs),
+`response_android_queue`, `response_desktop_queue`, `pet_check_queue` (built-in
+quick checks that bypass generation), and `pet_tts_queue`. The queue mapping is
+declared in `shared/contract.json` (`queue_sources`) with per-queue bounds in
+`queue_limits`; each consumer publishes `worker_ready:<queue>` and records the
+queue/source in request stages, results, SSE events, and history. Android and
+desktop generation are independent of Discord text, and quick checks never wait
+behind model calls. The worker chooses `pet_result` vs `pet_response` from the
+job's `source`, so pet jobs already sitting on `response_queue` during an
+upgrade continue to be served. Do not run a second bot process to scale
+consumers: every queue assumes a single consumer. See
+[architecture](../docs/architecture.md#sourcepriority-semantics) and
+[upgrade](../docs/upgrade.md) for rollout/drain boundaries.
 
 ## Local services
 
@@ -279,6 +298,12 @@ If rolling back, let the upgraded bot drain `audio_queue`, `audio_nic_queue`,
 `playback_queue`, and `playback_nic_queue` with Discord input paused. The old
 bot expects pipe-delimited entries in those queues.
 
+For source-queue rollback, roll back the API before the bot so old API
+submissions return to `response_queue`; let the upgraded worker drain
+`response_android_queue` and `response_desktop_queue` (and their `:inflight`
+lists) before switching to an older bot. Older pet jobs on `response_queue`
+are still served by the upgraded worker and require no cleanup.
+
 Whisper keeps a prepared transcript and route in Redis until it publishes the
 response or stop command. Retries reuse that result. Redis keeps a dispatch
 marker for 24 hours, and SQLite keeps one transcript per trace ID. A recovered
@@ -298,16 +323,19 @@ cleanup skips queued and in-flight recordings.
 Both bots load `bot.misc` (`!` for Derf, `#` for Nic). `health` (alias
 `status`) requires Manage Messages and shows Redis, the pet API
 (`DORF_API_URL`, default `http://127.0.0.1:8100`), Whisper
-(`WHISPER_URL`, default `http://127.0.0.1:9191/inference`), worker readiness,
-TTS ready/error markers, queue depths, dead-letter counts, Discord latency and
-voice status. `deadletters` (Manage Messages) pages five entries at a time for
+(`WHISPER_URL`, default `http://127.0.0.1:9191/inference`), worker readiness for every source/check queue
+(`worker_ready:response_queue`, `worker_ready:response_android_queue`,
+`worker_ready:response_desktop_queue`, `worker_ready:pet_check_queue`, plus
+`response_nic_queue`), TTS ready/error markers, queue depths, dead-letter
+counts, Discord latency and voice status. `deadletters` (Manage Messages) pages five entries at a time for
 `whisper`, `response`, `speech` or `all`; aliases such as `stt` and `tts`
 work too. `deadletters requeue <queue> <index|all>` and
 `deadletters purge <queue> <index|all>` ask for confirmation, restricted to
 the caller. Requeue sends Whisper jobs back to `whisper_queue`. Response dead
-letters return wrapper jobs to their recorded queue, full voice jobs to the
-bot persona's voice response queue, and generic jobs to `response_queue`
-(Derf) or `response_nic_queue` (Nic). Speech dead letters go to the recorded
+letters return wrapper jobs to their recorded source queue (including
+`response_queue`, `response_android_queue`, `response_desktop_queue`, or
+`pet_check_queue`), full voice jobs to the bot persona's voice response queue,
+and generic jobs to `response_queue` (Derf) or `response_nic_queue` (Nic). Speech dead letters go to the recorded
 audio/playback/control queue when its persona matches, otherwise to the
 persona's queue; unknown personas are refused rather than misrouted.
 

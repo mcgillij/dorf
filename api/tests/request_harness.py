@@ -106,17 +106,19 @@ def _emulate_speech(script, count, *args, fake):
 
 
 def _emulate_cancel(script, count, *args, fake):
-    keys = args[:count]
-    argv = args[count:]
+    keys = list(args[:count])
+    argv = list(args[count:])
     (
         request_stage_key, pet_stage_key, pet_result_key, pet_response_key,
-        response_key, response_queue, check_queue, tts_queue, response_inflight,
-        check_inflight, tts_inflight, cancel_key, tts_requested_key,
-    ) = keys
+        response_key, cancel_key, tts_requested_key,
+    ) = keys[:7]
     (
         uid, now_text, cancel_ttl, stage_ttl, result_ttl, marker, mobile_result,
-        desktop_result, scan_limit, response_name, check_name, tts_name,
+        desktop_result, scan_limit, queue_count_text, *queue_names,
     ) = argv
+    queue_count = int(queue_count_text)
+    queue_keys = keys[7 : 7 + queue_count]
+    inflight_keys = keys[7 + queue_count : 7 + 2 * queue_count]
     now = float(now_text)
     stage = main._decode_marker(fake.get(request_stage_key))
     pet_stage = fake.get(pet_stage_key)
@@ -155,18 +157,10 @@ def _emulate_cancel(script, count, *args, fake):
                 destination.append(label)
                 break
 
-    for key, label in (
-        (response_queue, response_name),
-        (check_queue, check_name),
-        (tts_queue, tts_name),
-    ):
+    for key, label in zip(queue_keys, queue_names, strict=True):
         scan_remove(key, label, removed_queues)
-    for key, label in (
-        (response_inflight, response_name + ":inflight"),
-        (check_inflight, check_name + ":inflight"),
-        (tts_inflight, tts_name + ":inflight"),
-    ):
-        scan_remove(key, label, removed_inflight)
+    for key, label in zip(inflight_keys, queue_names, strict=True):
+        scan_remove(key, label + ":inflight", removed_inflight)
     if not stage and not pet_stage and not removed_queues and not removed_inflight:
         return ["unknown", "", ""]
     mobile = bool(stage and stage.get("source") == "android") or (
@@ -191,15 +185,23 @@ def _emulate_cancel(script, count, *args, fake):
     fake.set(request_stage_key, json.dumps(stage), ex=int(stage_ttl))
     fake.set(pet_stage_key, "cancelled", ex=int(stage_ttl))
     fake.set(cancel_key, marker, ex=int(cancel_ttl))
-    if removed_queues or removed_inflight:
+    tts_queue_name = queue_names[-1] if queue_names else ""
+    removed_tts = any(
+        label in (tts_queue_name, tts_queue_name + ":inflight")
+        for label in (*removed_queues, *removed_inflight)
+    )
+    if removed_tts:
         fake.delete(tts_requested_key)
     return ["cancelled", ",".join(removed_queues), ",".join(removed_inflight)]
 
 
 def _emulate_purge(script, count, *args, fake):
-    keys = args[:count]
-    argv = args[count:]
-    uid, scan_limit, response_name, check_name, tts_name = argv
+    keys = list(args[:count])
+    argv = list(args[count:])
+    uid, scan_limit, queue_count_text, *queue_names = argv
+    queue_count = int(queue_count_text)
+    queue_keys = keys[12 : 12 + queue_count]
+    inflight_keys = keys[12 + queue_count : 12 + 2 * queue_count]
     removed_queues, removed_inflight = [], []
 
     def scan_remove(list_key, label, destination):
@@ -214,14 +216,12 @@ def _emulate_purge(script, count, *args, fake):
                 destination.append(label)
                 break
 
-    scan_remove(keys[11], response_name, removed_queues)
-    scan_remove(keys[12], check_name, removed_queues)
-    scan_remove(keys[13], tts_name, removed_queues)
-    scan_remove(keys[14], response_name + ":inflight", removed_inflight)
-    scan_remove(keys[15], check_name + ":inflight", removed_inflight)
-    scan_remove(keys[16], tts_name + ":inflight", removed_inflight)
+    for key, label in zip(queue_keys, queue_names, strict=True):
+        scan_remove(key, label, removed_queues)
+    for key, label in zip(inflight_keys, queue_names, strict=True):
+        scan_remove(key, label + ":inflight", removed_inflight)
     exists = any(fake.exists(key) for key in keys[:11]) or (
-        fake.zscore(keys[17], uid) is not None
+        fake.zscore(keys[11], uid) is not None
     )
     if not exists and not removed_queues and not removed_inflight:
         return ["unknown", "", "", "0", ""]
@@ -229,7 +229,7 @@ def _emulate_purge(script, count, *args, fake):
     deleted = 0
     for key in keys[:11]:
         deleted += fake.delete(key)
-    fake.zrem(keys[17], uid)
+    fake.zrem(keys[11], uid)
     return [
         "purged",
         ",".join(removed_queues),
@@ -241,7 +241,7 @@ def _emulate_purge(script, count, *args, fake):
 
 def make_fake(monkeypatch, *, tokens=None, legacy_token=None, tailscale="", rate_limit=60):
     fake = FakeStrictRedis(decode_responses=True)
-    for queue in (main.RESPONSE_QUEUE, main.PET_CHECK_QUEUE):
+    for queue in main._HEALTH_CONFIG["required_workers"]:
         fake.set(f"worker_ready:{queue}", "1")
 
     def dispatch(script, count, *args):

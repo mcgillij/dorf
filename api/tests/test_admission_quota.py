@@ -28,7 +28,9 @@ def test_admission_error_codes_and_headers(api, monkeypatch):
     monkeypatch.setattr(main, "_ADMISSION_RETRY_AFTER_MIN_S", 2)
     monkeypatch.setattr(main, "_ADMISSION_RETRY_AFTER_MAX_S", 7)
 
-    fake.delete(f"worker_ready:{main.RESPONSE_QUEUE}")
+    online_queue = main.DESKTOP_RESPONSE_QUEUE
+    queue_limit = main._queue_limit(online_queue)
+    fake.delete(f"worker_ready:{online_queue}")
     offline = _submit(client, "offline")
     assert offline.status_code == 503
     body = offline.json()
@@ -37,12 +39,12 @@ def test_admission_error_codes_and_headers(api, monkeypatch):
     assert body["request_id"] == offline.headers["X-Request-ID"]
     assert 2 <= int(offline.headers["Retry-After"]) <= 7
     assert offline.headers["X-Queue-Depth"] == "0"
-    assert offline.headers["X-Queue-Limit"] == str(main._QUEUE_LIMIT)
+    assert offline.headers["X-Queue-Limit"] == str(queue_limit)
 
-    fake.set(f"worker_ready:{main.RESPONSE_QUEUE}", "1")
-    for index in range(main._QUEUE_LIMIT):
+    fake.set(f"worker_ready:{online_queue}", "1")
+    for index in range(queue_limit):
         fake.lpush(
-            main.RESPONSE_QUEUE,
+            online_queue,
             json.dumps({"unique_id": f"seed-{index}", "message": "x", "source": "godot"}),
         )
     full = _submit(client, "full")
@@ -50,9 +52,9 @@ def test_admission_error_codes_and_headers(api, monkeypatch):
     assert full.json()["code"] == "queue_full"
     assert full.json()["detail"] == "Request queue is full"
     assert int(full.headers["Retry-After"]) == 7
-    assert full.headers["X-Queue-Depth"] == str(main._QUEUE_LIMIT)
-    assert full.headers["X-Queue-Limit"] == str(main._QUEUE_LIMIT)
-    fake.delete(main.RESPONSE_QUEUE)
+    assert full.headers["X-Queue-Depth"] == str(queue_limit)
+    assert full.headers["X-Queue-Limit"] == str(queue_limit)
+    fake.delete(online_queue)
     fake.delete(f"{main.CLIENT_RATE_KEY_PREFIX}:legacy")
 
     monkeypatch.setattr(main, "_CLIENT_RATE_LIMIT_PER_MINUTE", 2)
@@ -77,7 +79,7 @@ def test_admission_error_codes_and_headers(api, monkeypatch):
     assert down.status_code == 503
     assert down.json()["code"] == "queue_unavailable"
     assert "Retry-After" in down.headers
-    assert down.headers["X-Queue-Limit"] == str(main._QUEUE_LIMIT)
+    assert down.headers["X-Queue-Limit"] == str(main._queue_limit(main.DESKTOP_RESPONSE_QUEUE))
 
 
 def test_queue_eval_redis_failure_returns_admission_code(api, monkeypatch):
@@ -88,7 +90,9 @@ def test_queue_eval_redis_failure_returns_admission_code(api, monkeypatch):
     assert response.json()["code"] == "queue_unavailable"
     assert response.headers["Retry-After"] == str(main._ADMISSION_RETRY_AFTER_MIN_S)
     assert "X-Queue-Depth" in response.headers
-    assert "X-Queue-Limit" in response.headers
+    assert response.headers["X-Queue-Limit"] == str(
+        main._queue_limit(main.DESKTOP_RESPONSE_QUEUE)
+    )
 
 
 def test_rate_limit_is_per_caller_label_and_resets(api, monkeypatch):
@@ -127,7 +131,11 @@ def test_queue_cap_is_per_client_and_global(api, monkeypatch):
         },
     )
     monkeypatch.setattr(main, "_CLIENT_QUEUE_LIMIT", 1)
-    monkeypatch.setattr(main, "_QUEUE_LIMIT", 3)
+    monkeypatch.setattr(
+        main,
+        "_QUEUE_LIMITS",
+        {**main._QUEUE_LIMITS, main.DESKTOP_RESPONSE_QUEUE: 3},
+    )
     monkeypatch.setattr(main, "_CLIENT_RATE_LIMIT_PER_MINUTE", 100)
 
     assert _submit(client, "a1", headers={"X-Dorf-Token": "a-token"}).status_code == 200
