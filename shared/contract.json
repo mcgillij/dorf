@@ -45,7 +45,15 @@
     "request_history": "request_history",
     "request_history_index": "request_history_index",
     "request_caller": "request_caller",
-    "client_rate": "client_rate"
+    "client_rate": "client_rate",
+    "request_event": "request_event",
+    "request_event_seq": "request_event_seq",
+    "image_job": "image_job",
+    "image_job_queue": "image_job_queue",
+    "image_job_seq": "image_job_seq",
+    "image_job_quota": "image_job_quota",
+    "image_job_history": "image_job_history",
+    "image_job_duration": "image_job_duration"
   },
   "keys": {
     "avatar_state": "avatar_state"
@@ -84,7 +92,21 @@
     "client_rate_window_s": 60,
     "client_queue_limit": 4,
     "admission_retry_after_min_s": 1,
-    "admission_retry_after_max_s": 30
+    "admission_retry_after_max_s": 30,
+    "request_event_max": 256,
+    "request_event_ttl_s": 3600,
+    "stream_heartbeat_s": 15,
+    "stream_max_wait_s": 125,
+    "image_queue_max": 20,
+    "image_job_ttl_s": 3600,
+    "image_history_ttl_s": 86400,
+    "image_history_max": 20,
+    "image_quota_per_hour": 10,
+    "image_quota_per_day": 20,
+    "image_eta_default_s": 45,
+    "image_eta_min_s": 5,
+    "image_eta_max_s": 1800,
+    "image_eta_window": 20
   },
   "queue_limits": {
     "response_queue": 8,
@@ -96,7 +118,7 @@
       "request_cancel": true,
       "unified_stages": true,
       "stage_timestamps": true,
-      "streaming": false,
+      "streaming": true,
       "tts_on_demand": true,
       "request_history": true,
       "request_purge": true,
@@ -121,7 +143,18 @@
       "tts_ready",
       "tts_failed",
       "tts_cancelled"
-    ]
+    ],
+    "streaming": {
+      "enabled": true,
+      "transport": "sse",
+      "endpoint": "/api/requests/{request_id}/events",
+      "aliases": ["/api/v1/requests/{request_id}/events"],
+      "events": ["stage", "text_delta", "text_final", "tts_ready", "error"],
+      "heartbeat_s": 15,
+      "max_wait_s": 125,
+      "reconnect": ["Last-Event-ID", "since"],
+      "content_type": "text/event-stream"
+    }
   },
   "pet_checks": [
     {

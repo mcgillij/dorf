@@ -23,6 +23,9 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   return HTTP 503 with code `queue_unavailable`.
 - `POST /api/fetch_response` takes `{"unique_id": ...}` and returns `{"response": ...}`
   or HTTP 504 after 125 seconds. Pet answers can be fetched again for one hour.
+  This remains the long-poll fallback for clients that do not use SSE. A
+  separate image/media API endpoint is intentionally deferred for a later API
+  batch; image generation outputs are still delivered through Discord.
 - Mobile results include `speech_on_demand: true`. **Service health** and **GPU load** also return a `card` with a Unix timestamp (`checked_at`) and labeled readings. Service health checks the worker’s `SERVICE_URLS`, or Dorf API/Redis and Whisper when the list is empty.
 - `GET /api/pet/requests/{unique_id}` reports the mobile request’s stage. While running, it can be `queued`, `working`, `checking_services`, `checking_gpu`, or `generating`; the published reply determines `ready`, `failed`, or `cancelled`. Expired or unknown IDs return HTTP 404. Existing mobile stage values stay compatible.
 - `GET /api/requests` is the authenticated (legacy local mode allowed) recent
@@ -33,6 +36,7 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   and timestamps, merged with the live `request_stage`/result/TTS keys. History
   is bounded by `REQUEST_HISTORY_MAX` and expires with `REQUEST_HISTORY_TTL_S`.
 - `GET /api/requests/{unique_id}` is the authenticated unified request view for desktop and mobile. It returns the stage plus `queued_at`, `started_at`, `updated_at`, `finished_at`, `elapsed_seconds`, `source`/`client`, `caller`, `queue`, bounded `queue_position` and `queue_depth`, result readiness (`result_status`, `result_ready`, `result_available`), cancellation state, and TTS state (`tts_queued`, `tts_generating`, `tts_ready`, `tts_failed`, `tts_cancelled`). The worker writes rich timing to `request_stage:{id}`; mobile `pet_stage:{id}` keeps its plain string values.
+- `GET /api/requests/{unique_id}/events` (alias `GET /api/v1/requests/{unique_id}/events`) is the authenticated Server-Sent Events stream (`text/event-stream`). Events are `stage`, `text_delta`, `text_final`, `tts_ready`, and `error`; heartbeat comment lines keep idle streams alive. The stream ends at terminal `ready`/`failed`/`cancelled` (waiting for pending desktop TTS to finish) and is bounded by `STREAM_MAX_WAIT_S`. Reconnect with the standard `Last-Event-ID` header or `?since=<cursor>` query parameter; stored event IDs are monotonic per request. The event log (`request_event:{id}`, bounded by `REQUEST_EVENT_MAX` and `REQUEST_EVENT_TTL_S`) is written by the bot worker; the stream also snapshots current unified state for legacy/partially written requests. Prompt/answer text is never added to request history or logs, and cancellation/purge clean up the stream state. Existing `POST /api/fetch_response` long-polling remains available for older clients.
 - `POST /api/pet/requests/{unique_id}/cancel` (alias `POST /api/requests/{unique_id}/cancel`) atomically removes a pending or in-flight job from the queue/inflight lists, stores `request_cancel:{id}` with a TTL, marks the stage `cancelled`, updates the request history entry, and writes a cancellation result (`pet_result` with `cancelled: true` or an empty `pet_response`) without overwriting a ready answer. It returns HTTP 202; repeating it returns HTTP 202 with `already_cancelled`. Ready/finished requests return HTTP 409, and unknown/expired IDs return HTTP 404. The bot worker checks the marker before the model call, before publishing, and before TTS synthesis, then cleans the marker.
 - `DELETE /api/requests/{unique_id}` keeps the R1 cancellation semantics for
   pending and already-cancelled requests (HTTP 202), and purges completed
@@ -69,7 +73,7 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   HTTP 200 and `redis: true`. `just check` uses these deep checks and skips
   unconfigured optional components.
 - `GET /api/pet/status` checks access, Redis, and both pet reply workers for Android’s **Test** button. It returns HTTP 503 when authentication is unconfigured or a reply worker is unavailable.
-- `GET /api/version` (alias `GET /api/v1/version`) returns the API version, git SHA, contract schema version, and advertised features including effective limits, admission codes, rate limits, and request history settings. `GET /api/capabilities` (alias `GET /api/v1/capabilities`) returns feature flags (`request_cancel`, `unified_stages`, `streaming: false`, `tts_on_demand`, `request_history`, `request_purge`, `admission_feedback`, `scoped_clients`, `per_client_rate_limit`, `per_client_queue_limit`) plus limits (prompt/body/follow-up limits, queue limits, effective TTLs, rate-limit/quota values, history bounds), `admission`, `rate_limits`, `history`, `purge`, and `clients` metadata so clients can feature-gate new behavior without changing `/api/pet/status`. Existing `/api`, `/api/health`, and `/api/status` paths keep working.
+- `GET /api/version` (alias `GET /api/v1/version`) returns the API version, git SHA, contract schema version, and advertised features including effective limits, admission codes, rate limits, and request history settings. `GET /api/capabilities` (alias `GET /api/v1/capabilities`) returns feature flags (`request_cancel`, `unified_stages`, `streaming: true`, `tts_on_demand`, `request_history`, `request_purge`, `admission_feedback`, `scoped_clients`, `per_client_rate_limit`, `per_client_queue_limit`) plus limits (prompt/body/follow-up limits, queue limits, effective TTLs, rate-limit/quota values, history bounds, streaming heartbeat/wait/event bounds), `admission`, `rate_limits`, `history`, `purge`, `stream` (transport, endpoint, events, reconnect modes, content type), and `clients` metadata so clients can feature-gate new behavior without changing `/api/pet/status`. Existing `/api`, `/api/health`, and `/api/status` paths keep working.
 
 ## API contract
 
@@ -110,6 +114,11 @@ The API reads this file relative to `main.py`.
 | `CLIENT_RATE_WINDOW_S` | no | Fixed rate-limit window in seconds (env > contract `client_rate_window_s`, default 60). |
 | `CLIENT_QUEUE_LIMIT` | no | Per-caller queue cap inside the global queue limit (env > contract `client_queue_limit`, default 4); `0` disables the per-client cap. |
 | `ADMISSION_RETRY_AFTER_MIN_S` / `ADMISSION_RETRY_AFTER_MAX_S` | no | Bounds for adaptive `Retry-After` on queue admission failures (contract defaults 1 / 30). |
+| `REQUEST_EVENT_MAX` | no | Maximum retained SSE events per request (`request_event_max`, default 256). |
+| `REQUEST_EVENT_TTL_S` | no | SSE event log/sequence TTL (`request_event_ttl_s`, default 3600). |
+| `STREAM_HEARTBEAT_S` | no | Idle comment heartbeat interval for SSE streams (`stream_heartbeat_s`, default 15). |
+| `STREAM_MAX_WAIT_S` | no | Maximum lifetime of one SSE stream before a `stream_timeout` error (`stream_max_wait_s`, default 125). |
+| `STREAM_POLL_S` | no | Redis event/state poll interval for SSE streams (default 0.25). |
 
 Retention and quota values are resolved at startup with `env > shared
 contract`. Both `api/main.py` and `client/bot/constants.py` read the same

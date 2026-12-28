@@ -79,7 +79,15 @@ REQUEST_CANCEL_KEY_PREFIX = _KEY_PREFIXES["request_cancel"]
 REQUEST_HISTORY_KEY_PREFIX = _KEY_PREFIXES["request_history"]
 REQUEST_HISTORY_INDEX_KEY_PREFIX = _KEY_PREFIXES["request_history_index"]
 REQUEST_CALLER_KEY_PREFIX = _KEY_PREFIXES["request_caller"]
+REQUEST_EVENT_KEY_PREFIX = _KEY_PREFIXES["request_event"]
+REQUEST_EVENT_SEQ_KEY_PREFIX = _KEY_PREFIXES["request_event_seq"]
 CLIENT_RATE_KEY_PREFIX = _KEY_PREFIXES["client_rate"]
+IMAGE_JOB_KEY_PREFIX = _KEY_PREFIXES["image_job"]
+IMAGE_JOB_QUEUE_KEY = _KEY_PREFIXES["image_job_queue"]
+IMAGE_JOB_SEQ_KEY = _KEY_PREFIXES["image_job_seq"]
+IMAGE_JOB_QUOTA_PREFIX = _KEY_PREFIXES["image_job_quota"]
+IMAGE_JOB_HISTORY_PREFIX = _KEY_PREFIXES["image_job_history"]
+IMAGE_JOB_DURATION_KEY = _KEY_PREFIXES["image_job_duration"]
 AVATAR_STATE_KEY = _KEYS["avatar_state"]
 
 # Effective retention values: environment override > shared contract default.
@@ -99,6 +107,12 @@ REQUEST_HISTORY_TTL_S = env_positive_int(
 )
 REQUEST_HISTORY_MAX = env_positive_int(
     "REQUEST_HISTORY_MAX", _LIMITS["request_history_max"]
+)
+REQUEST_EVENT_MAX = env_positive_int(
+    "REQUEST_EVENT_MAX", _LIMITS["request_event_max"]
+)
+REQUEST_EVENT_TTL_S = env_positive_int(
+    "REQUEST_EVENT_TTL_S", _LIMITS["request_event_ttl_s"]
 )
 TTS_READY_TTL_S = _LIMITS["tts_ready_ttl_s"]
 TTS_ERROR_TTL_S = _LIMITS["tts_error_ttl_s"]

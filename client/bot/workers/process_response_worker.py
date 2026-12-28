@@ -58,6 +58,7 @@ from bot.tts.health import (
     start_tts_readiness,
     stop_tts_readiness,
 )
+from bot.request_events import publish_request_event
 from bot.workers.speech_queue import SpeechQueue
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,25 @@ async def _maybe_await(value):
     if inspect.isawaitable(value):
         return await value
     return value
+
+
+async def _record_worker_metric(kind, name, *, outcome, duration_ms, source=None, user_id=None, channel_id=None, guild_id=None, error_type=None):
+    try:
+        from bot import metrics as metrics_store
+
+        await metrics_store.record_event_async(
+            kind,
+            name,
+            outcome=outcome,
+            duration_ms=duration_ms,
+            user_id=user_id,
+            channel_id=channel_id,
+            guild_id=guild_id,
+            source=source,
+            error_type=error_type,
+        )
+    except Exception:
+        logger.debug("response_worker.metric_failed kind=%s name=%s", kind, name)
 
 
 def _decode_stage(value) -> dict:
@@ -165,6 +185,8 @@ async def _record_stage(
             return False
         existing = {}
     existing_stage = existing.get("stage")
+    previous_tts = existing.get("tts_status") or existing.get("tts_stage")
+    previous_cancelled = existing.get("cancelled") is True
     already_cancelled = existing.get("cancelled") is True or existing_stage == "cancelled"
     if already_cancelled and not allow_terminal:
         if stage is not None and stage != "cancelled":
@@ -207,7 +229,27 @@ async def _record_stage(
         existing["tts_stage"] = tts_status
         existing["tts_updated_at"] = now
     existing["updated_at"] = now
-    return await _write_request_stage(redis, unique_id, existing)
+    written = await _write_request_stage(redis, unique_id, existing)
+    changed = (
+        stage is not None and stage != existing_stage
+    ) or (
+        tts_status is not None and tts_status != previous_tts
+    ) or (
+        cancelled is not None and bool(cancelled) != bool(previous_cancelled)
+    )
+    if written and changed:
+        fields = {
+            key: existing.get(key)
+            for key in (
+                "stage", "source", "client", "queue", "queue_position",
+                "queue_depth", "queued_at", "started_at", "updated_at",
+                "finished_at", "cancelled", "cancel_reason", "error",
+                "tts_status", "tts_stage", "tts_updated_at",
+            )
+            if key in existing
+        }
+        await publish_request_event(redis, unique_id, "stage", **fields)
+    return written
 
 
 async def _cancel_requested(redis, unique_id: str) -> bool:
@@ -243,6 +285,13 @@ async def _settle_cancelled(queue, raw: str, unique_id: str, source: str | None,
             queue.redis, unique_id, tts_status="tts_cancelled", create=False
         )
     else:
+        await publish_request_event(
+            queue.redis,
+            unique_id,
+            "error",
+            code="cancelled",
+            message="Request cancelled",
+        )
         await _record_stage(
             queue.redis,
             unique_id,
@@ -310,6 +359,14 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
             await _record_stage(
                 queue.redis, mobile_id, stage="failed", error="invalid_job", create=False
             )
+            await publish_request_event(
+                queue.redis, mobile_id, "error", code="invalid_job",
+                message="Invalid request payload",
+            )
+            await _record_worker_metric(
+                "pet", "request", outcome="failure", duration_ms=0.0,
+                source="android", error_type="InvalidJob",
+            )
         await _record_invalid_job(queue, raw)
         return
 
@@ -320,13 +377,33 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         return
 
     started = time.time()
+    execution_mono = time.monotonic()
     source = task.get("source")
     pet_source = source in ("godot", "android")
+    metric_kwargs = {
+        "source": source or "text",
+        "user_id": task.get("discord_author_id"),
+        "channel_id": task.get("discord_channel_id"),
+        "guild_id": task.get("discord_guild_id"),
+    }
+
+    async def record_pet(outcome, error_type=None):
+        if pet_source:
+            await _record_worker_metric(
+                "pet",
+                "request",
+                outcome=outcome,
+                duration_ms=(time.monotonic() - execution_mono) * 1000,
+                error_type=error_type,
+                **metric_kwargs,
+            )
+
     if await _cancel_requested(queue.redis, unique_id):
         logger.info(
             "response_worker.cancelled queue=%s unique_id=%s stage=before_start",
             queue.name, unique_id,
         )
+        await record_pet("cancelled", "Cancelled")
         await _settle_cancelled(queue, raw, unique_id, source)
         return
 
@@ -481,10 +558,14 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
             "response_worker.cancelled queue=%s unique_id=%s stage=before_model",
             queue.name, unique_id,
         )
+        await record_pet("cancelled", "Cancelled")
         await _settle_cancelled(queue, raw, unique_id, source)
         return
     if pet_source and check is None:
         await _record_stage(queue.redis, unique_id, stage="generating", create=False)
+    llm_started = time.monotonic()
+    llm_outcome = "success"
+    llm_error = None
     try:
         if remaining <= 0:
             raise TimeoutError
@@ -494,13 +575,27 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
                 with use_tool_context(tool_context):
                     response, card = await answer()
         if not isinstance(response, str) or not response.strip():
+            llm_outcome = "failure"
+            llm_error = "EmptyResponse"
             raise ValueError("Expected nonempty model response text")
     except Exception as e:
+        llm_outcome = "failure"
+        llm_error = type(e).__name__
         logger.error(
             "response_worker.llm_failed queue=%s unique_id=%s error=%s",
             queue.name, unique_id, type(e).__name__,
         )
         response, card = "", None
+    finally:
+        if check is None:
+            await _record_worker_metric(
+                "llm",
+                "chat",
+                outcome=llm_outcome,
+                duration_ms=(time.monotonic() - llm_started) * 1000,
+                error_type=llm_error,
+                **metric_kwargs,
+            )
     answer_ok = isinstance(response, str) and bool(response.strip())
     logger.info(
         "response_worker.finished queue=%s unique_id=%s wait_s=%.3f execution_s=%.3f",
@@ -512,9 +607,11 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
             "response_worker.cancelled queue=%s unique_id=%s stage=before_publish",
             queue.name, unique_id,
         )
+        await record_pet("cancelled", "Cancelled")
         await _settle_cancelled(queue, raw, unique_id, source)
         return
 
+    final_text = response if isinstance(response, str) else ""
     pet_audio = None
     if task.get("source") == "godot":
         response_key_prefix = PET_RESPONSE_KEY_PREFIX
@@ -540,9 +637,24 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
                 "response_worker.cancelled queue=%s unique_id=%s stage=publish_rejected",
                 queue.name, unique_id,
             )
+            await record_pet("cancelled", "Cancelled")
             await _settle_cancelled(queue, raw, unique_id, source)
             return
     if pet_source:
+        if answer_ok:
+            await publish_request_event(
+                queue.redis, unique_id, "text_delta",
+                text=final_text, index=0, final=True,
+            )
+            await publish_request_event(
+                queue.redis, unique_id, "text_final", text=final_text,
+            )
+        else:
+            await publish_request_event(
+                queue.redis, unique_id, "error",
+                code="empty_response",
+                message="The reply could not be generated.",
+            )
         await _record_stage(
             queue.redis,
             unique_id,
@@ -553,6 +665,10 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         )
         if pet_audio is not None:
             await _record_stage(queue.redis, unique_id, tts_status="tts_queued", create=False)
+        await record_pet(
+            "success" if answer_ok else "failure",
+            None if answer_ok else "EmptyResponse",
+        )
 
 
 async def process_response_queue(queue_name, response_key_prefix, bot):
@@ -705,6 +821,8 @@ async def _serve_pet_tts(queue, raw):
         await queue.settle(raw)
         return
     status = "failed"
+    tts_started = time.monotonic()
+    tts_error = None
     if response.strip() and time.time() < expires_at:
         if await _cancel_requested(queue.redis, unique_id):
             logger.info("response_worker.pet_tts_cancelled unique_id=%s stage=before_synthesis", unique_id)
@@ -720,6 +838,7 @@ async def _serve_pet_tts(queue, raw):
             status = str(path)
         except Exception as e:
             metadata = failure_metadata(e, provider=TTS_PROVIDER, voice=TTS_VOICE)
+            tts_error = metadata["error_type"]
             logger.error(
                 "response_worker.pet_tts_failed unique_id=%s provider=%s voice=%s error=%s message=%s",
                 unique_id,
@@ -759,11 +878,32 @@ async def _serve_pet_tts(queue, raw):
         await _settle_cancelled(queue, raw, unique_id, None, tts=True)
         return
     if published:
+        if status == "failed":
+            await publish_request_event(
+                queue.redis, unique_id, "error",
+                code="tts_failed",
+                message="Speech synthesis failed",
+            )
+        else:
+            await publish_request_event(
+                queue.redis, unique_id, "tts_ready",
+                status="tts_ready",
+                url=f"/api/tts/{unique_id}",
+                provider=TTS_PROVIDER,
+            )
         await _record_stage(
             queue.redis,
             unique_id,
             tts_status="tts_failed" if status == "failed" else "tts_ready",
             create=False,
+        )
+        await _record_worker_metric(
+            "pet",
+            "tts",
+            outcome="failure" if status == "failed" else "success",
+            duration_ms=(time.monotonic() - tts_started) * 1000,
+            source="godot",
+            error_type=tts_error,
         )
     if published and status != "failed":
         logger.info("response_worker.pet_tts_ready unique_id=%s", unique_id)

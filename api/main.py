@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, field_validator, model_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
@@ -142,6 +142,8 @@ REQUEST_CANCEL_KEY_PREFIX = _KEY_PREFIXES["request_cancel"]
 REQUEST_HISTORY_KEY_PREFIX = _KEY_PREFIXES["request_history"]
 REQUEST_HISTORY_INDEX_KEY = f"{_KEY_PREFIXES['request_history_index']}:recent"
 REQUEST_CALLER_KEY_PREFIX = _KEY_PREFIXES["request_caller"]
+REQUEST_EVENT_KEY_PREFIX = _KEY_PREFIXES["request_event"]
+REQUEST_EVENT_SEQ_KEY_PREFIX = _KEY_PREFIXES["request_event_seq"]
 CLIENT_RATE_KEY_PREFIX = _KEY_PREFIXES["client_rate"]
 WORKER_READY_KEY_PREFIX = _KEY_PREFIXES["worker_ready"]
 _SUBMISSION_TTL_S = _LIMITS["submission_ttl_s"]
@@ -165,6 +167,24 @@ _REQUEST_HISTORY_MAX = _env_positive_int(
     "REQUEST_HISTORY_MAX", _LIMITS["request_history_max"]
 )
 _REQUEST_HISTORY_LIST_LIMIT_MAX = _LIMITS["request_history_list_limit_max"]
+_STREAMING_CONFIG = (CONTRACT.get("api") or {}).get("streaming") or {}
+_REQUEST_EVENT_MAX = _env_positive_int(
+    "REQUEST_EVENT_MAX", _LIMITS["request_event_max"]
+)
+_REQUEST_EVENT_TTL_S = _env_positive_int(
+    "REQUEST_EVENT_TTL_S", _LIMITS["request_event_ttl_s"]
+)
+_STREAM_HEARTBEAT_S = float(
+    os.getenv("STREAM_HEARTBEAT_S", str(_LIMITS["stream_heartbeat_s"]))
+)
+_STREAM_MAX_WAIT_S = float(
+    os.getenv("STREAM_MAX_WAIT_S", str(_LIMITS["stream_max_wait_s"]))
+)
+_STREAM_POLL_S = float(os.getenv("STREAM_POLL_S", "0.25"))
+_STREAM_EVENTS = tuple(
+    _STREAMING_CONFIG.get("events")
+    or ["stage", "text_delta", "text_final", "tts_ready", "error"]
+)
 _CLIENT_RATE_LIMIT_PER_MINUTE = _env_positive_int(
     "CLIENT_RATE_LIMIT_PER_MINUTE",
     _LIMITS["client_rate_limit_per_minute"],
@@ -569,7 +589,7 @@ class CapabilitiesResponse(BaseModel):
     clients: dict[str, object] = Field(default_factory=dict)
     request_cancel: bool = True
     unified_stages: bool = True
-    streaming: bool = False
+    streaming: bool = True
     tts_on_demand: bool = True
     request_history: bool = True
     admission_feedback: bool = True
@@ -1807,6 +1827,215 @@ def _list_request_history_sync(limit: int) -> list[dict]:
     return entries
 
 
+def _append_request_event_sync(request_id: str, event_type: str, **fields) -> dict | None:
+    """Append one bounded SSE event to the request event log."""
+    if (
+        not _IDEMPOTENCY_KEY.fullmatch(request_id)
+        or event_type not in ("stage", "text_delta", "text_final", "tts_ready", "error")
+    ):
+        return None
+    list_key = f"{REQUEST_EVENT_KEY_PREFIX}:{request_id}"
+    seq_key = f"{REQUEST_EVENT_SEQ_KEY_PREFIX}:{request_id}"
+    try:
+        seq = redis_client.incr(seq_key)
+        event = {
+            "id": int(seq),
+            "type": event_type,
+            "request_id": request_id,
+            "timestamp": time.time(),
+            **fields,
+        }
+        redis_client.rpush(list_key, json.dumps(event))
+        redis_client.ltrim(list_key, -_REQUEST_EVENT_MAX, -1)
+        redis_client.expire(list_key, _REQUEST_EVENT_TTL_S)
+        redis_client.expire(seq_key, _REQUEST_EVENT_TTL_S)
+        return event
+    except Exception as exc:
+        logger.warning(
+            "request_events.write_failed request_id=%s type=%s error=%s",
+            request_id,
+            event_type,
+            type(exc).__name__,
+        )
+        return None
+
+
+def _read_request_events_sync(request_id: str) -> list[dict]:
+    list_key = f"{REQUEST_EVENT_KEY_PREFIX}:{request_id}"
+    raw_items = redis_client.lrange(list_key, 0, -1) or []
+    events = []
+    for raw in raw_items:
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "replace")
+        try:
+            event = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        seq = event.get("id")
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+            continue
+        if not isinstance(event.get("type"), str):
+            continue
+        events.append(event)
+    events.sort(key=lambda item: item["id"])
+    return events
+
+
+def _sse_payload(event: dict) -> str:
+    event_id = event.get("id")
+    lines = []
+    if isinstance(event_id, int) and event_id > 0:
+        lines.append(f"id: {event_id}")
+    event_type = event.get("type") or "error"
+    lines.append(f"event: {event_type}")
+    lines.append("data: " + json.dumps(event, separators=(",", ":")))
+    return "\n".join(lines) + "\n\n"
+
+
+def _stage_event_from_state(state: dict) -> dict:
+    event = {"type": "stage", "request_id": state.get("request_id")}
+    for key in (
+        "stage", "source", "client", "caller", "queue", "queue_position",
+        "queue_depth", "queued_at", "started_at", "updated_at", "finished_at",
+        "elapsed_seconds", "cancelled", "cancel_reason", "error",
+        "tts_status", "tts_stage", "tts_updated_at",
+    ):
+        if key in state and state[key] is not None:
+            event[key] = state[key]
+    return event
+
+
+async def _sse_event_stream(request_id: str, request: Request, cursor: int):
+    """Stream bounded request events until terminal completion or timeout."""
+    last_id = max(0, int(cursor))
+    started = time.monotonic()
+    last_output = started
+    emitted_stage = None
+    emitted_tts_ready = False
+    emitted_error = False
+    initialized = False
+    try:
+        while True:
+            if await request.is_disconnected():
+                return
+            try:
+                events = await asyncio.to_thread(_read_request_events_sync, request_id)
+            except redis.exceptions.RedisError as exc:
+                yield _sse_payload({
+                    "type": "error",
+                    "request_id": request_id,
+                    "code": "storage_unavailable",
+                    "message": "Request events unavailable",
+                    "error_type": type(exc).__name__,
+                })
+                return
+            if not initialized:
+                for event in events:
+                    if event["id"] > last_id:
+                        break
+                    event_type = event.get("type")
+                    if event_type == "stage":
+                        emitted_stage = event.get("stage")
+                    elif event_type == "tts_ready":
+                        emitted_tts_ready = True
+                    elif event_type == "error":
+                        emitted_error = True
+                initialized = True
+            for event in events:
+                if event["id"] <= last_id:
+                    continue
+                yield _sse_payload(event)
+                last_id = event["id"]
+                last_output = time.monotonic()
+                event_type = event.get("type")
+                if event_type == "stage":
+                    emitted_stage = event.get("stage")
+                elif event_type == "tts_ready":
+                    emitted_tts_ready = True
+                elif event_type == "error":
+                    emitted_error = True
+
+            try:
+                state = await asyncio.to_thread(_read_request_state, request_id)
+            except redis.exceptions.RedisError as exc:
+                yield _sse_payload({
+                    "type": "error",
+                    "request_id": request_id,
+                    "code": "storage_unavailable",
+                    "message": "Request state unavailable",
+                    "error_type": type(exc).__name__,
+                })
+                return
+            if state is None:
+                yield _sse_payload({
+                    "type": "error",
+                    "request_id": request_id,
+                    "code": "request_expired",
+                    "message": "Request expired or unknown",
+                })
+                return
+
+            stage = state.get("stage")
+            tts_status = state.get("tts_status")
+            if stage and stage != emitted_stage:
+                snapshot = _stage_event_from_state(state)
+                yield _sse_payload(snapshot)
+                emitted_stage = stage
+                last_output = time.monotonic()
+
+            if tts_status == "tts_ready" and not emitted_tts_ready:
+                yield _sse_payload({
+                    "type": "tts_ready",
+                    "request_id": request_id,
+                    "status": "tts_ready",
+                    "url": f"/api/tts/{request_id}",
+                })
+                emitted_tts_ready = True
+                last_output = time.monotonic()
+
+            if stage in ("ready", "failed", "cancelled"):
+                if stage in ("failed", "cancelled") and not emitted_error:
+                    code = state.get("error") or (
+                        "cancelled" if stage == "cancelled" else "request_failed"
+                    )
+                    message = (
+                        "Request cancelled"
+                        if stage == "cancelled"
+                        else "Request failed"
+                    )
+                    yield _sse_payload({
+                        "type": "error",
+                        "request_id": request_id,
+                        "code": code,
+                        "message": message,
+                    })
+                    emitted_error = True
+                    last_output = time.monotonic()
+                # A ready desktop reply may still be synthesizing speech; keep
+                # the stream open for its bounded tts_ready/tts_failed outcome.
+                if not (stage == "ready" and tts_status in ("tts_queued", "tts_generating")):
+                    return
+
+            elapsed = time.monotonic() - started
+            if elapsed >= _STREAM_MAX_WAIT_S:
+                yield _sse_payload({
+                    "type": "error",
+                    "request_id": request_id,
+                    "code": "stream_timeout",
+                    "message": "Timed out waiting for request events",
+                })
+                return
+            now = time.monotonic()
+            if now - last_output >= max(0.001, _STREAM_HEARTBEAT_S):
+                yield ": heartbeat\n\n"
+                last_output = now
+            await asyncio.sleep(max(0.001, min(_STREAM_POLL_S, _STREAM_MAX_WAIT_S)))
+    except asyncio.CancelledError:
+        raise
+
+
 @app.post(
     "/api/process_query",
     tags=["queries"],
@@ -1941,6 +2170,19 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
             caller=caller_label,
             queue=queue,
             queued_at=queued,
+        )
+        await asyncio.to_thread(
+            _append_request_event_sync,
+            unique_id,
+            "stage",
+            stage="queued",
+            source=task["source"],
+            client=task["source"],
+            caller=caller_label,
+            queue=queue,
+            queued_at=queued,
+            updated_at=queued,
+            cancelled=False,
         )
     return {"unique_id": unique_id}
 
@@ -2172,6 +2414,7 @@ def _ttl_values() -> dict:
         "pet_tts_ttl_s": _PET_TTS_TTL_S,
         "pet_tts_retry_cooldown_s": _PET_TTS_RETRY_COOLDOWN_S,
         "request_history_ttl_s": _REQUEST_HISTORY_TTL_S,
+        "request_event_ttl_s": _REQUEST_EVENT_TTL_S,
     }
 
 
@@ -2251,6 +2494,7 @@ def _purge_payload() -> dict:
             "pet_result", "pet_response", "response", "request_stage", "pet_stage",
             "request_cancel", "pet_tts", "pet_tts_requested", "pet_tts_error",
             "request_history", "request_caller", "queues", "inflight", "pet_wav",
+            "request_event", "request_event_seq",
         ],
     }
 
@@ -2264,7 +2508,7 @@ def _capabilities_values() -> tuple[dict, dict]:
         "queue_position": True,
         "tts_states": True,
         "tts_on_demand": True,
-        "streaming": False,
+        "streaming": True,
         "request_history": True,
         "request_purge": True,
         "admission_feedback": True,
@@ -2290,6 +2534,10 @@ def _capabilities_values() -> tuple[dict, dict]:
         "request_history_ttl_s": _REQUEST_HISTORY_TTL_S,
         "request_history_max": _REQUEST_HISTORY_MAX,
         "request_history_list_limit_max": _REQUEST_HISTORY_LIST_LIMIT_MAX,
+        "request_event_max": _REQUEST_EVENT_MAX,
+        "request_event_ttl_s": _REQUEST_EVENT_TTL_S,
+        "stream_heartbeat_s": _STREAM_HEARTBEAT_S,
+        "stream_max_wait_s": _STREAM_MAX_WAIT_S,
         "client_rate_limit_per_minute": _CLIENT_RATE_LIMIT_PER_MINUTE,
         "client_rate_window_s": _CLIENT_RATE_WINDOW_S,
         "client_queue_limit": _CLIENT_QUEUE_LIMIT,
@@ -2317,6 +2565,17 @@ def _capabilities_payload() -> dict:
         "rate_limits": _rate_limits_payload(),
         "history": _history_payload(),
         "purge": _purge_payload(),
+        "stream": {
+            "enabled": bool(caps.get("streaming", True)),
+            "transport": "sse" if caps.get("streaming", True) else None,
+            "endpoint": "/api/requests/{request_id}/events",
+            "aliases": ["/api/v1/requests/{request_id}/events"],
+            "events": list(_STREAM_EVENTS),
+            "heartbeat_s": _STREAM_HEARTBEAT_S,
+            "max_wait_s": _STREAM_MAX_WAIT_S,
+            "reconnect": {"last_event_id": True, "since_query": True},
+            "content_type": "text/event-stream",
+        },
         "ttls": _ttl_values(),
         "error_codes": dict(_ADMISSION_ERROR_CODES),
         "clients": {
@@ -2326,7 +2585,7 @@ def _capabilities_payload() -> dict:
         },
         "request_cancel": bool(caps.get("request_cancel", True)),
         "unified_stages": bool(caps.get("unified_stages", True)),
-        "streaming": bool(caps.get("streaming", False)),
+        "streaming": bool(caps.get("streaming", True)),
         "tts_on_demand": bool(caps.get("tts_on_demand", True)),
         "request_history": bool(caps.get("request_history", True)),
         "admission_feedback": bool(caps.get("admission_feedback", True)),
@@ -2473,6 +2732,73 @@ async def unified_request_status(
     return state
 
 
+@app.get(
+    "/api/requests/{request_id}/events",
+    tags=["requests"],
+    summary="Stream request stage, text, TTS, and error events (SSE)",
+    responses={
+        200: {
+            "description": "Server-sent event stream.",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+        },
+        **error_responses(401, 403, 404, 422, 503),
+    },
+)
+@app.get(
+    "/api/v1/requests/{request_id}/events",
+    tags=["requests"],
+    summary="Stream request events (v1 alias, SSE)",
+    include_in_schema=False,
+)
+async def request_events(
+    request: Request,
+    request_id: str = PathParam(
+        ...,
+        pattern=_ID_PATTERN,
+        description="Request identifier returned by POST /api/process_query.",
+    ),
+    since: int = Query(
+        default=0,
+        ge=0,
+        description="Return events with an ID greater than this cursor.",
+    ),
+    _: bool = Depends(require_pet_access),
+):
+    """Stream ``stage``, ``text_delta``, ``text_final``, ``tts_ready``/``error``.
+
+    Reconnect with ``Last-Event-ID`` or ``?since=``. The stream ends at a
+    terminal reply/failure/cancellation (after pending TTS completes), emits
+    heartbeat comments while waiting, and is bounded by ``STREAM_MAX_WAIT_S``.
+    """
+    if not _IDEMPOTENCY_KEY.fullmatch(request_id):
+        raise HTTPException(status_code=422, detail="Invalid request ID")
+    header_cursor = request.headers.get("last-event-id")
+    cursor = max(0, int(since))
+    if header_cursor is not None and header_cursor.strip():
+        try:
+            parsed = int(header_cursor.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid Last-Event-ID") from exc
+        if parsed < 0:
+            raise HTTPException(status_code=422, detail="Invalid Last-Event-ID")
+        cursor = max(cursor, parsed)
+    try:
+        state = await asyncio.to_thread(_read_request_state, request_id)
+    except redis.exceptions.RedisError as exc:
+        raise HTTPException(status_code=503, detail="Response store unavailable") from exc
+    if state is None:
+        raise HTTPException(status_code=404, detail="Request expired or unknown")
+    return StreamingResponse(
+        _sse_event_stream(request_id, request, cursor),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 async def _cancel_request_impl(
     request_id: str, *, purge_terminal: bool = False
 ) -> CancelRequestResponse | PurgeRequestResponse:
@@ -2549,6 +2875,31 @@ async def _cancel_request_impl(
     await _update_request_history_cancel(request_id, now)
     removed_queues = [item for item in removed_queues_text.split(",") if item]
     removed_inflight = [item for item in removed_inflight_text.split(",") if item]
+    try:
+        state = await asyncio.to_thread(_read_request_state, request_id)
+    except redis.exceptions.RedisError:
+        state = None
+    cancel_fields = {
+        "stage": "cancelled",
+        "cancelled": True,
+        "cancel_reason": "user_cancelled",
+        "finished_at": now,
+        "error": None,
+    }
+    if state is not None:
+        for key in ("source", "client", "queue", "queued_at", "started_at", "tts_status"):
+            if state.get(key) is not None:
+                cancel_fields[key] = state[key]
+    await asyncio.to_thread(
+        _append_request_event_sync,
+        request_id,
+        "error",
+        code="cancelled",
+        message="Request cancelled",
+    )
+    await asyncio.to_thread(
+        _append_request_event_sync, request_id, "stage", **cancel_fields
+    )
     return {
         "request_id": request_id,
         "status": "accepted",
@@ -3066,6 +3417,16 @@ async def _purge_request_impl(request_id: str) -> PurgeRequestResponse:
     removed_files = await asyncio.to_thread(
         _delete_pet_audio_files, request_id, pet_tts_value
     )
+    try:
+        await asyncio.to_thread(
+            redis_client.delete,
+            f"{REQUEST_EVENT_KEY_PREFIX}:{request_id}",
+            f"{REQUEST_EVENT_SEQ_KEY_PREFIX}:{request_id}",
+        )
+    except redis.exceptions.RedisError:
+        logger.warning(
+            "request_purge.event_cleanup_failed request_id=%s", request_id
+        )
     return PurgeRequestResponse(
         request_id=request_id,
         status="purged",

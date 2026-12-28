@@ -65,11 +65,14 @@ class _FakeRedis:
 
     def __init__(self):
         self._data = {}
+        self._ttls = {}
 
     def set(self, name, value, ex=None, nx=False, **_kwargs):
         if nx and name in self._data:
             return None
         self._data[name] = value
+        if ex is not None:
+            self._ttls[name] = ex
         return True
 
     def get(self, name):
@@ -84,13 +87,19 @@ class _FakeRedis:
     def delete(self, *names):
         for name in names:
             self._data.pop(name, None)
+            self._ttls.pop(name, None)
         return len(names)
 
     def ttl(self, name):
-        return -1 if name in self._data else -2
+        if name not in self._data:
+            return -2
+        return self._ttls.get(name, -1)
 
     def expire(self, name, seconds):
-        return name in self._data
+        if name not in self._data:
+            return False
+        self._ttls[name] = seconds
+        return True
 
     def incr(self, name, amount=1):
         value = int(self._data.get(name, 0)) + amount
@@ -211,6 +220,15 @@ def _isolate_server_config(tmp_path, monkeypatch):
     server_config.clear_cache()
     yield
     server_config.clear_cache()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_metrics_db(tmp_path_factory, monkeypatch):
+    """Keep background metric hooks out of the checkout and test tmp_path."""
+    from bot import metrics
+
+    path = tmp_path_factory.mktemp("metrics") / "metrics.db"
+    monkeypatch.setattr(metrics, "METRICS_DB", path)
 
 
 @pytest.fixture(autouse=True)
