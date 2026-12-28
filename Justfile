@@ -47,6 +47,10 @@ export_path := "dist/dorf.x86_64"
     just ready
     just status
 
+# Alias for `just up`.
+@start *args:
+    just up "$@"
+
 # Stop everything, including the redis and whisper containers.
 # Use `just down --apps-only` to keep Redis and Whisper running.
 @down *args:
@@ -61,6 +65,7 @@ export_path := "dist/dorf.x86_64"
 # pass --apps-only to restart only the app processes.
 @restart *args:
     (cd client && poetry run python -m scripts.manage_stack restart "$@")
+    just ready
     just status
 
 # Component status (redis, whisper, model, bot, worker, api).

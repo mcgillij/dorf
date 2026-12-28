@@ -101,6 +101,14 @@ bot-watch:
 @up *args:
     poetry run python -m scripts.manage_stack start "$@"
 
+# Alias for `just up`.
+@start *args:
+    just up "$@"
+
+# Wait for the API's Redis check and configured Whisper endpoint.
+@ready timeout="30":
+    poetry run python -m scripts.check_stack --ready {{quote(timeout)}}
+
 # Stop the background stack and its Compose containers. Keep the Redis volume.
 # Use `just stop --apps-only` to leave Redis/Whisper containers running.
 @stop *args:
@@ -114,6 +122,7 @@ bot-watch:
 # Redis and Whisper containers running.
 @restart *args:
     poetry run python -m scripts.manage_stack restart "$@"
+    just ready
 
 # Show stack workflow and health/status. Optional selectors as for `up`.
 @status *args:
