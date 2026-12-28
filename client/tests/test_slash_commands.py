@@ -89,6 +89,17 @@ def _all_hybrid_classes():
     ]
 
 
+def test_hybrid_command_count_stays_under_discord_tree_limit():
+    import re
+    from pathlib import Path
+
+    bot_dir = Path(__file__).resolve().parents[1] / "bot"
+    total = 0
+    for path in bot_dir.glob("*.py"):
+        total += len(re.findall(r"@commands\.hybrid_command", path.read_text(encoding="utf-8")))
+    assert total <= 100, f"too many hybrid commands ({total}) for Discord's 100 command tree limit"
+
+
 def test_hybrid_commands_preserve_prefix_names_aliases_and_app_metadata():
     assert isinstance(misc.MiscCog.about, commands.HybridCommand)
     assert misc.MiscCog.about.aliases == ["version"]

@@ -26,10 +26,9 @@ class ServicesCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @commands.hybrid_command(
+    @commands.command(
         name="services",
         aliases=["svc", "containers", "docker"],
-        description="Owner: ask about service and container status.",
     )
     @commands.cooldown(3, 30.0, commands.BucketType.user)
     @owner_only()

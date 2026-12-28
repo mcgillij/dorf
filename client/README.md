@@ -36,7 +36,7 @@ backed by local caches/stores without extra network calls.
 
 Hybrid commands include utility/admin/status commands (`help`, `ping`,
 `about`/`version`, `uptime`, `health`/`status`, `check_bots`, `voices`,
-`summarize`, `errors`, `dbstatus`, `services`, `translate`, `roll`/`r`),
+`summarize`, `errors`, `roll`/`r`),
 per-server config and retention (`config`, `ignore_channel`,
 `ignore_category`, `unignore`, `ignored`, `privacy`/`tracking`, `retention`,
 `sweep`), preferences/language/memory (`timezone`, `units`, `language`/`lang`,
@@ -56,21 +56,25 @@ and wars (`factioninfo`, `factionleaderboard`, `warstatus`, `startwar`,
 `endwar`, `cancelwar`, `extendwar`, `joinfaction`, `leavefaction`,
 `optoutfaction`, `myfaction`, `faction_assign`, `factionscore`,
 `war_history`), adventure actions (`adventure`/`adv`, `adventure_status`,
-`adventure_cancel`, `adventure_stats`), scheduled tasks/topics/schedules
+`adventure_cancel`, `adventure_stats`), and voice controls
+(`voice`/`voiceops`).
+
+Discord limits a bot's application command tree to 100 commands globally. The
+hybrid set stays below that limit; the scheduled-task/news/weather commands
 (`add_task`, `remove_task`, `list_tasks`, `edit_task`, `pause_task`,
 `resume_task`, `run_task`, `add_topic`, `list_topics`, `remove_topic`,
 `clear_topics`, `news`, `update_location`, `get_weather`, `qa_add_task`,
-`qa_remove_task`, `qa_list_tasks`, `insult`/`burn`) and voice controls
-(`voice`/`voiceops`).
+`qa_remove_task`, `qa_list_tasks`), `services`, `dbstatus`, and the
+translation commands (`to_english`/`to_marathi`) remain prefix-only.
 
-Intentionally prefix-only during this transition: the free-form chat entry
-points `!derf`/`#nic`; `deadletters` and `data` admin commands (variadic
-arguments plus confirmation/attachment flows); interactive image-generation
-commands (`generate`/`spack`/`dnd`/`spork`, `img`, `photo`, `draw`) because of
+Other intentionally prefix-only commands: the free-form chat entry points
+`!derf`/`#nic`; `deadletters` and `data` admin commands (variadic arguments
+plus confirmation/attachment flows); interactive image-generation commands
+(`generate`/`spack`/`dnd`/`spork`, `img`, `photo`, `draw`) because of
 reaction/button retry flows and DM/guild permission semantics; and `search`
 (background queue-based result delivery). These keep their existing prefix
 commands and aliases. Further commands can be ported incrementally with
-`@commands.hybrid_command`.
+`@commands.hybrid_command`, keeping the total tree under 100.
 
 ## Discord data and schedules
 

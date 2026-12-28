@@ -5,7 +5,6 @@ from typing import Dict, List, Tuple
 from urllib.parse import quote_plus
 
 import discord
-from discord import app_commands
 from discord.ext import commands
 
 from bot import preferences as preference_store
@@ -141,9 +140,8 @@ class NewsAgent(ScheduledTaskCog):
         else:
             return f"No updates found for task '{task_name}'."
 
-    @commands.hybrid_command(
+    @commands.command(
         name="add_task",
-        description="Schedule news or weather with an interval in minutes.",
     )
     async def add_task_command(self, ctx, task_name: str, interval: int):
         """Schedule news or weather with an interval in minutes.
@@ -156,9 +154,8 @@ class NewsAgent(ScheduledTaskCog):
             return
         await self.schedule(ctx, task_name, interval)
 
-    @commands.hybrid_command(
+    @commands.command(
         name="remove_task",
-        description="Remove a scheduled task by ID.",
     )
     async def remove_task_command(self, ctx, task_id: int):
         """Remove a scheduled task by ID.
@@ -167,9 +164,8 @@ class NewsAgent(ScheduledTaskCog):
         """
         await self.remove_schedule(ctx, task_id)
 
-    @commands.hybrid_command(
+    @commands.command(
         name="list_tasks",
-        description="List your scheduled tasks with status, next run, and target.",
     )
     async def list_tasks_command(self, ctx):
         """List your scheduled tasks with status, next run, and target.
@@ -178,11 +174,9 @@ class NewsAgent(ScheduledTaskCog):
         """
         await self.show_schedules(ctx)
 
-    @commands.hybrid_command(
+    @commands.command(
         name="add_topic",
-        description="Add a topic and optional source to your news preferences.",
     )
-    @app_commands.describe(topic="news topic", source="optional source domain")
     async def add_topic(self, ctx, topic: str, source: str = ""):
         """Add a topic and optional source to your news preferences.
 
@@ -237,9 +231,8 @@ class NewsAgent(ScheduledTaskCog):
             f"Added topic '{topic}' with source '{source or 'any'}' to your preferences."
         )
 
-    @commands.hybrid_command(
+    @commands.command(
         name="list_topics",
-        description="List your news topics and their sources, numbered for removal.",
     )
     async def list_topics(self, ctx):
         """List your news topics and their sources, numbered for removal.
@@ -265,11 +258,9 @@ class NewsAgent(ScheduledTaskCog):
         for chunk in split_message(response):
             await ctx.send(chunk)
 
-    @commands.hybrid_command(
+    @commands.command(
         name="remove_topic",
-        description="Remove one of your news topics by name, name+source, or list number.",
     )
-    @app_commands.describe(topic="topic name or list number", source="optional source domain")
     async def remove_topic(self, ctx, topic: str = "", source: str = ""):
         """Remove one of your news topics by name, name+source, or list number.
 
@@ -359,11 +350,9 @@ class NewsAgent(ScheduledTaskCog):
             f"Removed topic '{matched_topic}' (source: {matched_source or 'any'})."
         )
 
-    @commands.hybrid_command(
+    @commands.command(
         name="clear_topics",
-        description="Remove all of your news topics.",
     )
-    @app_commands.describe(confirmation="type confirm to clear all topics")
     async def clear_topics(self, ctx, confirmation: str = ""):
         """Remove all of your news topics.
 
@@ -388,9 +377,8 @@ class NewsAgent(ScheduledTaskCog):
         else:
             await ctx.send("You have no topics in your preferences.")
 
-    @commands.hybrid_command(
+    @commands.command(
         name="news",
-        description="Search for news articles based on your preferences.",
     )
     async def news(self, ctx):
         """Search for news articles based on your preferences."""
@@ -415,9 +403,8 @@ class NewsAgent(ScheduledTaskCog):
         for chunk in split_message(response):
             await ctx.send(chunk)
 
-    @commands.hybrid_command(
+    @commands.command(
         name="update_location",
-        description="Update your saved weather location and country.",
     )
     async def update_location(self, ctx, location: str, country: str):
         """Update the user's location. format: <location>:str <country>:str"""
@@ -457,9 +444,8 @@ class NewsAgent(ScheduledTaskCog):
             f"Your location has been updated to '{location}', and country={country}."
         )
 
-    @commands.hybrid_command(
+    @commands.command(
         name="get_weather",
-        description="Fetch the weather based on your saved location.",
     )
     async def get_weather(self, ctx):
         """Fetch the weather based on the user's location."""
@@ -545,20 +531,17 @@ class NewsAgent(ScheduledTaskCog):
             choices.append((label, str(topic)))
         return choices
 
-    @remove_task_command.autocomplete("task_id")
     async def news_task_id_autocomplete(self, interaction, current):
         await respond_autocomplete(
             interaction,
             filter_int_choices(self._task_id_choices(interaction), current),
         )
 
-    @remove_topic.autocomplete("topic")
     async def remove_topic_autocomplete(self, interaction, current):
         await respond_autocomplete(
             interaction, filter_choices(self._topic_choices(interaction), current)
         )
 
-    @clear_topics.autocomplete("confirmation")
     async def clear_topics_autocomplete(self, interaction, current):
         await respond_autocomplete(
             interaction, filter_choices([("confirm", "confirm")], current)

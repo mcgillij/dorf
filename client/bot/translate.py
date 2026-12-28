@@ -1,6 +1,5 @@
 import logging
 
-from discord import app_commands
 from discord.ext import commands
 from bot.lms import translate_to_indian, translate_to_english
 from bot.slash import maybe_defer
@@ -12,9 +11,8 @@ class Translate(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @commands.hybrid_command(
+    @commands.command(
         name="to_english",
-        description="Translate Marathi text to English.",
         aliases=[
             "translate_to_english",
             "translate_indian",
@@ -24,7 +22,6 @@ class Translate(commands.Cog):
             "from_marathi",
         ],
     )
-    @app_commands.describe(text="text to translate")
     async def translate_to_english(self, ctx, *, text: str):
         """Translate Marathi text to English (alias: translate_indian, tr)."""
         await maybe_defer(ctx)
@@ -39,9 +36,8 @@ class Translate(commands.Cog):
         # send the message back to the channel
         await ctx.send(f"{translated_text}")
 
-    @commands.hybrid_command(
+    @commands.command(
         name="to_marathi",
-        description="Translate English text to Marathi.",
         aliases=[
             "translate_to_marathi",
             "translate_english",
@@ -51,7 +47,6 @@ class Translate(commands.Cog):
             "to_indian",
         ],
     )
-    @app_commands.describe(text="text to translate")
     async def translate_to_indian(self, ctx, *, text: str):
         """Translate English text to Marathi (alias: translate_english, tra)."""
         await maybe_defer(ctx)

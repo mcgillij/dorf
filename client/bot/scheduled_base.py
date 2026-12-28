@@ -6,7 +6,6 @@ import sqlite3
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 
-from discord import app_commands
 from discord.ext import commands, tasks
 
 from bot import config, server_config
@@ -370,14 +369,8 @@ class ScheduledTaskCog(GuildCog):
             return []
         return [(f"#{task_id} — {name}", task_id) for task_id, name in rows]
 
-    @commands.hybrid_command(
+    @commands.command(
         name="edit_task",
-        description="Edit a scheduled task's interval or delivery target.",
-    )
-    @app_commands.describe(
-        task_id="scheduled task ID",
-        field="interval or target",
-        value="minutes, channel mention/ID, here, or none",
     )
     async def edit_task(self, ctx, task_id: int, field: str, value: str = ""):
         """Edit a scheduled task's interval or delivery target.
@@ -447,9 +440,8 @@ class ScheduledTaskCog(GuildCog):
         await ctx.send("Usage: `edit_task <task_id> interval <minutes>` or "
                        "`edit_task <task_id> target <#channel|channel-id|here|none>`.")
 
-    @commands.hybrid_command(
+    @commands.command(
         name="pause_task",
-        description="Pause a scheduled task until resumed.",
     )
     async def pause_task(self, ctx, task_id: int):
         """Pause a scheduled task so it stops running until resumed.
@@ -476,9 +468,8 @@ class ScheduledTaskCog(GuildCog):
         await self._cancel_runner(task_id)
         await ctx.send(f"Task with ID {task_id} has been paused.")
 
-    @commands.hybrid_command(
+    @commands.command(
         name="resume_task",
-        description="Resume a paused scheduled task.",
     )
     async def resume_task(self, ctx, task_id: int):
         """Resume a paused scheduled task.
@@ -517,9 +508,8 @@ class ScheduledTaskCog(GuildCog):
         self._reconcile_tasks()
         await ctx.send(f"Task with ID {task_id} has been resumed.")
 
-    @commands.hybrid_command(
+    @commands.command(
         name="run_task",
-        description="Run a scheduled task immediately without changing its next run.",
     )
     async def run_task(self, ctx, task_id: int):
         """Run a scheduled task immediately without changing its next run.
@@ -545,17 +535,12 @@ class ScheduledTaskCog(GuildCog):
             f"Task with ID {task_id} ran now (delivery: {status_text or 'unknown'})."
         )
 
-    @edit_task.autocomplete("task_id")
-    @pause_task.autocomplete("task_id")
-    @resume_task.autocomplete("task_id")
-    @run_task.autocomplete("task_id")
     async def task_id_autocomplete(self, interaction, current):
         await respond_autocomplete(
             interaction,
             filter_int_choices(self._task_id_choices(interaction), current),
         )
 
-    @edit_task.autocomplete("field")
     async def edit_task_field_autocomplete(self, interaction, current):
         await respond_autocomplete(
             interaction,

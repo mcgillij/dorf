@@ -29,6 +29,9 @@ matplotlib = "^3.11"
 websocket-client = "^1.9.2"
 trafilatura = "^2.2"
 chromadb = "^1.5"
+# transformers/Kokoro runtime requires tokenizers <0.22; keep Poetry/env aligned
+# with the pinned TTS stack so reinstall does not break Kokoro imports.
+tokenizers = ">=0.21.4,<0.22"
 pillow = "^12.3"
 websockets = "^17.1"
 rapidfuzz = "^3.14.6"
