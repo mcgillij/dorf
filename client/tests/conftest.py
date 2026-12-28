@@ -46,6 +46,9 @@ os.environ["CHAT_HISTORY_RETENTION_DAYS"] = "90"
 os.environ["CHAT_HISTORY_SESSION_TTL_HOURS"] = "24"
 os.environ["LLM_TIMEOUT_S"] = "120"
 os.environ["LLM_MAX_CONCURRENCY"] = "2"
+# Keep unit tests on deterministic local stubs even if a developer has a live
+# LM Studio model loaded and MODEL_TOOL_SELECTION is enabled in the shell.
+os.environ.setdefault("MODEL_TOOL_SELECTION", "0")
 
 # Make `import bot...` work when pytest runs from client/ (or anywhere).
 REPO_ROOT = Path(__file__).resolve().parents[1]

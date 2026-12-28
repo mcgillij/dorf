@@ -118,7 +118,11 @@ def detect_language(text: str) -> str:
         return "ru"
     if _ARABIC.search(text):
         return "ar"
-    words = [word.casefold() for word in _LATIN_WORD.findall(text)]
+    # Ignore single-letter tokens: paths/hashes such as ".../a/a/file.png"
+    # otherwise look like common one-letter stopwords in several languages.
+    words = [
+        word.casefold() for word in _LATIN_WORD.findall(text) if len(word) > 1
+    ]
     if not words:
         return ENGLISH_LANGUAGE
     scores = {

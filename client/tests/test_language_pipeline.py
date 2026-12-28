@@ -105,6 +105,9 @@ def test_language_catalog_validation_resolution_and_detection():
 
     assert language.detect_language("Hello, how are you?") == "en"
     assert language.detect_language("नमस्कार, तू कसा आहेस?") == "mr"
+    assert language.detect_language(
+        "Image generated: /tmp/a/a/test/image.png (status: ok, 80 bytes)"
+    ) == "en"
     assert language.detect_language("Это тест") == "ru"
     assert language.detect_language("こんにちは") == "ja"
     assert language.detect_language("Hola, ¿cómo estás?") == "es"
