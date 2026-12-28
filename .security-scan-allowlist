@@ -1,0 +1,5 @@
+# Glob patterns (relative to repo root, or bare basenames) for deliberate
+# non-secret fixtures that match the scanner by mistake. Prefer adding
+# `security-scan: allow` to the specific source line when possible.
+# Example:
+# tests/fixtures/example-token.txt

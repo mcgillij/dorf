@@ -159,6 +159,13 @@ Install the system ROCm PyTorch build and ROCm headers for your GPU. From
 the Poetry environment can import system PyTorch, installs the pinned Kokoro
 dependencies, and runs a synthesis test on the GPU.
 
+`just tts-deps` and `client/poetry.toml`'s `system-site-packages = true` are
+fragile by design: Poetry cannot lock or own the manually installed Kokoro/ROCm
+stack (misaki declares Python < 3.13), so recreating the Poetry environment
+requires re-running `just tts-deps`; `just doctor` reports a warning when the
+optional Kokoro import is missing. See
+[environment.md](../docs/environment.md#tts-and-dependency-notes).
+
 TTS workers warm the active provider on startup and publish readiness to
 Redis. `tts_ready:<provider>` is a JSON heartbeat with a 15-second TTL,
 refreshed every 5 seconds while the worker runs and removed on graceful
@@ -170,6 +177,11 @@ seconds without changing the `pet_tts:<id>` result key. Set
 after `TTS_PROVIDER` fails; each fallback is imported only when needed.
 
 ## Optional ComfyUI assets
+
+See the [environment reference](../docs/environment.md) for every client and
+API variable/default, and [voice-pipeline](../docs/voice-pipeline.md) for the
+current voice/STT/TTS flow. The [upgrade runbook](../docs/upgrade.md) covers
+backups, ordered migrations, queue format changes, and rollback boundaries.
 
 Set `COMFYUI_HOST` to the ComfyUI host and port. Attachment workflows also
 need a writable `COMFY_INPUT_DIR` that points to the server's input folder.
@@ -190,6 +202,9 @@ copy them into `client/` as `war_waifus.json`, `input_spack.json`,
 image from `spack/`.
 
 ## Upgrading the speech workers
+
+For the full backup, migration, upgrade-order, and rollback procedure, see the
+[upgrade runbook](../docs/upgrade.md).
 
 Deploy the Discord bot and `whisper_worker.py` together so they use the same
 room and request timestamps. They read the same `GUILD_ID` and `VOICE_CHANNEL_ID`.

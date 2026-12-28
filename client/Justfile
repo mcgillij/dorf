@@ -71,12 +71,19 @@ bot:
 @api:
     cd ../api && poetry run uvicorn main:app --host 127.0.0.1 --port 8100
 
-# Lint (ruff; same paths as CI)
+# Lint (ruff; same paths as CI, plus shell/version/dependency checks)
 @lint:
-    poetry run ruff check bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py scripts/install_services.py scripts/capture_log.py
+    cd .. && bash scripts/verify.sh client-lint
 
 @lint-fix:
-    poetry run ruff check --fix bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py scripts/install_services.py scripts/capture_log.py
+    poetry run ruff check --fix bot/ whisper_worker.py derfbot.py tests/ scripts/check_stack.py scripts/manage_stack.py scripts/install_services.py scripts/capture_log.py scripts/test_kokoro_tts.py ../api/main.py ../api/contract.py ../api/log_config.py ../api/tests ../scripts ../tests ../android-app/preflight.py ../android-app/tests
+
+# Check dependency pins/shared bounds/lock consistency and root version metadata.
+@deps-check:
+    cd .. && python3 scripts/deps_check.py
+
+@version-check:
+    cd .. && python3 scripts/version.py check
 
 # Run the bot with auto-restart on *.py changes (dev only; never with `up`)
 bot-watch:

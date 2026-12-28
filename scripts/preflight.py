@@ -5,9 +5,10 @@ Subcommands:
              shared secrets (REDIS_PASSWORD and DORF_API_TOKEN) without
              clobbering existing values.
   validate   Check file permissions, required client keys, integer IDs,
-             Redis parity, and DORF_API_TOKEN parity.
+             Redis parity, DORF_API_TOKEN parity, and typed optional values.
   check      Run validate plus local prerequisite checks (Docker Compose,
-             FFmpeg, the Whisper model, and the optional Kokoro import).
+             FFmpeg, the Whisper model, typed configuration summary, and the
+             optional Kokoro import).
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import env_config
 
 REQUIRED_CLIENT_KEYS = (
     "DISCORD_BOT_TOKEN",
@@ -268,6 +271,9 @@ def validate(root: str | os.PathLike[str]) -> list[str]:
                     f"Redis {key} does not match between client/.env and api/.env"
                 )
 
+    for label, values in envs.items():
+        errors.extend(env_config.validate_values(values, label))
+
     if api_env is not None:
         root_env = envs.get(".env", {})
         root_token = root_env.get("DORF_API_TOKEN", "").strip()
@@ -286,6 +292,23 @@ def validate(root: str | os.PathLike[str]) -> list[str]:
             )
 
     return errors
+
+
+def _typed_config_summary(root_path: Path) -> tuple[int, list[str]]:
+    count = 0
+    errors: list[str] = []
+    for label, rel in ENV_FILES:
+        path = root_path / rel
+        if not path.is_file():
+            continue
+        try:
+            values = read_env(path)
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"{label}: cannot read env for config validation: {exc}")
+            continue
+        errors.extend(env_config.validate_values(values, label))
+        count += env_config.count_valid(values)
+    return count, errors
 
 
 def _last_line(text: str) -> str:
@@ -308,6 +331,15 @@ def check(
             results.append(("FAIL", f"Environment: {error}"))
     else:
         results.append(("PASS", "Environment files are valid"))
+    typed_count, typed_errors = _typed_config_summary(root_path)
+    if typed_errors:
+        results.append(
+            ("FAIL", f"Configuration: {len(typed_errors)} typed setting(s) invalid")
+        )
+    else:
+        results.append(
+            ("PASS", f"Configuration: {typed_count} typed setting(s) valid")
+        )
 
     docker = shutil.which("docker")
     if not docker:

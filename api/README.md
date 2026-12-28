@@ -73,7 +73,7 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
 
 ## API contract
 
-Interactive docs live at `/docs` and the OpenAPI schema at `/openapi.json` (title `DORF API`, version `0.1.0`). Every response includes `X-Request-ID`; a valid incoming value is echoed and otherwise the API generates one. Error responses keep the `detail` field and add a stable `code` plus `request_id`.
+Interactive docs live at `/docs` and the OpenAPI schema at `/openapi.json` (title `DORF API`, version from `shared/contract.json`, aligned with the root `VERSION` file). Every response includes `X-Request-ID`; a valid incoming value is echoed and otherwise the API generates one. Error responses keep the `detail` field and add a stable `code` plus `request_id`. See the [environment reference](../docs/environment.md), [architecture](../docs/architecture.md), [runbook](../docs/runbook.md), and [upgrade runbook](../docs/upgrade.md).
 
 ## Configuration
 
@@ -100,6 +100,9 @@ The API reads this file relative to `main.py`.
 | `WHISPER_URL` | no | Enables the optional Whisper HTTP health component (short timeout). |
 | `LMSTUDIO_URL` / `LM_STUDIO_URL` / `LMSTUDIO_HOST` / `LLM_HOST` | no | Enables the optional model endpoint health component (short timeout). |
 | `TTS_PROVIDER` | no | Adds this provider name to the optional TTS readiness lookup (default `kokoro` from the shared contract). |
+| `RESPONSE_MAX_WAIT_S` | no | Long-poll wait for `/api/fetch_response` in seconds (default `125`). |
+| `AUDIO_OUTPUT_DIR` | no | Shared with the client; API purges pet speech WAVs from `pet-speech/` here (default `output`). |
+| `LOG_FORMAT` / `LOG_LEVEL` | no | `text`/`json` logging and Python log level (defaults `text`/`INFO`). |
 | `RESPONSE_TTL_S` | no | Effective result/response TTL. Env override > shared contract `response_ttl_s` (default 3600); also read by the bot worker. |
 | `REQUEST_STAGE_TTL_S` | no | Effective request stage TTL (env > contract `request_stage_ttl_s`, default 3600). |
 | `REQUEST_CANCEL_TTL_S` | no | Cancel marker TTL (env > contract `request_cancel_ttl_s`, default 600). |

@@ -1,0 +1,18 @@
+line-length = 100
+target-version = "py313"
+exclude = [
+  ".venv",
+  "**/.venv",
+  ".git",
+  "dist",
+  "build",
+  ".godot",
+  "addons",
+  "client/dndchars",
+]
+
+[lint]
+select = ["E", "F", "W"]
+ignore = [
+  "E501", # long lines — existing codebase style
+]

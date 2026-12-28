@@ -33,6 +33,7 @@ export_path := "dist/dorf.x86_64"
 # Start the whole stack (redis + whisper containers, worker, bot, api),
 # wait for the endpoints, and print the status of every component.
 @up:
+    python3 scripts/preflight.py validate
     cd client && ./startup
     just ready
     just status
@@ -87,13 +88,29 @@ export_path := "dist/dorf.x86_64"
 @preflight:
     python3 scripts/preflight.py check
 
-# Run client, API, and root script tests.
+# Run client, API (with coverage thresholds), and root script tests.
 @test:
     bash scripts/verify.sh client-test api-test script-test
 
-# Lint client, API, and root scripts (same paths as CI).
+# Lint client, API, root scripts/tests, shell scripts, version and dependency drift.
 @lint:
     bash scripts/verify.sh client-lint
+
+# Check root VERSION against pyproject, contract, Godot, and Android metadata.
+@version-check:
+    python3 scripts/version.py check
+
+# Check Python bounds, pins, shared dependency bounds, and Poetry lock drift.
+@deps-check:
+    python3 scripts/deps_check.py
+
+# Offline secret scan over git-tracked files (see .security-scan-allowlist).
+@security-scan:
+    python3 scripts/security_scan.py
+
+# Run the configured pre-commit hooks over all files.
+@pre-commit:
+    pre-commit run --all-files
 
 # Run the full verification suite (Android runs when ANDROID_HOME is set).
 @verify:

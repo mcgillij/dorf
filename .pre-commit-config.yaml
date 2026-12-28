@@ -1,0 +1,38 @@
+# Local hooks mirror scripts/verify.sh. Ruff runs in fix mode; the codebase is
+# not ruff-format-clean, so no formatter hook is configured.
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.14.0
+    hooks:
+      - id: ruff
+        args: [--fix]
+        files: ^(client/(bot|scripts|tests)/|client/(whisper_worker|derfbot)\.py|api/|scripts/|tests/|android-app/(preflight\.py|tests/)).*\.py$
+
+  - repo: local
+    hooks:
+      - id: shell-syntax
+        name: bash -n shell scripts
+        entry: bash -c 'for f in "$@"; do bash -n "$f" || exit 1; done' --
+        language: system
+        files: ^.*(\.sh|/(startup|kill|restart))$
+
+      - id: version-check
+        name: version metadata matches VERSION
+        entry: python3 scripts/version.py check
+        language: system
+        pass_filenames: false
+        files: ^(VERSION|client/pyproject\.toml|api/pyproject\.toml|shared/contract\.json|android-app/app/build\.gradle|project\.godot)$
+
+      - id: deps-check
+        name: dependency pins and shared bounds
+        entry: python3 scripts/deps_check.py --no-poetry
+        language: system
+        pass_filenames: false
+        files: ^(client|api)/(pyproject\.toml|poetry\.lock)$
+
+      - id: secret-scan
+        name: offline secret scan
+        entry: python3 scripts/security_scan.py
+        language: system
+        pass_filenames: false
+        always_run: true

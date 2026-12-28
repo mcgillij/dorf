@@ -38,6 +38,8 @@ requires Python 3.11 or newer and OpenSSL to run them.
 python3 -m unittest discover -s tests
 ```
 
+See the [environment reference](../docs/environment.md) for `DORF_API_TOKEN`/server setup, the [runbook](../docs/runbook.md) for troubleshooting, and the [upgrade runbook](../docs/upgrade.md) for APK/server rollout order. CI and tagged releases publish a debug-signed APK; production signing secrets are not yet configured.
+
 ## Private connection
 
 Use the existing Tailscale app on the phone. Keep FastAPI on `127.0.0.1:8100` and use Tailscale Serve as the private HTTPS reverse proxy. Confirm that the phone is on the same tailnet, review the access policy for this host, and enable tailnet HTTPS if needed. [Tailscale on Android](https://tailscale.com/docs/install/android) · [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
