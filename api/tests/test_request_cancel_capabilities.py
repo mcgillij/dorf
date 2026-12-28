@@ -92,17 +92,19 @@ def _emulate_speech(script, count, *args, fake):
 
 
 def _emulate_cancel(script, count, *args, fake):
-    keys = args[:count]
-    argv = args[count:]
+    keys = list(args[:count])
+    argv = list(args[count:])
     (
         request_stage_key, pet_stage_key, pet_result_key, pet_response_key,
-        response_key, response_queue, check_queue, tts_queue, response_inflight,
-        check_inflight, tts_inflight, cancel_key, tts_requested_key,
-    ) = keys
+        response_key, cancel_key, tts_requested_key,
+    ) = keys[:7]
     (
         uid, now_text, cancel_ttl, stage_ttl, result_ttl, marker, mobile_result,
-        desktop_result, scan_limit, response_name, check_name, tts_name,
+        desktop_result, scan_limit, queue_count_text, *queue_names,
     ) = argv
+    queue_count = int(queue_count_text)
+    queue_keys = keys[7 : 7 + queue_count]
+    inflight_keys = keys[7 + queue_count : 7 + 2 * queue_count]
     now = float(now_text)
     stage = main._decode_marker(fake.get(request_stage_key))
     pet_stage = fake.get(pet_stage_key)
@@ -128,35 +130,26 @@ def _emulate_cancel(script, count, *args, fake):
         return ["finished", stage["stage"]]
 
     removed_queues, removed_inflight = [], []
-    for key, label in (
-        (response_queue, response_name),
-        (check_queue, check_name),
-        (tts_queue, tts_name),
-    ):
-        for raw in fake.lrange(key, 0, int(scan_limit) - 1):
+
+    def scan_remove(list_key, label, destination):
+        for raw in fake.lrange(list_key, 0, int(scan_limit) - 1):
             try:
                 job = json.loads(raw)
             except ValueError:
                 continue
-            if str(job.get("unique_id")) == uid and fake.lrem(key, 0, raw):
-                removed_queues.append(label)
+            if str(job.get("unique_id")) == uid and fake.lrem(list_key, 0, raw):
+                destination.append(label)
                 break
-    for key, label in (
-        (response_inflight, response_name + ":inflight"),
-        (check_inflight, check_name + ":inflight"),
-        (tts_inflight, tts_name + ":inflight"),
-    ):
-        for raw in fake.lrange(key, 0, int(scan_limit) - 1):
-            try:
-                job = json.loads(raw)
-            except ValueError:
-                continue
-            if str(job.get("unique_id")) == uid and fake.lrem(key, 0, raw):
-                removed_inflight.append(label)
-                break
+
+    for key, label in zip(queue_keys, queue_names, strict=True):
+        scan_remove(key, label, removed_queues)
+    for key, label in zip(inflight_keys, queue_names, strict=True):
+        scan_remove(key, label + ":inflight", removed_inflight)
     if not stage and not pet_stage and not removed_queues and not removed_inflight:
         return ["unknown", "", ""]
-    mobile = bool(stage and stage.get("source") == "android") or (not stage and pet_stage is not None)
+    mobile = bool(stage and stage.get("source") == "android") or (
+        not stage and pet_stage is not None
+    )
     stage = dict(stage or {"request_id": uid, "queued_at": now})
     stage.update({
         "request_id": uid,
@@ -176,7 +169,12 @@ def _emulate_cancel(script, count, *args, fake):
     fake.set(request_stage_key, json.dumps(stage), ex=int(stage_ttl))
     fake.set(pet_stage_key, "cancelled", ex=int(stage_ttl))
     fake.set(cancel_key, marker, ex=int(cancel_ttl))
-    if removed_queues or removed_inflight:
+    tts_queue_name = queue_names[-1] if queue_names else ""
+    removed_tts = any(
+        label in (tts_queue_name, tts_queue_name + ":inflight")
+        for label in (*removed_queues, *removed_inflight)
+    )
+    if removed_tts:
         fake.delete(tts_requested_key)
     return ["cancelled", ",".join(removed_queues), ",".join(removed_inflight)]
 
@@ -184,7 +182,7 @@ def _emulate_cancel(script, count, *args, fake):
 @pytest.fixture
 def api(monkeypatch):
     fake = FakeStrictRedis(decode_responses=True)
-    for queue in (main.RESPONSE_QUEUE, main.PET_CHECK_QUEUE):
+    for queue in main._HEALTH_CONFIG["required_workers"]:
         fake.set(f"worker_ready:{queue}", "1")
 
     def dispatch(script, count, *args):
@@ -221,7 +219,7 @@ def test_process_query_writes_unified_stage_for_desktop_and_mobile(api):
     mobile_stage = json.loads(fake.get(f"request_stage:{mobile_id}"))
     assert mobile_stage["stage"] == "queued"
     assert mobile_stage["source"] == mobile_stage["client"] == "android"
-    assert mobile_stage["queue"] == main.RESPONSE_QUEUE
+    assert mobile_stage["queue"] == main.ANDROID_RESPONSE_QUEUE
     assert mobile_stage["queued_at"] is not None
     assert mobile_stage["updated_at"] is not None
     assert fake.get(f"pet_stage:{mobile_id}") == "queued"
@@ -229,13 +227,14 @@ def test_process_query_writes_unified_stage_for_desktop_and_mobile(api):
     desktop_stage = json.loads(fake.get(f"request_stage:{desktop_id}"))
     assert desktop_stage["stage"] == "queued"
     assert desktop_stage["source"] == desktop_stage["client"] == "godot"
+    assert desktop_stage["queue"] == main.DESKTOP_RESPONSE_QUEUE
     assert fake.get(f"pet_stage:{desktop_id}") is None
 
     mobile_state = client.get(f"/api/requests/{mobile_id}").json()
     assert mobile_state["stage"] == "queued"
-    assert mobile_state["queue"] == main.RESPONSE_QUEUE
+    assert mobile_state["queue"] == main.ANDROID_RESPONSE_QUEUE
     assert mobile_state["queue_position"] == 1
-    assert mobile_state["queue_depth"] == 2
+    assert mobile_state["queue_depth"] == 1
     assert mobile_state["result_ready"] is False
     assert mobile_state["result_status"] == "pending"
     assert mobile_state["source"] == "android"
@@ -243,8 +242,8 @@ def test_process_query_writes_unified_stage_for_desktop_and_mobile(api):
 
     desktop_state = client.get(f"/api/requests/{desktop_id}").json()
     assert desktop_state["stage"] == "queued"
-    assert desktop_state["queue_position"] == 2
-    assert desktop_state["queue_depth"] == 2
+    assert desktop_state["queue_position"] == 1
+    assert desktop_state["queue_depth"] == 1
     assert desktop_state["source"] == "godot"
     assert desktop_state["client"] == "godot"
 
@@ -252,7 +251,7 @@ def test_process_query_writes_unified_stage_for_desktop_and_mobile(api):
 def test_cancel_queued_request_removes_queue_and_marks_cancelled(api):
     client, fake = api
     uid = _submit(client, "cancel me", client="android")
-    assert fake.llen(main.RESPONSE_QUEUE) == 1
+    assert fake.llen(main.ANDROID_RESPONSE_QUEUE) == 1
 
     response = client.post(f"/api/pet/requests/{uid}/cancel")
     assert response.status_code == 202
@@ -261,8 +260,8 @@ def test_cancel_queued_request_removes_queue_and_marks_cancelled(api):
     assert body["status"] == "accepted"
     assert body["stage"] == "cancelled"
     assert body["removed"] is True
-    assert body["removed_queues"] == [main.RESPONSE_QUEUE]
-    assert fake.llen(main.RESPONSE_QUEUE) == 0
+    assert body["removed_queues"] == [main.ANDROID_RESPONSE_QUEUE]
+    assert fake.llen(main.ANDROID_RESPONSE_QUEUE) == 0
     assert 0 < fake.ttl(f"request_cancel:{uid}") <= main._REQUEST_CANCEL_TTL_S
     marker = json.loads(fake.get(f"request_cancel:{uid}"))
     assert marker["request_id"] == uid
@@ -297,14 +296,14 @@ def test_cancel_inflight_request_removes_inflight_entry(api):
     client, fake = api
     uid = "inflight-request"
     raw = json.dumps({"unique_id": uid, "message": "hello", "source": "android"})
-    fake.lpush(f"{main.RESPONSE_QUEUE}:inflight", raw)
+    fake.lpush(f"{main.ANDROID_RESPONSE_QUEUE}:inflight", raw)
     fake.set(
         f"request_stage:{uid}",
         json.dumps({
             "request_id": uid,
             "stage": "working",
             "source": "android",
-            "queue": main.RESPONSE_QUEUE,
+            "queue": main.ANDROID_RESPONSE_QUEUE,
             "queued_at": time.time() - 2,
             "started_at": time.time() - 1,
             "updated_at": time.time() - 1,
@@ -314,9 +313,9 @@ def test_cancel_inflight_request_removes_inflight_entry(api):
     response = client.post(f"/api/requests/{uid}/cancel")
     assert response.status_code == 202
     body = response.json()
-    assert body["removed_inflight"] == [f"{main.RESPONSE_QUEUE}:inflight"]
+    assert body["removed_inflight"] == [f"{main.ANDROID_RESPONSE_QUEUE}:inflight"]
     assert body["removed_queues"] == []
-    assert fake.llen(f"{main.RESPONSE_QUEUE}:inflight") == 0
+    assert fake.llen(f"{main.ANDROID_RESPONSE_QUEUE}:inflight") == 0
     assert 0 < fake.ttl(f"request_cancel:{uid}") <= main._REQUEST_CANCEL_TTL_S
     state = client.get(f"/api/requests/{uid}").json()
     assert state["stage"] == "cancelled"
@@ -328,7 +327,7 @@ def test_cancel_desktop_request_writes_empty_result_and_is_idempotent(api):
     uid = _submit(client, "desktop cancel")
     response = client.post(f"/api/requests/{uid}/cancel")
     assert response.status_code == 202
-    assert response.json()["removed_queues"] == [main.RESPONSE_QUEUE]
+    assert response.json()["removed_queues"] == [main.DESKTOP_RESPONSE_QUEUE]
     assert fake.get(f"pet_response:{uid}") == ""
     assert fake.get(f"pet_result:{uid}") is None
     assert client.post("/api/fetch_response", json={"unique_id": uid}).json() == {"response": ""}
@@ -351,7 +350,7 @@ def test_cancel_preserves_ready_answer_and_rejects_finished_requests(api):
     assert conflict.json()["code"] == "conflict"
     assert json.loads(fake.get(f"pet_result:{uid}")) == saved
     assert not fake.exists(f"request_cancel:{uid}")
-    assert fake.llen(main.RESPONSE_QUEUE) == 1
+    assert fake.llen(main.ANDROID_RESPONSE_QUEUE) == 1
 
     failed_id = "already-failed"
     fake.set(
@@ -399,13 +398,13 @@ def _submit_without_token(fake):
     # Seed a valid queued request before switching to Tailscale auth.
     uid = "tailscale-request"
     payload = json.dumps({"unique_id": uid, "message": "hello", "source": "android", "queued_at": time.time()})
-    fake.set("worker_ready:response_queue", "1")
+    fake.set(f"worker_ready:{main.ANDROID_RESPONSE_QUEUE}", "1")
     fake.set(f"request_stage:{uid}", json.dumps({
         "request_id": uid, "stage": "queued", "source": "android",
-        "queue": main.RESPONSE_QUEUE, "queued_at": time.time(),
+        "queue": main.ANDROID_RESPONSE_QUEUE, "queued_at": time.time(),
     }), ex=3600)
     fake.set(f"pet_stage:{uid}", "queued", ex=3600)
-    fake.lpush(main.RESPONSE_QUEUE, payload)
+    fake.lpush(main.ANDROID_RESPONSE_QUEUE, payload)
     return uid
 
 
@@ -423,7 +422,7 @@ def test_unified_request_status_reports_queue_position_timing_and_tts_states(api
     })
     fake.set(f"request_stage:{uid}", json.dumps(stage), ex=3600)
     fake.set(f"pet_result:{uid}", json.dumps({"response": "hello", "speech_on_demand": True}), ex=3600)
-    assert fake.rpop(main.RESPONSE_QUEUE)
+    assert fake.rpop(main.ANDROID_RESPONSE_QUEUE)
     state = client.get(f"/api/requests/{uid}").json()
     assert state["stage"] == "ready"
     assert state["result_ready"] is True
@@ -482,7 +481,12 @@ def test_version_capabilities_endpoints_and_openapi(api, monkeypatch):
     assert caps["tts_on_demand"] is True
     assert caps["max_prompt_chars"] == 4000
     assert caps["queue_limit"] == 8
-    assert caps["queue_limits"] == {"response_queue": 8, "pet_check_queue": 8}
+    assert caps["queue_limits"] == {
+        "response_queue": 8,
+        "response_android_queue": 8,
+        "response_desktop_queue": 8,
+        "pet_check_queue": 8,
+    }
     assert caps["limits"]["max_prompt_chars"] == 4000
     assert caps["limits"]["request_cancel_ttl_s"] == main._REQUEST_CANCEL_TTL_S
     assert "cancelled" in caps["stages"]["request"]

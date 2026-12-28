@@ -53,7 +53,7 @@ not automatically loaded by the bot or API; export `DORF_API_URL` and
 | `REDIS_PASSWORD` | yes | empty | Shared with `api/.env`; `init-env` generates one. |
 | `WHISPER_URL` | no | `http://127.0.0.1:9191/inference` | Whisper HTTP inference endpoint (also used by `api` health and `!health`). |
 | `LLM_TIMEOUT_S` | no | `120` | Per-call LM Studio timeout in seconds. |
-| `LLM_MAX_CONCURRENCY` | no | `2` | Maximum concurrent LM Studio calls. |
+| `LLM_MAX_CONCURRENCY` | no | `2` | Maximum concurrent LM Studio calls across all response/voice consumers. Source queues add independent consumers (Discord, Android, desktop, quick), but model concurrency stays capped by this pool. |
 | `CHAT_HISTORY_MAX_MESSAGES` | no | `40` | History context window count. |
 | `CHAT_HISTORY_MAX_AGE_DAYS` | no | `14` | History context age limit. |
 | `CHAT_HISTORY_MAX_CHARS` | no | `8000` | History context character budget. |
@@ -160,7 +160,7 @@ not automatically loaded by the bot or API; export `DORF_API_URL` and
 | `CLIENT_RATE_LIMIT_PER_MINUTE` | no | contract `60` | Per-caller fixed-window limit; `0` disables. |
 | `CLIENT_RATE_WINDOW_S` | no | contract `60` | Rate-limit window seconds. |
 | `CLIENT_QUEUE_LIMIT` | no | contract `4` | Per-caller queue cap; `0` disables per-client cap. |
-| `ADMISSION_RETRY_AFTER_MIN_S` / `ADMISSION_RETRY_AFTER_MAX_S` | no | contract `1` / `30` | Bounds for adaptive `Retry-After`. |
+| `ADMISSION_RETRY_AFTER_MIN_S` / `ADMISSION_RETRY_AFTER_MAX_S` | no | contract `1` / `30` | Bounds for adaptive `Retry-After` (computed against the target source queue depth/limit). |
 | `REQUEST_EVENT_MAX` | no | contract `256` | Maximum retained SSE events per request. |
 | `REQUEST_EVENT_TTL_S` | no | contract `3600` | SSE event log/sequence TTL seconds. |
 | `STREAM_HEARTBEAT_S` | no | contract `15` | Idle SSE comment heartbeat interval seconds. |

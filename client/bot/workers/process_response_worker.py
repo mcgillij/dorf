@@ -17,8 +17,10 @@ from bot import history, language as language_module, memory, preferences, serve
 from bot.log_context import raw_request_id, request_id_context
 from bot.config import discord_diagnostics_allowed
 from bot.constants import (
+    ANDROID_RESPONSE_QUEUE,
     DERF_RESPONSE_KEY,
     DERF_RESPONSE_KEY_PREFIX,
+    DESKTOP_RESPONSE_QUEUE,
     NIC_RESPONSE_KEY,
     NIC_RESPONSE_KEY_PREFIX,
     PET_CHECK_QUEUE,
@@ -1091,6 +1093,14 @@ async def process_pet_check_queue(bot):
 
 async def process_derf_response_queue(bot):
     await process_response_queue(DERF_RESPONSE_KEY_PREFIX, DERF_RESPONSE_KEY, bot)
+
+
+async def process_android_response_queue(bot):
+    await process_response_queue(ANDROID_RESPONSE_QUEUE, DERF_RESPONSE_KEY, bot)
+
+
+async def process_desktop_response_queue(bot):
+    await process_response_queue(DESKTOP_RESPONSE_QUEUE, DERF_RESPONSE_KEY, bot)
 
 
 async def process_nic_response_queue(bot):

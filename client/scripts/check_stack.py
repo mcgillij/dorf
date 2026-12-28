@@ -102,8 +102,10 @@ def _health_rows(health: dict) -> list[tuple[str, bool | None, str]]:
     if isinstance(queues, dict):
         items = queues.get("items") if isinstance(queues.get("items"), dict) else {}
         core = [
-            CONTRACT["queues"]["response"],
-            CONTRACT["queues"]["pet_check"],
+            CONTRACT["queue_sources"]["discord"],
+            CONTRACT["queue_sources"]["android"],
+            CONTRACT["queue_sources"]["desktop"],
+            CONTRACT["queue_sources"]["quick"],
             CONTRACT["queues"]["pet_tts"],
         ]
         parts = []

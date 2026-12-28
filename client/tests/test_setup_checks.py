@@ -27,6 +27,8 @@ def _deep_health(**overrides):
             "ok": True,
             "queues": {
                 "response_queue": {"ready": True, "ttl_seconds": 15, "age_seconds": 0.0},
+                "response_android_queue": {"ready": True, "ttl_seconds": 15, "age_seconds": 1.0},
+                "response_desktop_queue": {"ready": True, "ttl_seconds": 15, "age_seconds": 1.0},
                 "pet_check_queue": {"ready": True, "ttl_seconds": 15, "age_seconds": 2.0},
             },
         },
@@ -35,6 +37,8 @@ def _deep_health(**overrides):
             "ok": True,
             "items": {
                 "response_queue": {"depth": 0, "limit": 8},
+                "response_android_queue": {"depth": 0, "limit": 8},
+                "response_desktop_queue": {"depth": 0, "limit": 8},
                 "pet_check_queue": {"depth": 0, "limit": 8},
                 "pet_tts_queue": {"depth": 0, "limit": None},
             },
@@ -120,7 +124,11 @@ def test_stack_check_uses_deep_health_and_skips_unconfigured_optional_components
 
     output = "\n".join(capsys.readouterr().out.splitlines())
     assert "API workers" in output and "OK" in output
+    assert "response_android_queue=ready" in output
+    assert "response_desktop_queue=ready" in output
     assert "API queues" in output
+    assert "response_android_queue 0/8" in output
+    assert "response_desktop_queue 0/8" in output
     assert "API dead letters" in output and "(none)" in output
     assert "API TTS" in output and "SKIP (not reported)" in output
     assert "API model" in output and "SKIP (not configured)" in output
@@ -133,6 +141,8 @@ def test_stack_check_uses_deep_health_and_skips_unconfigured_optional_components
         (
             {"workers": {"ok": False, "status": "degraded", "queues": {
                 "response_queue": {"ready": False},
+                "response_android_queue": {"ready": True},
+                "response_desktop_queue": {"ready": True},
                 "pet_check_queue": {"ready": True},
             }}},
             "API workers",
@@ -140,6 +150,8 @@ def test_stack_check_uses_deep_health_and_skips_unconfigured_optional_components
         (
             {"queues": {"ok": False, "status": "degraded", "items": {
                 "response_queue": {"depth": 8, "limit": 8},
+                "response_android_queue": {"depth": 0, "limit": 8},
+                "response_desktop_queue": {"depth": 0, "limit": 8},
                 "pet_check_queue": {"depth": 0, "limit": 8},
                 "pet_tts_queue": {"depth": 0, "limit": None},
             }}},

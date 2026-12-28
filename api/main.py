@@ -138,8 +138,11 @@ _LANGUAGE_CATALOG = [
 ]
 
 RESPONSE_QUEUE = _QUEUES["response"]
+ANDROID_RESPONSE_QUEUE = _QUEUES["android_response"]
+DESKTOP_RESPONSE_QUEUE = _QUEUES["desktop_response"]
 PET_CHECK_QUEUE = _QUEUES["pet_check"]
 PET_TTS_QUEUE = _QUEUES["pet_tts"]
+_QUEUE_SOURCES = CONTRACT["queue_sources"]
 # These requests do not need a model and should never wait behind generation.
 PET_CHECKS = {check["id"] for check in CONTRACT["pet_checks"]}
 RESPONSE_KEY_PREFIX = _KEY_PREFIXES["response"]
@@ -161,6 +164,20 @@ CLIENT_RATE_KEY_PREFIX = _KEY_PREFIXES["client_rate"]
 WORKER_READY_KEY_PREFIX = _KEY_PREFIXES["worker_ready"]
 _SUBMISSION_TTL_S = _LIMITS["submission_ttl_s"]
 _QUEUE_LIMIT = _LIMITS["queue_limit"]
+_RESPONSE_WORK_QUEUES = (
+    RESPONSE_QUEUE,
+    ANDROID_RESPONSE_QUEUE,
+    DESKTOP_RESPONSE_QUEUE,
+    PET_CHECK_QUEUE,
+)
+_REQUEST_SCAN_QUEUES = (*_RESPONSE_WORK_QUEUES, PET_TTS_QUEUE)
+
+
+def _queue_limit(queue: str) -> int:
+    """Return the effective admission bound for one queue."""
+    return _QUEUE_LIMITS.get(queue, _QUEUE_LIMIT)
+
+
 _MAX_PROMPT_CHARS = _LIMITS["prompt_max_chars"]
 _MAX_QUERY_BODY_BYTES = _LIMITS["query_body_max_bytes"]
 _PET_TTS_TTL_S = _env_positive_int("PET_TTS_TTL_S", _LIMITS["pet_tts_ttl_s"])
@@ -227,6 +244,8 @@ _API_CONFIG = CONTRACT.get("api") or {}
 _DEAD_LETTER_QUEUES = tuple(_HEALTH_CONFIG["dead_letter_queues"])
 _RESPONSE_DEST_QUEUES = frozenset({
     _QUEUES["derf_response"],
+    _QUEUES["android_response"],
+    _QUEUES["desktop_response"],
     _QUEUES["nic_response"],
     _QUEUES["pet_check"],
     _QUEUES["voice_response"],
@@ -2908,16 +2927,16 @@ async def require_mobile_access(_: bool = Depends(require_pet_access)) -> None:
     responses=error_responses(401, 403, 503),
 )
 async def pet_status(_: None = Depends(require_mobile_access)) -> PetStatusResponse:
-    """Check mobile credentials and queue readiness without submitting work."""
+    """Check mobile credentials and reply-queue readiness without submitting work."""
+    required = list(_HEALTH_CONFIG["required_workers"])
     try:
         active = await asyncio.to_thread(
             redis_client.exists,
-            f"{WORKER_READY_KEY_PREFIX}:{RESPONSE_QUEUE}",
-            f"{WORKER_READY_KEY_PREFIX}:{PET_CHECK_QUEUE}",
+            *(f"{WORKER_READY_KEY_PREFIX}:{queue}" for queue in required),
         )
     except redis.exceptions.RedisError as exc:
         raise HTTPException(status_code=503, detail="The request queue is unavailable") from exc
-    if active != 2:
+    if active != len(required):
         raise HTTPException(status_code=503, detail="The request queue is unavailable")
     return {"status": "ok"}
 
@@ -3026,6 +3045,7 @@ async def _enforce_client_rate_limit(caller: str, queue: str) -> None:
     """
     if _CLIENT_RATE_LIMIT_PER_MINUTE <= 0:
         return
+    queue_limit = _queue_limit(queue)
     key = f"{CLIENT_RATE_KEY_PREFIX}:{caller}"
     try:
         count = await asyncio.to_thread(redis_client.incr, key)
@@ -3042,7 +3062,7 @@ async def _enforce_client_rate_limit(caller: str, queue: str) -> None:
             "Request queue is unavailable",
             retry_after=_ADMISSION_RETRY_AFTER_MIN_S,
             depth=0,
-            limit=_QUEUE_LIMIT,
+            limit=queue_limit,
         )
         raise AssertionError("unreachable") from exc
     count = int(count)
@@ -3060,7 +3080,7 @@ async def _enforce_client_rate_limit(caller: str, queue: str) -> None:
             "Request rate limit exceeded",
             retry_after=retry_after,
             depth=depth,
-            limit=_QUEUE_LIMIT,
+            limit=queue_limit,
             rate_limit=_CLIENT_RATE_LIMIT_PER_MINUTE,
             rate_remaining=0,
             rate_reset=reset_after,
@@ -3496,11 +3516,13 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
     quick_check = (
         context is None and text.strip().casefold() in PET_CHECKS
     )
-    queue = (
-        PET_CHECK_QUEUE
-        if quick_check and (mobile or authenticated)
-        else RESPONSE_QUEUE
-    )
+    if quick_check and (mobile or authenticated):
+        queue = PET_CHECK_QUEUE
+    elif mobile:
+        queue = ANDROID_RESPONSE_QUEUE
+    else:
+        queue = DESKTOP_RESPONSE_QUEUE
+    queue_limit = _queue_limit(queue)
     await _enforce_client_rate_limit(caller_label, queue)
     queued = time.time()
     task.update(queued_at=queued, deadline=queued + _RESPONSE_JOB_DEADLINE_S)
@@ -3535,7 +3557,7 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
             f"{PET_SUBMISSION_KEY_PREFIX}:{retry_key}" if retry_key is not None else "", queue,
             f"{PET_STAGE_KEY_PREFIX}:{unique_id}" if mobile else "",
             f"{WORKER_READY_KEY_PREFIX}:{queue}",
-            digest, payload, unique_id, _SUBMISSION_TTL_S, legacy_digest, _QUEUE_LIMIT,
+            digest, payload, unique_id, _SUBMISSION_TTL_S, legacy_digest, queue_limit,
             caller_label, _CLIENT_QUEUE_LIMIT, _REQUEST_STAGE_TTL_S,
         )
     except redis.exceptions.RedisError as error:
@@ -3546,19 +3568,19 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
             headers=_admission_headers(
                 retry_after=_ADMISSION_RETRY_AFTER_MIN_S,
                 depth=0,
-                limit=_QUEUE_LIMIT,
+                limit=queue_limit,
             ),
         ) from error
     if unique_id == "offline":
         depth = await asyncio.to_thread(_queue_depth_sync, queue)
-        retry_after = _adaptive_retry_after(depth, _QUEUE_LIMIT)
+        retry_after = _adaptive_retry_after(depth, queue_limit)
         _raise_admission_error(
             503,
             "worker_offline",
             "Request worker unavailable",
             retry_after=retry_after,
             depth=depth,
-            limit=_QUEUE_LIMIT,
+            limit=queue_limit,
         )
     if unique_id in ("busy", "busy_client"):
         if unique_id == "busy_client" and _CLIENT_QUEUE_LIMIT > 0:
@@ -3568,7 +3590,7 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
             limit = _CLIENT_QUEUE_LIMIT
         else:
             depth = await asyncio.to_thread(_queue_depth_sync, queue)
-            limit = _QUEUE_LIMIT
+            limit = queue_limit
         retry_after = _adaptive_retry_after(depth, limit)
         _raise_admission_error(
             503,
@@ -3747,7 +3769,7 @@ def _read_request_state(request_id: str) -> dict | None:
     queue_depth = None
     in_flight = False
     if stage == "queued" and result_status != "ready":
-        candidates = [queue_name] if queue_name else [RESPONSE_QUEUE, PET_CHECK_QUEUE]
+        candidates = [queue_name] if queue_name else list(_RESPONSE_WORK_QUEUES)
         for candidate in candidates:
             if not candidate:
                 continue
@@ -3767,7 +3789,7 @@ def _read_request_state(request_id: str) -> dict | None:
         else:
             in_flight = bool(_bounded_list_scan(f"{queue_name}:inflight", request_id)[2])
     elif stage not in ("queued", "ready", "failed", "cancelled"):
-        for candidate in (RESPONSE_QUEUE, PET_CHECK_QUEUE):
+        for candidate in _RESPONSE_WORK_QUEUES:
             if _bounded_list_scan(f"{candidate}:inflight", request_id)[2]:
                 queue_name = candidate
                 in_flight = True
@@ -3959,6 +3981,7 @@ def _capabilities_values() -> tuple[dict, dict]:
         "links": True,
         "desktop_followup_context": True,
         "desktop_quick_checks": True,
+        "source_queues": True,
     }
     if isinstance(configured, dict):
         caps.update(configured)
@@ -4045,6 +4068,8 @@ def _capabilities_payload() -> dict:
         "links": bool(caps.get("links", True)),
         "desktop_followup_context": bool(caps.get("desktop_followup_context", True)),
         "desktop_quick_checks": bool(caps.get("desktop_quick_checks", True)),
+        "source_queues": bool(caps.get("source_queues", True)),
+        "queue_sources": dict(_QUEUE_SOURCES),
         "context_clients": list(caps.get("context_clients") or ["android", "godot"]),
         "quick_check_clients": list(
             caps.get("quick_check_clients") or ["android", "godot"]
@@ -4281,14 +4306,10 @@ async def _cancel_request_impl(
         f"{PET_RESULT_KEY_PREFIX}:{request_id}",
         f"{PET_RESPONSE_KEY_PREFIX}:{request_id}",
         f"{RESPONSE_KEY_PREFIX}:{request_id}",
-        RESPONSE_QUEUE,
-        PET_CHECK_QUEUE,
-        PET_TTS_QUEUE,
-        f"{RESPONSE_QUEUE}:inflight",
-        f"{PET_CHECK_QUEUE}:inflight",
-        f"{PET_TTS_QUEUE}:inflight",
         f"{REQUEST_CANCEL_KEY_PREFIX}:{request_id}",
         f"{PET_TTS_REQUESTED_KEY_PREFIX}:{request_id}",
+        *_REQUEST_SCAN_QUEUES,
+        *(f"{queue}:inflight" for queue in _REQUEST_SCAN_QUEUES),
     ]
     arguments = [
         request_id,
@@ -4300,9 +4321,8 @@ async def _cancel_request_impl(
         mobile_result,
         "",
         str(_QUEUE_SCAN_LIMIT),
-        RESPONSE_QUEUE,
-        PET_CHECK_QUEUE,
-        PET_TTS_QUEUE,
+        str(len(_REQUEST_SCAN_QUEUES)),
+        *_REQUEST_SCAN_QUEUES,
     ]
     try:
         outcome = await asyncio.to_thread(
@@ -4608,9 +4628,8 @@ local marker = ARGV[6]
 local mobile_result = ARGV[7]
 local desktop_result = ARGV[8]
 local scan_limit = tonumber(ARGV[9])
-local response_queue_name = ARGV[10]
-local check_queue_name = ARGV[11]
-local tts_queue_name = ARGV[12]
+local queue_count = tonumber(ARGV[10])
+local tts_queue_name = ARGV[10 + queue_count]
 
 local function decode(value)
     if not value or value == false then return nil end
@@ -4623,7 +4642,7 @@ local raw_stage = redis.call('GET', KEYS[1])
 local stage = decode(raw_stage)
 local pet_stage = redis.call('GET', KEYS[2])
 if pet_stage == false then pet_stage = nil end
-local marker_exists = redis.call('EXISTS', KEYS[12]) == 1
+local marker_exists = redis.call('EXISTS', KEYS[6]) == 1
 if (stage and (stage.stage == 'cancelled' or stage.cancelled == true))
     or pet_stage == 'cancelled' or marker_exists then
     return {'already_cancelled', '', ''}
@@ -4672,12 +4691,11 @@ local function scan_remove(list_key, label, destination)
     return false
 end
 
-scan_remove(KEYS[6], response_queue_name, removed_queued)
-scan_remove(KEYS[7], check_queue_name, removed_queued)
-scan_remove(KEYS[8], tts_queue_name, removed_queued)
-scan_remove(KEYS[9], response_queue_name .. ':inflight', removed_inflight)
-scan_remove(KEYS[10], check_queue_name .. ':inflight', removed_inflight)
-scan_remove(KEYS[11], tts_queue_name .. ':inflight', removed_inflight)
+for i = 1, queue_count do
+    local queue_name = ARGV[10 + i]
+    scan_remove(KEYS[7 + i], queue_name, removed_queued)
+    scan_remove(KEYS[7 + queue_count + i], queue_name .. ':inflight', removed_inflight)
+end
 
 local any_removed = #removed_queued > 0 or #removed_inflight > 0
 if not stage and not pet_stage and not any_removed then
@@ -4718,8 +4736,8 @@ if removed_tts or (stage.tts_status and stage.tts_status ~= 'tts_ready') then
 end
 redis.call('SET', KEYS[1], cjson.encode(stage), 'EX', stage_ttl)
 redis.call('SET', KEYS[2], 'cancelled', 'EX', stage_ttl)
-redis.call('SET', KEYS[12], marker, 'EX', cancel_ttl)
-if removed_tts then redis.call('DEL', KEYS[13]) end
+redis.call('SET', KEYS[6], marker, 'EX', cancel_ttl)
+if removed_tts then redis.call('DEL', KEYS[7]) end
 if mobile then
     redis.call('SET', KEYS[3], mobile_result, 'EX', result_ttl)
 else
@@ -4735,9 +4753,7 @@ return {
 _PURGE_REQUEST = """
 local uid = ARGV[1]
 local scan_limit = tonumber(ARGV[2])
-local response_queue_name = ARGV[3]
-local check_queue_name = ARGV[4]
-local tts_queue_name = ARGV[5]
+local queue_count = tonumber(ARGV[3])
 
 local function decode(value)
     if not value or value == false then return nil end
@@ -4763,18 +4779,17 @@ local function scan_remove(list_key, label, destination)
     return false
 end
 
-scan_remove(KEYS[12], response_queue_name, removed_queued)
-scan_remove(KEYS[13], check_queue_name, removed_queued)
-scan_remove(KEYS[14], tts_queue_name, removed_queued)
-scan_remove(KEYS[15], response_queue_name .. ':inflight', removed_inflight)
-scan_remove(KEYS[16], check_queue_name .. ':inflight', removed_inflight)
-scan_remove(KEYS[17], tts_queue_name .. ':inflight', removed_inflight)
+for i = 1, queue_count do
+    local queue_name = ARGV[3 + i]
+    scan_remove(KEYS[12 + i], queue_name, removed_queued)
+    scan_remove(KEYS[12 + queue_count + i], queue_name .. ':inflight', removed_inflight)
+end
 
 local exists = false
 for i = 1, 11 do
     if redis.call('EXISTS', KEYS[i]) == 1 then exists = true end
 end
-if redis.call('ZSCORE', KEYS[18], uid) then exists = true end
+if redis.call('ZSCORE', KEYS[12], uid) then exists = true end
 if not exists and #removed_queued == 0 and #removed_inflight == 0 then
     return {'unknown', '', '', '0', ''}
 end
@@ -4786,7 +4801,7 @@ local deleted = 0
 for i = 1, 11 do
     deleted = deleted + redis.call('DEL', KEYS[i])
 end
-redis.call('ZREM', KEYS[18], uid)
+redis.call('ZREM', KEYS[12], uid)
 return {
     'purged',
     table.concat(removed_queued, ','),
@@ -4870,20 +4885,15 @@ async def _purge_request_impl(request_id: str) -> PurgeRequestResponse:
         f"{REQUEST_CANCEL_KEY_PREFIX}:{request_id}",
         f"{REQUEST_HISTORY_KEY_PREFIX}:{request_id}",
         f"{REQUEST_CALLER_KEY_PREFIX}:{request_id}",
-        RESPONSE_QUEUE,
-        PET_CHECK_QUEUE,
-        PET_TTS_QUEUE,
-        f"{RESPONSE_QUEUE}:inflight",
-        f"{PET_CHECK_QUEUE}:inflight",
-        f"{PET_TTS_QUEUE}:inflight",
         REQUEST_HISTORY_INDEX_KEY,
+        *_REQUEST_SCAN_QUEUES,
+        *(f"{queue}:inflight" for queue in _REQUEST_SCAN_QUEUES),
     ]
     arguments = [
         request_id,
         str(_QUEUE_SCAN_LIMIT),
-        RESPONSE_QUEUE,
-        PET_CHECK_QUEUE,
-        PET_TTS_QUEUE,
+        str(len(_REQUEST_SCAN_QUEUES)),
+        *_REQUEST_SCAN_QUEUES,
     ]
     try:
         outcome = await asyncio.to_thread(

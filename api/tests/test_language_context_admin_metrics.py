@@ -32,7 +32,7 @@ def test_process_query_validates_and_passes_language(monkeypatch):
         json={"query": "hello", "language": " EN-us "},
     )
     assert response.status_code == 200
-    task = json.loads(fake.rpop(main.RESPONSE_QUEUE))
+    task = json.loads(fake.rpop(main.DESKTOP_RESPONSE_QUEUE))
     assert task["language"] == "en-US"
     uid = response.json()["unique_id"]
 
@@ -40,7 +40,7 @@ def test_process_query_validates_and_passes_language(monkeypatch):
         "/api/process_query", json={"query": "नमस्कार", "language": "auto"}
     )
     assert auto.status_code == 200
-    assert json.loads(fake.rpop(main.RESPONSE_QUEUE))["language"] == "auto"
+    assert json.loads(fake.rpop(main.DESKTOP_RESPONSE_QUEUE))["language"] == "auto"
 
     for bad in ("zz", "", "english!", 42, "x" * 64):
         rejected = client.post(
@@ -53,7 +53,7 @@ def test_process_query_validates_and_passes_language(monkeypatch):
         assert body["code"] == "unprocessable_entity"
         assert body["request_id"] == "lang-422"
         assert "language" in body["detail"].lower() or "Unsupported language" in body["detail"]
-    assert fake.llen(main.RESPONSE_QUEUE) == 0
+    assert fake.llen(main.DESKTOP_RESPONSE_QUEUE) == 0
     assert uid
 
 
@@ -61,7 +61,7 @@ def test_process_query_language_default_omitted_and_idempotency_digest(monkeypat
     client, fake = _api(monkeypatch)
     response = client.post("/api/process_query", json={"query": "hello"})
     assert response.status_code == 200
-    task = json.loads(fake.rpop(main.RESPONSE_QUEUE))
+    task = json.loads(fake.rpop(main.DESKTOP_RESPONSE_QUEUE))
     assert "language" not in task
 
     operation = Mock(return_value="previous-id")
@@ -99,7 +99,7 @@ def test_process_query_accepts_context_for_desktop_sources(monkeypatch, client_v
         headers={"X-Dorf-Token": "desktop-token"},
     )
     assert response.status_code == 200, response.text
-    task = json.loads(fake.rpop(main.RESPONSE_QUEUE))
+    task = json.loads(fake.rpop(main.DESKTOP_RESPONSE_QUEUE))
     assert task["source"] == "godot"
     assert task["context"] == {"question": "Earlier", "answer": "Reply"}
     assert task["allow_diagnostics"] is True
@@ -134,7 +134,8 @@ def test_process_query_rejects_malformed_context_for_desktop_and_mobile(
         assert rejected.status_code == 422
         assert rejected.json()["code"] == "unprocessable_entity"
         assert "context" in rejected.json()["detail"].lower()
-    assert fake.llen(main.RESPONSE_QUEUE) == 0
+    assert fake.llen(main.DESKTOP_RESPONSE_QUEUE) == 0
+    assert fake.llen(main.ANDROID_RESPONSE_QUEUE) == 0
 
 
 @pytest.mark.parametrize("prompt", ["Service health", " GPU load "])
@@ -170,7 +171,7 @@ def test_desktop_and_mobile_quick_checks_route_to_check_queue_when_authorized(
         headers=auth,
     )
     assert followup.status_code == 200
-    assert json.loads(fake.rpop(main.RESPONSE_QUEUE))["source"] == "godot"
+    assert json.loads(fake.rpop(main.DESKTOP_RESPONSE_QUEUE))["source"] == "godot"
     assert fake.llen(main.PET_CHECK_QUEUE) == 0
 
 
@@ -182,10 +183,11 @@ def test_legacy_unauthenticated_desktop_quick_check_does_not_gain_diagnostics(
         "/api/process_query", json={"query": "GPU load"}
     )
     assert response.status_code == 200
-    task = json.loads(fake.rpop(main.RESPONSE_QUEUE))
+    task = json.loads(fake.rpop(main.DESKTOP_RESPONSE_QUEUE))
     assert "allow_diagnostics" not in task
     assert f"worker_ready:{main.PET_CHECK_QUEUE}" in fake
     assert fake.llen(main.PET_CHECK_QUEUE) == 0
+    assert fake.llen(main.RESPONSE_QUEUE) == 0
 
 
 def test_capabilities_advertise_language_desktop_context_and_limits(monkeypatch):
@@ -197,9 +199,11 @@ def test_capabilities_advertise_language_desktop_context_and_limits(monkeypatch)
         "links",
         "desktop_followup_context",
         "desktop_quick_checks",
+        "source_queues",
     ):
         assert caps[flag] is True
         assert caps["capabilities"][flag] is True
+    assert caps["queue_sources"] == main.CONTRACT["queue_sources"]
     assert caps["context_clients"] == ["android", "godot"]
     assert caps["quick_check_clients"] == ["android", "godot"]
     assert caps["pet_checks"] == main.CONTRACT["pet_checks"]
@@ -216,7 +220,7 @@ def test_desktop_deferred_speech_submission_and_speech_route(monkeypatch):
     )
     assert response.status_code == 200
     uid = response.json()["unique_id"]
-    task = json.loads(fake.rpop(main.RESPONSE_QUEUE))
+    task = json.loads(fake.rpop(main.DESKTOP_RESPONSE_QUEUE))
     assert task["speech"] is False
 
     fake.set(f"pet_response:{uid}", "desktop answer", ex=3600)
@@ -230,7 +234,7 @@ def test_desktop_deferred_speech_submission_and_speech_route(monkeypatch):
         "/api/process_query", json={"query": "loud reply", "speech": True}
     )
     assert loud.status_code == 200
-    assert "speech" not in json.loads(fake.rpop(main.RESPONSE_QUEUE))
+    assert "speech" not in json.loads(fake.rpop(main.DESKTOP_RESPONSE_QUEUE))
 
 
 # ---------------------------------------------------------------------------
@@ -269,7 +273,7 @@ def test_metrics_content_healthy_degraded_and_no_leakage(monkeypatch, caplog):
         json={"query": secret_prompt, "language": "mr"},
         headers={"X-Dorf-Token": "private-token-marker-993"},
     )
-    uid = next(iter(fake.lrange(main.RESPONSE_QUEUE, 0, -1)))
+    uid = next(iter(fake.lrange(main.DESKTOP_RESPONSE_QUEUE, 0, -1)))
     task = json.loads(uid)
     request_id = task["unique_id"]
     stage = json.loads(fake.get(f"request_stage:{request_id}"))
@@ -647,6 +651,7 @@ def test_admin_config_summary_has_no_secrets(monkeypatch):
     assert body["redis"]["password_configured"] is True
     assert body["limits"]["max_prompt_chars"] == 4000
     assert body["capabilities"]["desktop_followup_context"] is True
+    assert body["capabilities"]["source_queues"] is True
     assert body["languages"]["default"] == "auto"
     assert "mr" in {entry["code"] for entry in body["languages"]["catalog"]}
     assert body["tts"]["providers"]["kokoro"]["voice_count"] > 0

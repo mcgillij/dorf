@@ -21,6 +21,7 @@ _REQUIRED_HEALTH_KEYS = (
     "tts_providers",
     "discord_bots",
 )
+_REQUIRED_QUEUE_SOURCES = ("discord", "android", "desktop", "quick")
 
 
 def _require_string_map(data: dict, name: str) -> dict[str, str]:
@@ -178,6 +179,22 @@ def validate_contract(data: Any) -> dict:
         if name not in health:
             raise ValueError(f"contract.health.{name} is required")
     known_queues = set(queues.values())
+    queue_sources = _require_string_map(data, "queue_sources")
+    for source in _REQUIRED_QUEUE_SOURCES:
+        if source not in queue_sources:
+            raise ValueError(f"contract.queue_sources.{source} is required")
+    source_queues = list(queue_sources.values())
+    if len(set(source_queues)) != len(source_queues):
+        raise ValueError("contract.queue_sources queues must be unique")
+    for source, queue_name in queue_sources.items():
+        if queue_name not in known_queues:
+            raise ValueError(
+                f"contract.queue_sources.{source} references unknown queue: {queue_name}"
+            )
+        if queue_name not in queue_limits:
+            raise ValueError(
+                f"contract.queue_sources.{source} has no queue_limits entry: {queue_name}"
+            )
     for name in ("required_workers", "worker_queues", "queues", "dead_letter_queues"):
         values = _require_string_list(health[name], f"health.{name}")
         unknown = [value for value in values if value not in known_queues]
@@ -185,6 +202,11 @@ def validate_contract(data: Any) -> dict:
             raise ValueError(f"contract.health.{name} references unknown queues: {unknown}")
     if not set(health["required_workers"]) <= set(health["worker_queues"]):
         raise ValueError("contract.health.required_workers must be a subset of worker_queues")
+    missing_required = [queue for queue in source_queues if queue not in health["required_workers"]]
+    if missing_required:
+        raise ValueError(
+            f"contract.health.required_workers must include source queues: {missing_required}"
+        )
     _require_string_list(health["tts_providers"], "health.tts_providers")
     _require_string_list(health["discord_bots"], "health.discord_bots")
 
@@ -204,6 +226,7 @@ KEYS = CONTRACT["keys"]
 PATTERNS = CONTRACT["patterns"]
 LIMITS = CONTRACT["limits"]
 QUEUE_LIMITS = CONTRACT["queue_limits"]
+QUEUE_SOURCES = CONTRACT["queue_sources"]
 PET_CHECKS = CONTRACT["pet_checks"]
 PET_CHECK_IDS = tuple(check["id"] for check in PET_CHECKS)
 

@@ -147,7 +147,7 @@ def test_request_purge_cleans_keys_history_queue_and_pet_wav(api, monkeypatch, t
     assert body["removed"] is True
     assert body["removed_files"] == 1
     assert body["removed_keys"] >= 7
-    assert main.RESPONSE_QUEUE in body["removed_queues"]
+    assert main.DESKTOP_RESPONSE_QUEUE in body["removed_queues"]
 
     for prefix in (
         main.REQUEST_STAGE_KEY_PREFIX,
@@ -216,14 +216,14 @@ def test_purge_pending_request_removes_queued_job_and_inflight(api):
     client, fake = api
     uid = _submit(client, "queued purge")
     inflight = json.dumps({"unique_id": uid, "message": "x", "source": "godot"})
-    fake.lpush(f"{main.RESPONSE_QUEUE}:inflight", inflight)
+    fake.lpush(f"{main.DESKTOP_RESPONSE_QUEUE}:inflight", inflight)
     response = client.delete(f"/api/requests/{uid}/purge")
     assert response.status_code == 200
     body = response.json()
-    assert main.RESPONSE_QUEUE in body["removed_queues"]
-    assert f"{main.RESPONSE_QUEUE}:inflight" in body["removed_inflight"]
-    assert fake.llen(main.RESPONSE_QUEUE) == 0
-    assert fake.llen(f"{main.RESPONSE_QUEUE}:inflight") == 0
+    assert main.DESKTOP_RESPONSE_QUEUE in body["removed_queues"]
+    assert f"{main.DESKTOP_RESPONSE_QUEUE}:inflight" in body["removed_inflight"]
+    assert fake.llen(main.DESKTOP_RESPONSE_QUEUE) == 0
+    assert fake.llen(f"{main.DESKTOP_RESPONSE_QUEUE}:inflight") == 0
 
 
 def test_purge_reports_redis_failure(api, monkeypatch):

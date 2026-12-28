@@ -52,7 +52,7 @@ def _set_stage(fake, uid, **fields):
         "stage": "queued",
         "source": "godot",
         "client": "godot",
-        "queue": main.RESPONSE_QUEUE,
+        "queue": main.DESKTOP_RESPONSE_QUEUE,
         "queued_at": 1.0,
         "updated_at": 1.0,
         "cancelled": False,
@@ -119,7 +119,7 @@ def test_sse_requires_auth_and_validates_id_and_cursor(api, monkeypatch):
 def test_sse_emits_stage_deltas_final_tts_and_completes(api):
     client, fake = api
     uid = _submit(client, "stream me", client="android")
-    fake.delete("response_queue")
+    fake.delete(main.ANDROID_RESPONSE_QUEUE)
     _set_stage(fake, uid, stage="ready", tts_status="tts_ready", updated_at=5.0, finished_at=5.0)
     fake.set(f"pet_result:{uid}", json.dumps({"response": "hello stream"}), ex=3600)
     main._append_request_event_sync(uid, "stage", stage="generating")
@@ -177,7 +177,7 @@ def test_sse_synthesizes_stage_for_legacy_state_and_emits_cancel(api):
 def test_sse_heartbeat_and_bounded_timeout(api, monkeypatch):
     client, fake = api
     uid = _submit(client, "wait")
-    fake.delete("response_queue")
+    fake.delete(main.DESKTOP_RESPONSE_QUEUE)
     monkeypatch.setattr(main, "_STREAM_MAX_WAIT_S", 0.09)
     monkeypatch.setattr(main, "_STREAM_HEARTBEAT_S", 0.01)
     monkeypatch.setattr(main, "_STREAM_POLL_S", 0.01)
@@ -192,7 +192,7 @@ def test_sse_heartbeat_and_bounded_timeout(api, monkeypatch):
 def test_sse_reconnect_cursors_last_event_id_and_since(api):
     client, fake = api
     uid = _submit(client, "reconnect")
-    fake.delete("response_queue")
+    fake.delete(main.DESKTOP_RESPONSE_QUEUE)
     _set_stage(fake, uid, stage="ready", finished_at=9.0)
     # Submission wrote stage id 1; add more events with terminal stage.
     for event_type, fields in (
@@ -241,7 +241,7 @@ def test_sse_event_log_is_bounded_and_has_ttl(api, monkeypatch):
 def test_sse_disconnect_stops_stream(api):
     client, fake = api
     uid = _submit(client, "disconnect")
-    fake.delete("response_queue")
+    fake.delete(main.DESKTOP_RESPONSE_QUEUE)
 
     class RequestStub:
         def __init__(self, connected):

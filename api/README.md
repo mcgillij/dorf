@@ -5,7 +5,17 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
 ## What it does
 
 - `POST /api/process_query` submits `{"query": ...}` and returns `{"unique_id": ...}`.
-  Desktop submissions use the Godot worker path. Android sends `"client":"android"`. Both
+  Desktop submissions use the Godot worker path. Android sends `"client":"android"`.
+  Submissions are routed to explicit source queues: authenticated/mobile quick checks
+  (`Service health`, `GPU load`) go to `pet_check_queue` and bypass model generation;
+  Android generation goes to `response_android_queue`; desktop generation (including
+  legacy unauthenticated local mode) goes to `response_desktop_queue`; follow-up
+  `context` requests always use the generation queue. `response_queue` remains the
+  Discord text queue and drains older pet jobs from pre-R5 APIs. Each source queue has
+  its own bound in `shared/contract.json` (`queue_limits`), its own
+  `worker_ready:<queue>` heartbeat, and its own single consumer task, so Android/desktop
+  work is independent of Discord text and quick checks never wait behind generation.
+  Both
   Android and desktop requests may attach a `context` object with a previous `question`
   (up to 1,000 characters) and `answer` (up to 4,000); malformed, blank, or oversized
   context returns HTTP 422. Desktop follow-up context is injected into the prompt when no
@@ -73,8 +83,10 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
 - `GET /api/avatar_state` returns `"idle"` if the Redis key is missing, or HTTP 503 if the read fails.
 - `GET /api/health` (alias `GET /api/status`) keeps `status` and `redis` for
   simple probes and adds `version`, `git_sha`, `uptime_seconds`, `timestamp`, and
-  a `components` map. Components report Redis ping latency, required worker
-  heartbeat ages (`worker_ready:*`), queue depths and limits, dead-letter counts,
+  a `components` map. Components report Redis ping latency, required source/check
+  worker heartbeat ages (`worker_ready:*` for `response_queue`,
+  `response_android_queue`, `response_desktop_queue`, `pet_check_queue`), queue
+  depths and per-queue limits, dead-letter counts,
   TTS readiness (`tts_ready:*`/`tts_error:*` when reported), optional Whisper
   HTTP (`WHISPER_URL`) and model endpoint (`LMSTUDIO_URL`/`LLM_HOST`) probes,
   and optional Discord heartbeats (`discord_heartbeat:*`). Optional components
@@ -83,8 +95,15 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   letters, or a configured optional dependency is unhealthy; probes still see
   HTTP 200 and `redis: true`. `just check` uses these deep checks and skips
   unconfigured optional components.
-- `GET /api/pet/status` checks access, Redis, and both pet reply workers for Android’s **Test** button. It returns HTTP 503 when authentication is unconfigured or a reply worker is unavailable.
-- `GET /api/version` (alias `GET /api/v1/version`) returns the API version, git SHA, contract schema version, and advertised features including effective limits, admission codes, rate limits, and request history settings. `GET /api/capabilities` (alias `GET /api/v1/capabilities`) returns feature flags (`request_cancel`, `unified_stages`, `streaming: true`, `tts_on_demand`, `request_history`, `request_purge`, `admission_feedback`, `scoped_clients`, `per_client_rate_limit`, `per_client_queue_limit`, `language_preferences`, `translation`, `desktop_followup_context`, `desktop_quick_checks`) plus `context_clients`, `quick_check_clients`, the `languages` catalog/default, and limits (prompt/body/follow-up limits, queue limits, effective TTLs, rate-limit/quota values, history bounds, admin dead-letter bounds, streaming heartbeat/wait/event bounds), `admission`, `rate_limits`, `history`, `purge`, `stream` (transport, endpoint, events, reconnect modes, content type), and `clients` metadata so clients can feature-gate new behavior without changing `/api/pet/status`. Existing `/api`, `/api/health`, and `/api/status` paths keep working.
+- `GET /api/pet/status` checks access, Redis, and all required reply worker heartbeats (`response_queue`, `response_android_queue`, `response_desktop_queue`, `pet_check_queue`) for Android’s **Test** button. It returns HTTP 503 when authentication is unconfigured or a required reply worker is unavailable.
+- `GET /api/version` (alias `GET /api/v1/version`) returns the API version, git SHA, contract schema version, and advertised features including effective limits, admission codes, rate limits, and request history settings. `GET /api/capabilities` (alias `GET /api/v1/capabilities`) returns feature flags (`request_cancel`, `unified_stages`, `streaming: true`, `tts_on_demand`, `request_history`, `request_purge`, `admission_feedback`, `scoped_clients`, `per_client_rate_limit`, `per_client_queue_limit`, `language_preferences`, `translation`, `desktop_followup_context`, `desktop_quick_checks`, `source_queues`) plus
+  `queue_sources` (`discord`/`android`/`desktop`/`quick` → queue names),
+  `context_clients`, `quick_check_clients`, the `languages` catalog/default, and
+  limits (prompt/body/follow-up limits, per-queue `queue_limits`, effective TTLs,
+  rate-limit/quota values, history bounds, admin dead-letter bounds, streaming
+  heartbeat/wait/event bounds), `admission`, `rate_limits`, `history`, `purge`,
+  `stream` (transport, endpoint, events, reconnect modes, content type), and
+  `clients` metadata so clients can feature-gate new behavior without changing `/api/pet/status`. Existing `/api`, `/api/health`, and `/api/status` paths keep working.
 - `GET /metrics` is an optional Prometheus text-exposition endpoint. It is disabled by default and returns HTTP 404 unless `METRICS_ENABLED=true`. When `METRICS_TOKEN` is configured, scrapers must send `Authorization: Bearer <token>` or `X-Metrics-Token`; the comparison is constant-time and ordinary pet/desktop tokens are not accepted as metrics tokens. Metrics cover queue depths/limits, worker readiness/heartbeat ages, dead-letter counts, bounded request-history outcome/latency aggregates, TTS provider errors/failure markers, voice/avatar and Discord heartbeat activity markers, Redis availability/latency, and API uptime/version. Prompts, answers, context, dead-letter payloads, and tokens are never exposed; Redis outages return HTTP 200 with `dorf_metrics_redis_up 0` plus static metrics. See [docs/monitoring.md](../docs/monitoring.md) for scrape and alert examples.
 - `GET /api/admin/queues` (admin token required) returns depths, limits, and in-flight counts for every contract queue.
 - `GET /api/admin/deadletters?queue=...&limit=...` (admin token required) returns bounded, redacted dead-letter counts and metadata samples. `limit` is 1..100 (default 20); unknown queues return HTTP 422 (`invalid_queue`). Payloads, prompts, answers, and raw items are stripped and replaced with safe metadata plus size/redaction counts.
@@ -98,11 +117,22 @@ Interactive docs live at `/docs` and the OpenAPI schema at `/openapi.json` (titl
 
 ## Configuration
 
-Upgrade the bot worker before the API. The two built-in phone checks use
-`pet_check_queue` to bypass long model calls. Other submissions keep using
-`response_queue`. The worker publishes readiness after the Discord bot connects.
-The 120-second generation budget includes time in the queue.
-The HTTP wait can expire independently, and a retry can fetch the same ID.
+Upgrade the bot worker before the API. The source topology is declared in
+`shared/contract.json` (`queue_sources` and `queue_limits`): Discord text uses
+`response_queue`, Android generation uses `response_android_queue`, desktop
+generation uses `response_desktop_queue`, and quick checks use
+`pet_check_queue` to bypass long model calls. Follow-up `context` requests stay
+on the generation queue even when the prompt matches a built-in check; legacy
+unauthenticated desktop quick-check text stays on the normal generation path
+and never gains diagnostics. Each queue has its own bound and readiness key
+(`worker_ready:<queue>`), and the worker publishes readiness for every required
+source/check queue after the Discord bot connects. `response_queue` also drains
+pet jobs left there by older API versions. Admission failures report the
+target queue's depth/limit and an adaptive `Retry-After`. The 120-second
+generation budget includes time in the queue; the HTTP wait can expire
+independently, and a retry can fetch the same ID. The independent source
+consumers do not raise model capacity: `LLM_MAX_CONCURRENCY` on the client
+still bounds concurrent LM Studio work.
 
 Copy [`.env.example`](.env.example) to `api/.env`. Match the client Redis settings.
 The API reads this file relative to `main.py`.
@@ -146,6 +176,8 @@ The API reads this file relative to `main.py`.
 Retention and quota values are resolved at startup with `env > shared
 contract`. Both `api/main.py` and `client/bot/constants.py` read the same
 variables and contract defaults so the API and response worker stay in sync.
+Per-source queue bounds are contract values (`queue_limits`), not new
+environment variables; update the contract and tests together if tuning them.
 
 Bind the API to loopback when using Serve identity. Other processes on the server are trusted. A user-owned phone signed in to the allowed account can use the private HTTPS route. With this setting enabled, protected routes require that login or a valid desktop token. Leaving both settings empty retains the legacy unauthenticated local mode.
 

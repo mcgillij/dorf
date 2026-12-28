@@ -40,10 +40,12 @@ request state, and health heartbeats.
 ```
 
 - **`client/derfbot.py`** runs both Discord clients in one process. Each bot
-  loads its cogs and supervises its own asyncio workers (text response,
-  pet-check, pet-TTS, summarizer, voice-response, audio synthesis, playback,
-  voice control) with restart backoff. Workers are started once per process
-  after `on_ready` (specialized Discord workers are keyed per persona).
+  loads its cogs and supervises its own asyncio workers (Discord text
+  response, Android/desktop pet generation, pet-check, pet-TTS, summarizer,
+  voice-response, audio synthesis, playback, voice control) with restart
+  backoff. Workers are started once per process after `on_ready` (specialized
+  Discord workers are keyed per persona). Each response queue has exactly one
+  consumer task in that process.
 - **`client/whisper_worker.py`** is a separate process and holds the Redis
   singleton lock `whisper_worker_lock`; second instances exit rather than
   duplicate transcripts or speech.
@@ -67,15 +69,25 @@ request state, and health heartbeats.
 1. Godot or Android sends `POST /api/process_query` with `query`, optional
    `client` (`android`), optional follow-up `context`, optional `session_id`,
    and an `Idempotency-Key` header for retries. The API authenticates the
-   caller (desktop token or Tailscale login), enforces per-caller rate/queue
-   limits, records `pet_submission:<key>` for one hour, and pushes a queued
-   task to `response_queue` or `pet_check_queue` (built-in Service health /
-   GPU load checks bypass the model queue).
-2. The bot response worker claims the task, writes `request_stage:<id>` (and
-   `pet_stage:<id>` for mobile), runs a model/tool path within the shared
-   deadline, and publishes a result: `pet_result:<id>` for Android,
+   caller (desktop token or Tailscale login), enforces per-caller rate limits
+   and the target queue's bound, records `pet_submission:<key>` for one hour,
+   and pushes a queued task to its source queue:
+   - `pet_check_queue` for authenticated/mobile built-in Service health / GPU
+     load quick checks (no model call, bypasses generation);
+   - `response_android_queue` for Android generation;
+   - `response_desktop_queue` for desktop generation (authenticated or legacy
+     unauthenticated local mode; legacy quick-check text still uses the model);
+   - `response_queue` remains the Discord text queue and also drains older
+     pet jobs submitted by pre-R5 API versions.
+   Follow-up `context` requests always use the generation queue, never the
+   quick queue.
+2. Each queue has its own single bot consumer. The worker claims the task,
+   writes `request_stage:<id>` (and `pet_stage:<id>` for mobile), runs a
+   model/tool path within the shared deadline, and publishes a result based on
+   the task source, not the queue name: `pet_result:<id>` for Android,
    `pet_response:<id>` for Godot (with a synthesized pet WAV), or
-   `response:<id>` for Discord text.
+   `response:<id>` for Discord text. Legacy-queued pet tasks are identified by
+   their `source` field and keep working on `response_queue`.
 3. The API returns results via `/api/pet/requests/{id}` (mobile stage),
    `/api/fetch_response` or `/api/pet/requests/{id}` (result), and Godot
    polls `/api/pet/requests/{id}`/`/api/tts/{id}`. `/api/requests` exposes
@@ -119,9 +131,9 @@ context; owner-only diagnostics require `OWNER_DISCORD_ID`.
 uptime, required/optional worker heartbeats (`worker_ready:<queue>`), queue
 depths against contract limits, dead-letter counts, TTS markers, optional
 Whisper/LM Studio probes, optional Discord heartbeats, and component status;
-`GET /api/pet/status` checks auth, Redis, and the two pet queues. `just
-status`/`just check` combines these with local process discovery
-(`client/scripts/manage_stack.py`, `client/scripts/check_stack.py`).
+`GET /api/pet/status` checks auth, Redis, and every required source/check
+worker heartbeat. `just status`/`just check` combines these with local process
+discovery (`client/scripts/manage_stack.py`, `client/scripts/check_stack.py`).
 
 ## Redis contract
 
@@ -132,9 +144,11 @@ both `api/contract.py` and `client/bot/contract.py`.
 
 | Queue | Producer | Consumer(s) |
 |---|---|---|
-| `response_queue` | API desktop/Android submissions; Discord text jobs | Derf response worker (single consumer) |
-| `pet_check_queue` | API built-in phone checks | Derf pet-check worker |
-| `pet_tts_queue` | API mobile speech requests | Derf pet-TTS worker |
+| `response_queue` | Discord text jobs (Derf); legacy pet jobs from older APIs during rollout | Derf response worker (single consumer) |
+| `response_android_queue` | API Android generation submissions | Derf Android response worker (single consumer) |
+| `response_desktop_queue` | API desktop/Godot generation submissions (including legacy unauthenticated desktop) | Derf desktop response worker (single consumer) |
+| `pet_check_queue` | API quick checks (authenticated desktop and Android) | Derf pet-check worker (single consumer) |
+| `pet_tts_queue` | API mobile/desktop speech requests and desktop auto-TTS | Derf pet-TTS worker (single consumer) |
 | `response_nic_queue` | Nic Discord text jobs | Nic response worker |
 | `voice_response_queue` / `voice_nic_response_queue` | Whisper worker voice transcript jobs | Persona voice-response monitors |
 | `summarizer_queue` / `nic_summarizer_queue` | Unified pipeline for long answers | Persona summarizer workers |
@@ -145,6 +159,30 @@ both `api/contract.py` and `client/bot/contract.py`.
 | `whisper_inflight_queue` | Whisper worker claim | Whisper worker reaper/recovery |
 | `whisper_dead_queue` | Whisper failure/reject paths | Admin `!deadletters` / diagnostics (bounded 200) |
 | `voice_response_dead_queue` / `voice_speech_dead_queue` | Failed voice response/speech operations | Admin `!deadletters` / diagnostics (bounded 200) |
+
+### Source/priority semantics
+
+`shared/contract.json` maps roadmap source names in `queue_sources`
+(`discord` → `response_queue`, `android` → `response_android_queue`,
+`desktop` → `response_desktop_queue`, `quick` → `pet_check_queue`) and gives
+each source queue its own `queue_limits` entry and `worker_ready:<queue>`
+heartbeat key.
+
+- Quick checks bypass generation entirely on their own consumer.
+- Android and desktop generation have independent queues/consumers and do not
+  wait behind Discord text work or each other.
+- Fairness is bounded by per-queue admission limits (adaptive `Retry-After`
+  and `X-Queue-Depth`/`X-Queue-Limit` headers report the target queue), the
+  per-caller rate limit, and the per-caller queue cap within the target queue.
+- Independent consumers may wait concurrently, but actual model work remains
+  bounded by `LLM_MAX_CONCURRENCY` (`_chat_pool`) and the bounded tool pool;
+  do not run a second bot process to add workers because every queue assumes a
+  single consumer.
+- The worker writes stage/result/TTS state keyed by task source; cancellation,
+  purge, unified status, SSE, history, and admin requeue scan all response
+  queues (`response_queue`, `response_android_queue`,
+  `response_desktop_queue`, `pet_check_queue`) plus their `<queue>:inflight`
+  lists and `pet_tts_queue`.
 
 Speech queues use `<queue>:inflight` lists and `BLMOVE` claims so a crashed
 worker's claimed item is recoverable; text response workers also use the
@@ -164,7 +202,7 @@ worker's claimed item is recoverable; text response workers also use the
 | `client_rate:<caller>` | API | Fixed-window per-caller rate counter |
 | `summarizer:<id>` | Summarizer worker | Long-answer summary |
 | `mention_map:<id>` | Bot/worker | Discord mention placeholders restored in replies |
-| `worker_ready:<queue>` | Response/pet-Check/pet-TTS workers | Heartbeat TTL 15s |
+| `worker_ready:<queue>` | Response source/check workers (`response_queue`, `response_android_queue`, `response_desktop_queue`, `pet_check_queue`, etc.) | Heartbeat TTL 15s |
 | `tts_ready:<provider>`, `tts_error:<provider>` | TTS workers | Readiness TTL 15s / failure TTL 300s |
 | `discord_heartbeat:<bot>` | Bots | Gateway heartbeat TTL 15s |
 | `avatar_state` | Bot/metadata | Last avatar state |
