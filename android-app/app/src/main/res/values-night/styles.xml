@@ -1,0 +1,20 @@
+<resources>
+    <style name="DorfThemeBase">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:windowBackground">@color/canvas</item>
+        <item name="android:colorAccent">@color/sage</item>
+        <item name="android:textColorPrimary">@color/ink</item>
+        <item name="android:textColorSecondary">@color/muted_ink</item>
+        <item name="android:statusBarColor">@color/canvas</item>
+        <item name="android:navigationBarColor">@color/canvas</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/ConnectionDialogTheme</item>
+    </style>
+    <style name="ConnectionDialogTheme" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">@color/sage</item>
+        <item name="android:colorBackground">@color/surface</item>
+        <item name="android:buttonBarButtonStyle">@style/DialogAction</item>
+        <item name="android:textColorPrimary">@color/ink</item>
+        <item name="android:textColorSecondary">@color/muted_ink</item>
+    </style>
+</resources>

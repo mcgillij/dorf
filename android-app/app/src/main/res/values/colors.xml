@@ -1,10 +1,19 @@
 <resources>
-    <color name="canvas">#151B18</color>
-    <color name="surface">#202923</color>
-    <color name="surface_border">#3B493E</color>
-    <color name="ink">#F5F2E7</color>
-    <color name="muted_ink">#BDCBBC</color>
-    <color name="sage">#C4DDA5</color>
-    <color name="on_sage">#192814</color>
-    <color name="gold">#E7C299</color>
+    <!-- Light palette (default). The original dark palette lives in values-night. -->
+    <color name="canvas">#F7F5EE</color>
+    <color name="surface">#FFFDF8</color>
+    <color name="surface_border">#C6CEC3</color>
+    <color name="ink">#17221A</color>
+    <color name="muted_ink">#46564A</color>
+    <color name="sage">#3E6B2E</color>
+    <color name="on_sage">#FFFFFF</color>
+    <color name="gold">#855218</color>
+    <color name="pet_panel_start">#DCE8D2</color>
+    <color name="pet_panel_end">#EFF3E8</color>
+    <color name="send_ripple">#33000000</color>
+    <color name="pin_ripple">#333E6B2E</color>
+    <color name="action_text_disabled">#78857A</color>
+    <color name="send_surface_disabled">#C9D2C7</color>
+    <color name="send_text_disabled">#5D685E</color>
+    <color name="icon_background">#203028</color>
 </resources>

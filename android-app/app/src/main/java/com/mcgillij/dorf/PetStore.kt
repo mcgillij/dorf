@@ -2,6 +2,7 @@ package com.mcgillij.dorf
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.io.File
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
@@ -40,6 +41,9 @@ internal class PetStore(
 ) {
     private val appContext = context.applicationContext
     private val preferences = context.getSharedPreferences("dorf", Context.MODE_PRIVATE)
+    private val initialDefaultUrl = defaultUrl.let { url ->
+        runCatching { Server.fromInput(url).url }.getOrDefault(url)
+    }
     // Pin this screen to one base URL, including the path. A different Activity
     // or an upgrade can change the default while a write is still in flight.
     var serverUrl = (preferences.getString("server_url", null) ?: defaultUrl).let { url ->
@@ -76,6 +80,10 @@ internal class PetStore(
     var muted: Boolean
         get() = preferences.getBoolean("muted", false)
         set(value) { preferences.edit().putBoolean("muted", value).apply() }
+
+    var appearance: AppearanceMode
+        get() = AppearanceMode.fromStorage(preferences.getString(AppearanceMode.KEY, null))
+        set(value) { preferences.edit().putString(AppearanceMode.KEY, value.storage).apply() }
 
     fun server(): Server? = serverUrl.takeIf { it.isNotBlank() }?.let(Server::fromInput)
 
@@ -214,29 +222,37 @@ internal class PetStore(
         return Answer(id, preferences.getString("answer_text", "").orEmpty(), preferences.getString("answer_prompt", null))
     }
 
-    fun recentReplies(): List<Answer> {
-        val encoded = preferences.getString(historyKey, null) ?: return listOfNotNull(legacyAnswer())
+    fun recentReplies(): List<Answer> = recentRepliesFor(serverUrl)
+
+    private fun recentRepliesFor(url: String): List<Answer> {
+        val encoded = preferences.getString("reply_history:$url", null)
+        if (encoded == null) return if (url == serverUrl) listOfNotNull(legacyAnswer()) else emptyList()
         val items = try {
             JSONArray(encoded)
         } catch (_: org.json.JSONException) {
             return emptyList()
         }
-        return buildList {
-            for (i in 0 until minOf(items.length(), HISTORY_LIMIT)) {
-                val entry = items.optJSONObject(i) ?: continue
-                val id = entry.optString("id")
-                val text = entry.opt("text") as? String ?: continue
-                if (id.matches(DorfApi.REQUEST_ID)) add(
-                    Answer(
-                        id, text, entry.opt("prompt") as? String,
-                        ResultCard.read(entry.optJSONObject("card")),
-                        entry.optBoolean("speech_on_demand"),
-                        parseLinks(entry.optJSONArray("links")),
-                        entry.optLong("saved_at", 0L),
-                    )
-                )
-            }
+        return parseHistory(items)
+    }
+
+    private fun parseHistory(items: JSONArray): List<Answer> = buildList {
+        for (i in 0 until minOf(items.length(), HISTORY_LIMIT)) {
+            parseAnswer(items.optJSONObject(i))?.let(::add)
         }
+    }
+
+    private fun parseAnswer(entry: JSONObject?): Answer? {
+        entry ?: return null
+        val id = entry.optString("id")
+        val text = entry.opt("text") as? String ?: return null
+        if (!id.matches(DorfApi.REQUEST_ID)) return null
+        return Answer(
+            id, text, entry.opt("prompt") as? String,
+            ResultCard.read(entry.optJSONObject("card")),
+            entry.optBoolean("speech_on_demand"),
+            parseLinks(entry.optJSONArray("links")),
+            entry.optLong("saved_at", 0L),
+        )
     }
 
     private fun parseLinks(array: JSONArray?): List<String> {
@@ -251,18 +267,20 @@ internal class PetStore(
         }.distinctBy { it.lowercase() }.take(5)
     }
 
-    private fun encodeHistory(entries: List<Answer>): String {
+    private fun encodeHistory(entries: List<Answer>): String = encodeHistoryArray(entries).toString()
+
+    private fun encodeHistoryArray(entries: List<Answer>): JSONArray {
         val array = JSONArray()
-        for (entry in entries) {
-            val links = JSONArray()
-            for (link in entry.links) links.put(link)
-            array.put(
-                JSONObject().put("id", entry.id).put("text", entry.text).put("prompt", entry.prompt)
-                    .put("card", entry.card?.json()).put("speech_on_demand", entry.speechOnDemand)
-                    .put("links", links).put("saved_at", entry.savedAt)
-            )
-        }
-        return array.toString()
+        for (entry in entries) array.put(answerJson(entry))
+        return array
+    }
+
+    private fun answerJson(entry: Answer): JSONObject {
+        val links = JSONArray()
+        for (link in entry.links) links.put(link)
+        return JSONObject().put("id", entry.id).put("text", entry.text).put("prompt", entry.prompt)
+            .put("card", entry.card?.json()).put("speech_on_demand", entry.speechOnDemand)
+            .put("links", links).put("saved_at", entry.savedAt)
     }
 
     private fun SharedPreferences.Editor.removeLegacyAnswer() =
@@ -299,6 +317,17 @@ internal class PetStore(
         committed
     }
 
+    /** Restore a deleted reply at its old position for undo. */
+    fun restoreReply(reply: Answer, index: Int = 0): Boolean = synchronized(lock) {
+        val remaining = recentReplies().filter { it.id != reply.id }
+        val restored = remaining.toMutableList().apply {
+            add(index.coerceIn(0, size), reply)
+        }.take(HISTORY_LIMIT)
+        val committed = preferences.edit().putString(historyKey, encodeHistory(restored)).commit()
+        if (committed) pruneAudioCache()
+        committed
+    }
+
     /** Remove cached WAV files that no longer belong to a saved reply. */
     fun pruneAudioCache(): Int {
         val directory = appContext.cacheDir ?: return 0
@@ -312,11 +341,220 @@ internal class PetStore(
         return removed
     }
 
+    fun audioCacheFiles(): List<File> = appContext.cacheDir?.listFiles().orEmpty()
+        .filter { it.isFile && ((it.name.startsWith("dorf-") && it.name.endsWith(".wav")) ||
+            (it.name.startsWith("speech-") && it.name.endsWith(".tmp"))) }
+
+    fun audioCacheStats(): Pair<Int, Long> {
+        val files = audioCacheFiles()
+        return files.size to files.sumOf { it.length() }
+    }
+
+    /** Remove every cached reply WAV and stale speech download on this device. */
+    fun clearAudioCache(): Int {
+        val files = audioCacheFiles()
+        var removed = 0
+        for (file in files) if (file.delete()) removed++
+        return removed
+    }
+
+    /** Remove cached WAV files that do not match any reply in any saved server. */
+    fun pruneOrphanedAudio(): Int {
+        val directory = appContext.cacheDir ?: return 0
+        val active = buildSet {
+            for (url in savedServers()) {
+                val prefix = "dorf-${UUID.nameUUIDFromBytes(url.toByteArray())}-"
+                for (reply in recentRepliesFor(url)) add("$prefix${reply.id}.wav")
+            }
+        }
+        var removed = 0
+        for (file in directory.listFiles().orEmpty()) {
+            if (!file.isFile || !file.name.startsWith("dorf-") || !file.name.endsWith(".wav")) continue
+            if (file.name !in active && file.delete()) removed++
+        }
+        for (file in directory.listFiles().orEmpty()) {
+            if (file.isFile && file.name.startsWith("speech-") && file.name.endsWith(".tmp") && file.delete()) removed++
+        }
+        return removed
+    }
+
+    fun clearAllLocalData(): Boolean = synchronized(lock) {
+        val cleared = preferences.edit().clear().commit()
+        if (!cleared) return false
+        serverUrl = initialDefaultUrl
+        for (file in audioCacheFiles()) file.delete()
+        true
+    }
+
+    fun exportData(): JSONObject = synchronized(lock) {
+        val urls = (savedServers() + preferences.all.keys.mapNotNull { key ->
+            when {
+                key.startsWith("reply_history:") -> key.removePrefix("reply_history:")
+                key.startsWith("draft:") -> key.removePrefix("draft:")
+                key.startsWith("pins:") -> key.removePrefix("pins:")
+                else -> null
+            }
+        }).filter { it.isNotBlank() }.distinct()
+        val servers = JSONObject()
+        for (url in urls) {
+            val entry = JSONObject()
+            entry.put("draft", preferences.getString("draft:$url", "").orEmpty())
+            preferences.getString("reply_context:$url", null)?.let { encoded ->
+                runCatching { entry.put("reference", JSONObject(encoded)) }
+            }
+            val pins = runCatching { JSONArray(preferences.getString("pins:$url", "[]")) }.getOrNull() ?: JSONArray()
+            entry.put("pins", pins)
+            entry.put("history", encodeHistoryArray(recentRepliesFor(url)))
+            preferences.getString("capabilities:$url", null)?.let { encoded ->
+                runCatching { entry.put("capabilities", JSONObject(encoded)) }
+            }
+            preferences.getString("memory_session:$url", null)?.let { session ->
+                if (session.matches(DorfApi.SESSION_ID)) entry.put("memory_session", session)
+            }
+            servers.put(url, entry)
+        }
+        JSONObject()
+            .put("format", EXPORT_FORMAT)
+            .put("version", EXPORT_VERSION)
+            .put("exported_at", System.currentTimeMillis())
+            .put("appearance", appearance.storage)
+            .put("muted", muted)
+            .put("current_server", serverUrl.takeIf { it.isNotBlank() })
+            .put("unassigned_draft", unassignedDraft)
+            .put("servers", servers)
+    }
+
+    /** Replace local settings and history from a backup created by [exportData]. */
+    fun importData(encoded: String): Boolean {
+        val root = runCatching { JSONObject(encoded) }.getOrNull() ?: return false
+        if (root.optString("format") != EXPORT_FORMAT || root.optInt("version", 0) != EXPORT_VERSION) return false
+        val servers = root.optJSONObject("servers") ?: return false
+        val parsed = buildList {
+            val keys = servers.keys()
+            while (keys.hasNext()) {
+                val raw = keys.next()
+                val normalized = runCatching { Server.fromInput(raw).url }.getOrNull() ?: continue
+                val entry = servers.optJSONObject(raw) ?: continue
+                val history = entry.optJSONArray("history")?.let { parseHistory(it) } ?: emptyList()
+                val pins = buildList {
+                    val array = entry.optJSONArray("pins") ?: return@buildList
+                    for (i in 0 until array.length()) {
+                        val value = array.optString(i).trim()
+                        if (value.isNotEmpty()) add(PinCatalog.canonical(value))
+                    }
+                }.distinct().take(3)
+                val reference = entry.optJSONObject("reference")?.let { value ->
+                    runCatching { ReplyReference.read(value)?.json()?.toString() }.getOrNull()
+                }
+                val capabilities = entry.optJSONObject("capabilities")?.let { value ->
+                    runCatching { ServerCapabilities.parse(value).json().toString() }.getOrNull()
+                }
+                val session = (entry.opt("memory_session") as? String)
+                    ?.takeIf { it.matches(DorfApi.SESSION_ID) }
+                add(
+                    ImportedServer(
+                        normalized,
+                        entry.optString("draft"),
+                        reference,
+                        pins,
+                        history,
+                        capabilities,
+                        session,
+                    )
+                )
+            }
+        }
+        if (servers.length() > 0 && parsed.isEmpty()) return false
+        val importedCurrent = root.opt("current_server") as? String
+        val current = parsed.firstOrNull { it.url == runCatching { Server.fromInput(importedCurrent.orEmpty()).url }.getOrNull() }
+            ?: parsed.firstOrNull { it.url == serverUrl }
+            ?: parsed.firstOrNull()
+        synchronized(lock) {
+            val editor = preferences.edit()
+            for (key in preferences.all.keys.toList()) {
+                if (key.startsWith("reply_history:") || key.startsWith("draft:") ||
+                    key.startsWith("pins:") || key.startsWith("reply_context:") ||
+                    key.startsWith("capabilities:") || key.startsWith("memory_session:") ||
+                    key.startsWith("pending:")
+                ) editor.remove(key)
+            }
+            editor.remove("pending").remove("answer_id").remove("answer_text").remove("answer_prompt")
+            editor.remove("unassigned_draft")
+            val savedUrls = parsed.map { it.url }
+            editor.putString("saved_servers", JSONArray(savedUrls.take(SAVED_SERVER_LIMIT)).toString())
+            editor.putString("server_url", current?.url ?: initialDefaultUrl)
+            if (current != null) {
+                if (current.draft.isNotEmpty()) editor.putString("draft:${current.url}", current.draft)
+                current.reference?.let { editor.putString("reply_context:${current.url}", it) }
+            }
+            for (server in parsed) {
+                editor.putString("draft:${server.url}", server.draft)
+                server.reference?.let { editor.putString("reply_context:${server.url}", it) }
+                editor.putString("pins:${server.url}", JSONArray(server.pins).toString())
+                editor.putString("reply_history:${server.url}", encodeHistory(server.history))
+                server.capabilities?.let { editor.putString("capabilities:${server.url}", it) }
+                server.session?.let { editor.putString("memory_session:${server.url}", it) }
+            }
+            val appearance = root.opt("appearance") as? String
+            editor.putString(AppearanceMode.KEY, AppearanceMode.fromStorage(appearance).storage)
+            editor.putBoolean("muted", root.optBoolean("muted", false))
+            (root.opt("unassigned_draft") as? String)?.takeIf { it.isNotBlank() }?.let {
+                editor.putString("unassigned_draft", it)
+            }
+            if (!editor.commit()) return false
+            serverUrl = current?.url ?: initialDefaultUrl
+        }
+        pruneOrphanedAudio()
+        return true
+    }
+
+    fun localDataSummary(): LocalDataSummary {
+        val (files, bytes) = audioCacheStats()
+        val active = buildSet {
+            for (url in savedServers()) {
+                val prefix = "dorf-${UUID.nameUUIDFromBytes(url.toByteArray())}-"
+                for (reply in recentRepliesFor(url)) add("$prefix${reply.id}.wav")
+            }
+        }
+        val orphans = appContext.cacheDir?.listFiles().orEmpty().count {
+            it.isFile && it.name.startsWith("dorf-") && it.name.endsWith(".wav") && it.name !in active
+        }
+        return LocalDataSummary(
+            replies = recentReplies().size,
+            pins = pinnedIds().size,
+            servers = savedServers().count { it.isNotBlank() },
+            audioFiles = files,
+            audioBytes = bytes,
+            orphanAudioFiles = orphans,
+        )
+    }
+
     private companion object {
+        const val EXPORT_FORMAT = "dorf-backup"
+        const val EXPORT_VERSION = 1
         // Stores for multiple windows share the same preferences and transaction lock.
         val lock = Any()
         const val SAVED_SERVER_LIMIT = 10
     }
 }
+
+private data class ImportedServer(
+    val url: String,
+    val draft: String,
+    val reference: String?,
+    val pins: List<String>,
+    val history: List<Answer>,
+    val capabilities: String?,
+    val session: String?,
+)
+
+internal data class LocalDataSummary(
+    val replies: Int,
+    val pins: Int,
+    val servers: Int,
+    val audioFiles: Int,
+    val audioBytes: Long,
+    val orphanAudioFiles: Int,
+)
 
 private const val HISTORY_LIMIT = 20

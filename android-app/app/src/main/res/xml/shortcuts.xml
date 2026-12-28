@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="dictate"
+        android:enabled="true"
+        android:exported="true"
+        android:shortcutShortLabel="@string/shortcut_dictate_short"
+        android:shortcutLongLabel="@string/shortcut_dictate_long">
+        <intent
+            android:action="com.mcgillij.dorf.action.DICTATE"
+            android:targetClass="com.mcgillij.dorf.MainActivity"
+            android:targetPackage="com.mcgillij.dorf" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="pins"
+        android:enabled="true"
+        android:exported="true"
+        android:shortcutShortLabel="@string/shortcut_pins_short"
+        android:shortcutLongLabel="@string/shortcut_pins_long">
+        <intent
+            android:action="com.mcgillij.dorf.action.PINS"
+            android:targetClass="com.mcgillij.dorf.MainActivity"
+            android:targetPackage="com.mcgillij.dorf" />
+    </shortcut>
+</shortcuts>
