@@ -92,6 +92,26 @@ export_path := "dist/dorf.x86_64"
 @test:
     bash scripts/verify.sh client-test api-test script-test
 
+# Run only the client pytest suite with coverage.
+@test-client:
+    bash scripts/verify.sh client-test
+
+# Run only the API pytest suite with coverage.
+@test-api:
+    bash scripts/verify.sh api-test
+
+# Run the headless Godot smoke and desktop pet regression.
+@test-godot:
+    bash scripts/verify.sh godot
+
+# Run Android preflight tests, JVM/Robolectric tests, lint, and debug APK.
+@test-android:
+    bash scripts/verify.sh android
+
+# Run client/API/e2e suites that use disposable Docker Redis containers.
+@test-e2e:
+    bash scripts/verify.sh client-redis-test api-redis-test e2e-redis-test
+
 # Lint client, API, root scripts/tests, shell scripts, version and dependency drift.
 @lint:
     bash scripts/verify.sh client-lint

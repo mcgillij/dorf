@@ -147,6 +147,36 @@ jobs:
       - name: Script tests
         run: bash scripts/verify.sh script-test
 
+  e2e-redis-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Install Poetry
+        run: python -m pip install "poetry==$POETRY_VERSION" "platformdirs==4.5.1"
+      - name: Cache Poetry environments
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pypoetry
+          key: poetry-e2e-${{ runner.os }}-${{ env.POETRY_VERSION }}-${{ hashFiles('.python-version', 'api/poetry.lock', 'client/poetry.lock') }}
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y portaudio19-dev
+      - name: Install API and client dependencies
+        run: |
+          (cd api && poetry check --lock && poetry install --no-interaction)
+          (cd client && poetry check --lock && poetry install --no-interaction)
+      - name: Resolve virtualenv interpreters
+        run: |
+          api_python="$(cd api && poetry run python -c 'import sys; print(sys.executable)')"
+          client_python="$(cd client && poetry run python -c 'import sys; print(sys.executable)')"
+          echo "DORF_E2E_API_PYTHON=$api_python" >> "$GITHUB_ENV"
+          echo "DORF_E2E_CLIENT_PYTHON=$client_python" >> "$GITHUB_ENV"
+      - name: End-to-end queue test on disposable Redis
+        run: bash scripts/verify.sh e2e-redis-test
+
   android:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

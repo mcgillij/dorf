@@ -76,8 +76,6 @@ def check(target: SplitResult, token: str) -> tuple[bool, str]:
         return False, "The server returned an unexpected readiness response. Check the Serve target."
     if status == 503:
         detail = result.get("detail")
-        if detail == "The server has no pet API token configured":
-            return False, "The API has no pet token configured. Check DORF_API_TOKEN on the server."
         if detail == "Pet authentication is not configured":
             return False, "Configure the allowed Tailscale login or a desktop token on the API."
         if detail == "The request queue is unavailable":

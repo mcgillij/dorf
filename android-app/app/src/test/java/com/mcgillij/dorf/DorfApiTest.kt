@@ -399,6 +399,77 @@ class DorfApiTest {
     }
 
     @Test
+    fun `network dns tls and timeout failures map to distinct diagnostic categories`() {
+        val cases = listOf(
+            Triple<java.io.IOException, FailureCategory, Boolean>(
+                java.net.UnknownHostException("pet.example"), FailureCategory.DNS, true,
+            ),
+            Triple<java.io.IOException, FailureCategory, Boolean>(
+                javax.net.ssl.SSLHandshakeException("bad certificate"), FailureCategory.TLS, false,
+            ),
+            Triple<java.io.IOException, FailureCategory, Boolean>(
+                java.net.SocketTimeoutException("slow"), FailureCategory.TIMEOUT, true,
+            ),
+            Triple<java.io.IOException, FailureCategory, Boolean>(
+                java.net.ConnectException("refused"), FailureCategory.NETWORK, true,
+            ),
+        )
+        for ((thrown, category, retryable) in cases) {
+            val api = DorfApi(Server.fromInput("https://pet.example")) { uri ->
+                object : java.net.HttpURLConnection(uri.toURL()) {
+                    override fun disconnect() = Unit
+                    override fun usingProxy() = false
+                    override fun connect() = throw thrown
+                    override fun getResponseCode(): Int = throw thrown
+                }
+            }
+            val failure = assertThrows(ApiFailure::class.java) { api.checkConnection(ApiCall()) }
+            assertEquals(category, failure.category)
+            assertEquals(retryable, failure.retryable)
+            assertTrue(!failure.details.isNullOrBlank())
+        }
+    }
+
+    @Test
+    fun `remaining HTTP statuses map to structured diagnostic categories`() {
+        val cases = listOf(
+            Triple(401, """{"detail":"Invalid or missing token"}""", FailureCategory.AUTH) to false,
+            Triple(403, """{"detail":"Tailscale account not allowed"}""", FailureCategory.AUTH) to false,
+            Triple(404, """{"detail":"Request expired or unknown"}""", FailureCategory.CLIENT) to false,
+            Triple(409, """{"detail":"Idempotency-Key already used"}""", FailureCategory.CLIENT) to false,
+            Triple(422, """{"detail":"Invalid query request"}""", FailureCategory.CLIENT) to false,
+            Triple(504, """{"detail":"Timed out waiting for a response"}""", FailureCategory.TIMEOUT) to true,
+            Triple(503, """{"detail":"Request worker unavailable","code":"worker_offline"}""", FailureCategory.WORKER_OFFLINE) to true,
+            Triple(500, """{"detail":"Internal sync failure"}""", FailureCategory.SERVER) to true,
+        )
+        for ((input, retryable) in cases) {
+            val (status, body, category) = input
+            withServer({ Reply(status, body, headers = mapOf("Retry-After" to "3")) }) { api, _ ->
+                val failure = assertThrows(ApiFailure::class.java) { api.checkConnection(ApiCall()) }
+                assertEquals(category, failure.category)
+                assertEquals(status, failure.status)
+                assertEquals(retryable, failure.retryable)
+                assertTrue(!failure.details.isNullOrBlank())
+                if (status == 503) assertEquals("worker_offline", failure.code)
+            }
+        }
+    }
+
+    @Test
+    fun `mapped failure messages distinguish worker offline and unreadable responses`() {
+        withServer({ Reply(503, """{"detail":"Request worker unavailable","code":"worker_offline"}""") }) { api, _ ->
+            val failure = assertThrows(ApiFailure::class.java) { api.checkConnection(ApiCall()) }
+            assertTrue(failure.message!!.contains("reply worker is offline"))
+        }
+        withServer({ Reply(200, "<html>not json</html>") }) { api, _ ->
+            val failure = assertThrows(ApiFailure::class.java) { api.checkConnection(ApiCall()) }
+            assertEquals(FailureCategory.SERVER, failure.category)
+            assertTrue(failure.message!!.contains("unreadable response"))
+            assertEquals("<html>not json</html>", failure.details)
+        }
+    }
+
+    @Test
     fun `structured failures expose category code retry-after and details`() {
         withServer({
             Reply(

@@ -16,7 +16,7 @@ import wave
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PREFIXES = ("/legacy", "/retry", "/small")
+PREFIXES = ("/legacy", "/retry", "/small", "/badhealth", "/versiononly")
 
 
 def wav():
@@ -95,6 +95,12 @@ class PetApi(BaseHTTPRequestHandler):
                 # Lose the first acknowledgement after accepting the prompt.
                 self.close_connection = True
                 return
+            if data["query"] == "reject-422":
+                self.reply({"detail": "Query exceeds 4000 characters"}, 422)
+                return
+            if data["query"] == "retry-503":
+                self.reply({"detail": "Service temporarily unavailable"}, 503)
+                return
             request_id = re.sub(r"\s+", "-", data["query"].strip().lower())
             self.server.query_by_id[request_id] = data["query"]
             self.reply({"unique_id": request_id})
@@ -108,6 +114,15 @@ class PetApi(BaseHTTPRequestHandler):
                     "response": "See [docs](https://example.com/docs) and https://example.com/extra",
                     "links": ["https://example.com/source"],
                 })
+            elif unique_id == "recover-ok":
+                self.reply({
+                    "response": "Recovered https://example.com/recovered",
+                    "links": [],
+                })
+            elif unique_id == "recover-gone":
+                self.reply({"detail": "Request expired or unknown"}, 404)
+            elif unique_id == "speech-429":
+                self.reply({"response": "quiet cooldown", "speech_on_demand": True})
             elif prefix == "/legacy" and unique_id == "legacy-link":
                 self.reply({"response": "Visit https://example.com/legacy for details"})
             elif unique_id == "quiet-new":
@@ -127,6 +142,14 @@ class PetApi(BaseHTTPRequestHandler):
         elif path.startswith("/api/pet/requests/") and path.endswith("/speech"):
             request_id = path.split("/")[-2]
             self.server.speech_requests.append(request_id)
+            if request_id == "speech-429":
+                self.server.speech_cool[request_id] += 1
+                if self.server.speech_cool[request_id] == 1:
+                    self.reply(
+                        {"detail": "Speech retry cooling down"}, 429,
+                        headers={"Retry-After": "7"},
+                    )
+                    return
             self.reply({"status": "accepted"}, 202)
         else:
             self.send_error(404)
@@ -134,7 +157,7 @@ class PetApi(BaseHTTPRequestHandler):
     def do_GET(self):
         prefix, path = self._route()
         if path == "/api/capabilities":
-            if prefix in ("/legacy", "/retry"):
+            if prefix in ("/legacy", "/retry", "/versiononly"):
                 self.reply({"detail": "Not Found"}, 404)
             elif prefix == "/small":
                 caps = json.loads(json.dumps(CAPABILITIES))
@@ -148,6 +171,9 @@ class PetApi(BaseHTTPRequestHandler):
             else:
                 self.reply(CAPABILITIES)
         elif path == "/api/health":
+            if prefix == "/badhealth":
+                self.reply({"detail": "Redis unreachable"}, 503)
+                return
             self.reply({
                 "status": "ok",
                 "redis": True,
@@ -230,6 +256,7 @@ def main():
             server.requests = []
             server.cancels = []
             server.speech_requests = []
+            server.speech_cool = Counter()
             server.status_polls = Counter()
             server.cancel_ready = {}
             server.query_by_id = {}
@@ -270,6 +297,7 @@ def main():
             "stage-me", "linked", "more detail", "GPU load",
             "Service health", "legacy-slow", "legacy-link",
             "cancel-me", "cancel-404", "cancel-409", "quiet-new", "hidden-reply",
+            "reject-422", "retry-503", "retry-503", "speech-429",
         ], queries
         assert server.prompts[0][0] and server.prompts[0] == server.prompts[1]
         assert len(server.sessions) == len(server.prompts)

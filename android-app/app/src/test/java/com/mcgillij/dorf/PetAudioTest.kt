@@ -1,0 +1,150 @@
+package com.mcgillij.dorf
+
+import android.content.Context
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.os.Looper
+import java.io.File
+import java.util.concurrent.TimeUnit
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowAudioManager
+import org.robolectric.shadows.ShadowMediaPlayer
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class PetAudioTest {
+    private val context: Context get() = RuntimeEnvironment.getApplication()
+
+    @Before
+    fun configureMedia() {
+        ShadowMediaPlayer.resetStaticState()
+        ShadowAudioManager.reset()
+        ShadowMediaPlayer.setMediaInfoProvider {
+            ShadowMediaPlayer.MediaInfo(10_000, 0)
+        }
+    }
+
+    @After
+    fun clearMedia() {
+        ShadowMediaPlayer.setCreateListener(null)
+        ShadowMediaPlayer.resetStaticState()
+        ShadowAudioManager.reset()
+    }
+
+    @Test
+    fun `play requests focus prepares and stops on completion`() {
+        val file = File(context.cacheDir, "reply.wav").apply { writeText("wav") }
+        shadowOf(context.getSystemService(AudioManager::class.java))
+            .setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        var changes = 0
+        var errors = 0
+        var shadow: ShadowMediaPlayer? = null
+        ShadowMediaPlayer.setCreateListener { _, created -> shadow = created }
+        val audio = PetAudio(context, { changes++ }, { errors++ })
+
+        audio.play(file)
+        shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
+        assertTrue(audio.active)
+        val created = requireNotNull(shadow)
+        assertTrue(created.isPrepared)
+        assertTrue(created.isReallyPlaying)
+        assertEquals(ShadowMediaPlayer.State.STARTED, created.state)
+        assertTrue(changes >= 1)
+        assertEquals(0, errors)
+
+        created.invokeCompletionListener()
+        assertFalse(audio.active)
+        assertEquals(ShadowMediaPlayer.State.END, created.state)
+        val manager = shadowOf(context.getSystemService(AudioManager::class.java))
+        assertTrue(manager.lastAbandonedAudioFocusRequest != null)
+        assertTrue(file.exists())
+    }
+
+    @Test
+    fun `stop releases playback and abandons audio focus`() {
+        val file = File(context.cacheDir, "stop.wav").apply { writeText("wav") }
+        shadowOf(context.getSystemService(AudioManager::class.java))
+            .setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        var changes = 0
+        var shadow: ShadowMediaPlayer? = null
+        ShadowMediaPlayer.setCreateListener { _, created -> shadow = created }
+        val audio = PetAudio(context, { changes++ }, {})
+
+        audio.play(file)
+        shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
+        val created = requireNotNull(shadow)
+        assertTrue(created.isReallyPlaying)
+        val before = changes
+        audio.stop()
+        assertFalse(audio.active)
+        assertTrue(changes > before)
+        val manager = shadowOf(context.getSystemService(AudioManager::class.java))
+        assertTrue(manager.lastAbandonedAudioFocusRequest != null)
+        assertTrue(file.exists())
+    }
+
+    @Test
+    fun `denied audio focus reports an error without opening the file`() {
+        val file = File(context.cacheDir, "denied.wav").apply { writeText("wav") }
+        val manager = shadowOf(context.getSystemService(AudioManager::class.java))
+        manager.setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        var changes = 0
+        var errors = 0
+        val audio = PetAudio(context, { changes++ }, { errors++ })
+
+        audio.play(file)
+        assertFalse(audio.active)
+        assertEquals(1, errors)
+        assertEquals(1, changes)
+        assertTrue(file.exists())
+        assertNull(manager.lastAbandonedAudioFocusRequest)
+    }
+
+    @Test
+    fun `invalid audio source reports an error and deletes the bad file`() {
+        val file = File(context.cacheDir, "broken.wav").apply { writeText("not wav") }
+        shadowOf(context.getSystemService(AudioManager::class.java))
+            .setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        var errors = 0
+        val audio = PetAudio(context, {}, { errors++ })
+        ShadowMediaPlayer.setMediaInfoProvider {
+            throw IllegalArgumentException("bad media")
+        }
+
+        audio.play(file)
+        assertFalse(audio.active)
+        assertEquals(1, errors)
+        assertFalse(file.exists())
+    }
+
+    @Test
+    fun `media errors stop playback delete the file and report once`() {
+        val file = File(context.cacheDir, "malformed.wav").apply { writeText("wav") }
+        shadowOf(context.getSystemService(AudioManager::class.java))
+            .setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        var errors = 0
+        var shadow: ShadowMediaPlayer? = null
+        ShadowMediaPlayer.setCreateListener { _, created -> shadow = created }
+        val audio = PetAudio(context, {}, { errors++ })
+
+        audio.play(file)
+        shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
+        val created = requireNotNull(shadow)
+        assertTrue(audio.active)
+        created.invokeErrorListener(MediaPlayer.MEDIA_ERROR_UNKNOWN, MediaPlayer.MEDIA_ERROR_MALFORMED)
+        assertFalse(audio.active)
+        assertEquals(1, errors)
+        assertFalse(file.exists())
+    }
+}

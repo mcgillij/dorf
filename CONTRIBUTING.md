@@ -65,6 +65,12 @@ bash scripts/verify.sh api-test
 bash scripts/verify.sh script-test
 bash scripts/verify.sh godot
 bash scripts/verify.sh android
+bash scripts/verify.sh e2e-redis-test
+just test-client      # same as verify.sh client-test
+just test-api         # same as verify.sh api-test
+just test-godot       # same as verify.sh godot
+just test-android     # same as verify.sh android
+just test-e2e         # all disposable-Redis suites (client/API/end-to-end)
 python3 scripts/version.py check
 python3 scripts/deps_check.py
 python3 scripts/security_scan.py
@@ -118,6 +124,9 @@ signing secrets are added.
 
 Keep changes scoped, preserve existing roadmap/review fixes, and update docs
 and tests together. Never point tests at live Redis, Discord, or production
-databases; use the fakeredis fixtures or `scripts/run-redis-tests.sh` (disposable
-container). Exercise schema migrations on copies, keep rollback backups, and
-follow [docs/upgrade.md](docs/upgrade.md) for queue or migration changes.
+databases; use the fakeredis fixtures, `scripts/run-redis-tests.sh`, or
+`scripts/run-e2e-redis-tests.sh` (disposable containers). The end-to-end job
+needs both Poetry environments installed; set `DORF_E2E_API_PYTHON` and
+`DORF_E2E_CLIENT_PYTHON` when their interpreters are outside `api/.venv` and
+`client/.venv`. Exercise schema migrations on copies, keep rollback backups,
+and follow [docs/upgrade.md](docs/upgrade.md) for queue or migration changes.

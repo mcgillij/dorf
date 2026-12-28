@@ -28,7 +28,7 @@ Run the JVM tests, lint, and APK build from `android-app/`:
 ANDROID_HOME=/opt/android-sdk ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 ```
 
-The JVM tests cover authentication, recovery from saved requests, capability discovery and fallback, unified request state, server cancellation outcomes, links and markdown rendering, pin editing, saved-server switching, structured diagnostics, history persistence, WAV downloads and request polling against a loopback HTTPS server. Local Android tests use Robolectric to exercise URL persistence and migration from token-based connections. Add `--offline` once Gradle has cached the test and lint dependencies. The preflight CLI has its own loopback tests and requires Python 3.11 or newer and OpenSSL to run them.
+The JVM tests cover authentication, recovery from saved requests, capability discovery and fallback, unified request state, server cancellation outcomes, links and markdown rendering, pin editing and replacement dialogs, saved-server switching, structured diagnostics and error categories, history deletion/persistence, WAV downloads and request polling against a loopback HTTPS server. Robolectric tests also cover playback focus/completion/error cleanup in `PetAudio`, URL persistence, and migration from token-based connections. Add `--offline` once Gradle has cached the test and lint dependencies. The preflight CLI has its own loopback tests plus a contract test against the API readiness detail strings; it requires Python 3.11 or newer and OpenSSL. From the repository root, `just test-android` runs the preflight tests, Gradle unit tests, lint, and debug APK together.
 
 ```sh
 python3 -m unittest discover -s tests
