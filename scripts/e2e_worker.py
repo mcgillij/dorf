@@ -120,6 +120,8 @@ async def main() -> int:
     bot = StubBot()
     tasks = [
         asyncio.create_task(worker.process_derf_response_queue(bot)),
+        asyncio.create_task(worker.process_android_response_queue(bot)),
+        asyncio.create_task(worker.process_desktop_response_queue(bot)),
         asyncio.create_task(worker.process_pet_check_queue(bot)),
         asyncio.create_task(worker.pet_tts_task(bot)),
     ]

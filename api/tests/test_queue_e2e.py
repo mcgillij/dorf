@@ -131,8 +131,10 @@ def live(tmp_path_factory):
                     )
                 return db.exists(
                     f"worker_ready:{main.RESPONSE_QUEUE}",
+                    f"worker_ready:{main.ANDROID_RESPONSE_QUEUE}",
+                    f"worker_ready:{main.DESKTOP_RESPONSE_QUEUE}",
                     f"worker_ready:{main.PET_CHECK_QUEUE}",
-                ) == 2
+                ) == 4
 
             wait_until(ready, timeout=30.0, interval=0.1)
             with TestClient(main.app, headers={"X-Dorf-Token": TOKEN}) as client:
@@ -187,7 +189,7 @@ def test_desktop_stage_sse_fetch_and_speech(live):
 
     state = client.get(f"/api/requests/{request_id}").json()
     assert state["source"] == "godot"
-    assert state["queue"] == main.RESPONSE_QUEUE
+    assert state["queue"] == main.DESKTOP_RESPONSE_QUEUE
     assert state["stage"] in ("queued", "working", "generating", "ready")
     assert state["request_id"] == request_id
     assert state["queued_at"] and state["updated_at"]
@@ -257,7 +259,7 @@ def test_android_idempotency_retry_conflict_and_quick_check(live):
     # Retrying the acknowledged submission after completion stays idempotent.
     after = client.post("/api/process_query", json=payload, headers=headers)
     assert after.status_code == 200 and after.json()["unique_id"] == request_id
-    assert live["db"].llen(main.RESPONSE_QUEUE) == 0
+    assert live["db"].llen(main.ANDROID_RESPONSE_QUEUE) == 0
 
     speech = client.post(f"/api/pet/requests/{request_id}/speech")
     assert speech.status_code == 202, speech.text
@@ -363,7 +365,7 @@ def test_malformed_jobs_are_dead_lettered_and_do_not_block_valid_work(live):
         ex=3600,
     )
     db.lpush(
-        main.RESPONSE_QUEUE,
+        main.ANDROID_RESPONSE_QUEUE,
         json.dumps({
             "unique_id": malformed_id,
             "source": "android",
