@@ -210,7 +210,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
           path: |
-            android-app/app/build/outputs/apk/debug/app-debug.apk
+            android-app/app/build/outputs/apk/debug/dorf.apk
             android-app/app/build/reports/
 
   security:

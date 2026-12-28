@@ -29,6 +29,13 @@ export_path := "dist/dorf.x86_64"
     chmod +x {{binary}}
     {{binary}}
 
+# Build the Android debug APK and copy it to ./dist/dorf.apk.
+@apk:
+    (cd android-app && ./gradlew :app:assembleDebug)
+    mkdir -p dist
+    cp android-app/app/build/outputs/apk/debug/dorf.apk dist/dorf.apk
+    @echo "built: dist/dorf.apk"
+
 # --- stack delegation (the pet needs the dorf api on :8100) -----------------
 
 # Start the whole stack (redis + whisper containers, worker, bot, api),

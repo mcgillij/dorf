@@ -13,11 +13,11 @@ ANDROID_HOME=/opt/android-sdk ./gradlew --offline :app:assembleDebug
 ```
 
 Gradle may need network access for the first build to fill the Kotlin compiler cache.
-The APK is at `app/build/outputs/apk/debug/app-debug.apk`. With the phone connected
+The APK is at `app/build/outputs/apk/debug/dorf.apk` (also copied to `../dist/dorf.apk` by `just apk`). With the phone connected
 to ADB, install it with:
 
 ```sh
-/opt/android-sdk/platform-tools/adb install -r app/build/outputs/apk/debug/app-debug.apk
+/opt/android-sdk/platform-tools/adb install -r app/build/outputs/apk/debug/dorf.apk
 ```
 
 ## Checks without a device

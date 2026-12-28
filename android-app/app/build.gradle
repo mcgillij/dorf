@@ -52,3 +52,11 @@ dependencies {
 }
 
 tasks.named('preBuild').configure { dependsOn(syncPetAssets) }
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.outputs.forEach { output ->
+            output.outputFileName.set("dorf.apk")
+        }
+    }
+}
