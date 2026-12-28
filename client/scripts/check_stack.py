@@ -61,8 +61,30 @@ def _health_ready(data: dict) -> bool:
     return isinstance(data, dict) and data.get("redis") is True
 
 
+def _workers_health_ready(data: dict) -> bool:
+    components = data.get("components")
+    if not isinstance(components, dict):
+        return True
+    workers = components.get("workers")
+    if not isinstance(workers, dict):
+        return True
+    queues = workers.get("queues")
+    if not isinstance(queues, dict):
+        return False
+    required = CONTRACT["health"]["required_workers"]
+    return workers.get("ok") is not False and all(
+        isinstance(queues.get(queue), dict) and queues[queue].get("ready")
+        for queue in required
+    )
+
+
 def api_ready(timeout=TIMEOUT_S) -> bool:
     return _health_ready(fetch_api_health(timeout=timeout))
+
+
+def stack_ready(timeout=TIMEOUT_S) -> bool:
+    health = fetch_api_health(timeout=timeout)
+    return _health_ready(health) and _workers_health_ready(health)
 
 
 def _health_rows(health: dict) -> list[tuple[str, bool | None, str]]:
@@ -197,7 +219,7 @@ def wait_ready(timeout: float) -> bool:
     try:
         signal.setitimer(signal.ITIMER_REAL, timeout)
         while time.monotonic() < deadline:
-            for probe in (api_ready, whisper_ready):
+            for probe in (stack_ready, whisper_ready):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False

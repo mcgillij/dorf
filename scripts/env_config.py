@@ -47,6 +47,9 @@ CONFIG_SPECS: tuple[EnvSpec, ...] = (
     _spec("CHAT_HISTORY_SESSION_TTL_HOURS", "float", "24", minimum=0),
     _spec("LLM_TIMEOUT_S", "float", "120", minimum=1),
     _spec("LLM_MAX_CONCURRENCY", "int", "2", minimum=1),
+    _spec("LMSTUDIO_PORT", "int", "1234", minimum=1, maximum=65535),
+    _spec("LMSTUDIO_CONTEXT_LENGTH", "int", "8192", minimum=1),
+    _spec("LMSTUDIO_TTL_S", "int", "86400", minimum=0),
     # Status-tool cache TTLs.
     _spec("DOCKER_STATUS_CACHE_TTL", "int", "60", minimum=0),
     _spec("DISK_CACHE_TTL", "int", "30", minimum=0),

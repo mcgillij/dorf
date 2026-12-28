@@ -59,6 +59,11 @@ not automatically loaded by the bot or API; export `DORF_API_URL` and
 | `WHISPER_URL` | no | `http://127.0.0.1:9191/inference` | Whisper HTTP inference endpoint (also used by `api` health and `!health`). |
 | `LLM_TIMEOUT_S` | no | `120` | Per-call LM Studio timeout in seconds. |
 | `LLM_MAX_CONCURRENCY` | no | `2` | Maximum concurrent LM Studio calls across all response/voice consumers. Source queues add independent consumers (Discord, Android, desktop, quick), but model concurrency stays capped by this pool. |
+| `LMSTUDIO_MODEL` | no | `qwen/qwen3-4b-2507` | Model key loaded by the headless LM Studio step of `just up` / `just restart`. |
+| `LMSTUDIO_CLI` | no | `lms` or `~/.lmstudio/bin/lms` | Path or command name of the LM Studio CLI used to start the server and load the model. |
+| `LMSTUDIO_PORT` | no | `1234` | Local LM Studio server port checked and started by the launcher. |
+| `LMSTUDIO_CONTEXT_LENGTH` | no | `8192` | Context length passed to `lms load` to keep the KV cache within GPU memory. |
+| `LMSTUDIO_TTL_S` | no | `86400` | Model idle TTL passed to `lms load`; `0` omits `--ttl` and keeps it loaded. |
 | `CHAT_HISTORY_MAX_MESSAGES` | no | `40` | History context window count. |
 | `CHAT_HISTORY_MAX_AGE_DAYS` | no | `14` | History context age limit. |
 | `CHAT_HISTORY_MAX_CHARS` | no | `8000` | History context character budget. |

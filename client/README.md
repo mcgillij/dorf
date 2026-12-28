@@ -237,7 +237,13 @@ Whisper server on `127.0.0.1:9191`. Whisper uses host networking and an
 explicit server port. Its model is stored in `models/ggml-base.en.bin`.
 
 Run `just model` once to download the model, then `just up` to start the
-containers, STT worker, bot, and API. `just whisper-up` starts or updates this
+containers, headless LM Studio server and model, STT worker, bot, and API.
+`just up` and `just restart` use the `lms` CLI to start the LM Studio server
+on `127.0.0.1:1234` when it is not already running and load `LMSTUDIO_MODEL`
+(`qwen/qwen3-4b-2507` by default) with `LMSTUDIO_CONTEXT_LENGTH=8192`
+when no model is loaded. Set `LMSTUDIO_CLI` if `lms` is not on `PATH` or at
+`~/.lmstudio/bin/lms`. Quit the LM Studio desktop UI when using headless mode
+so it does not compete for port 1234. `just whisper-up` starts or updates this
 checkout's Whisper container. `just whisper-down` stops it and `just check`
 checks the stack. If an older standalone `derf-whisper` container conflicts,
 resolve that container from its original deployment before using Compose.
@@ -250,9 +256,11 @@ stops and starts the full stack (Compose containers included); use
 `just restart --apps-only` to restart only the bot, worker, and API while
 Redis and Whisper keep running. `just stop` also stops the Compose containers
 from this checkout and keeps the Redis volume; `just stop --apps-only` stops
-only the app processes. `just up`, `just stop`, `just restart`, `just status`,
-and `just logs` all accept component selectors (`all`, `apps`, `bot`, `worker`,
-`api`, `redis`, `whisper`, `containers`).
+only the app processes. The LM Studio server is left running by `just stop`;
+start or verify it with `just up model`, `just restart`, or `just status
+model`. `just up`, `just stop`, `just restart`, `just status`, and `just logs`
+all accept component selectors (`all`, `apps`, `bot`, `worker`, `api`, `model`,
+`redis`, `whisper`, `containers`).
 
 Use `just logs` for routine bot, worker, and container output. It detects
 whether the checkout runs under the launcher or systemd user units and selects

@@ -38,7 +38,7 @@ export_path := "dist/dorf.x86_64"
 
 # --- stack delegation (the pet needs the dorf api on :8100) -----------------
 
-# Start the whole stack (redis + whisper containers, worker, bot, api),
+# Start the whole stack (LM Studio model + redis/whisper containers, worker, bot, api),
 # wait for the endpoints, and print the status of every component.
 # Pass a component selector or --apps-only as needed, e.g. `just up bot`.
 @up *args:
@@ -68,9 +68,9 @@ export_path := "dist/dorf.x86_64"
     just ready
     just status
 
-# Component status (redis, whisper, model, bot, worker, api).
+# Component status (model, redis, whisper, bot, worker, api).
 # Exits non-zero when something is unhealthy. Optional selectors:
-# all/apps/bot/worker/api/redis/whisper.
+# all/apps/bot/worker/api/model/redis/whisper.
 @status *args:
     (cd client && poetry run python -m scripts.manage_stack status "$@")
 

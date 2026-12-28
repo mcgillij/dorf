@@ -96,8 +96,9 @@ bot-watch:
 
 # --- stack lifecycle (single implementation: scripts/manage_stack.py) --------
 
-# Start the full stack in the background: redis + whisper server + worker + bot + api.
-# Supports component selectors (all/apps/bot/worker/api/redis/whisper) and --apps-only.
+# Start the full stack in the background: headless LM Studio model + redis + whisper
+# server + worker + bot + api. Supports selectors (all/apps/bot/worker/api/model/redis/whisper)
+# and --apps-only.
 @up *args:
     poetry run python -m scripts.manage_stack start "$@"
 

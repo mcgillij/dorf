@@ -238,12 +238,157 @@ def test_component_selection_and_apps_only_rules():
         set(),
         {"redis", "whisper"},
     )
+    assert manage_stack.select_components("model", False) == (set(), set())
     with pytest.raises(manage_stack.StackError, match="--apps-only"):
         manage_stack.select_components("redis", True)
     with pytest.raises(manage_stack.StackError, match="--apps-only"):
         manage_stack.select_components("containers", True)
+    with pytest.raises(manage_stack.StackError, match="--apps-only"):
+        manage_stack.select_components("model", True)
     with pytest.raises(ValueError, match="unknown component"):
         manage_stack.select_components("bogus", False)
+
+
+def test_full_start_ensures_lmstudio_and_apps_only_skips_it(monkeypatch, tmp_path):
+    stack = manage_stack.Stack(tmp_path)
+    calls = []
+    monkeypatch.setattr(stack, "ensure_apps_are_managed", lambda: calls.append("apps-check"))
+    monkeypatch.setattr(stack, "ensure_lmstudio", lambda: calls.append("model"))
+    monkeypatch.setattr(
+        stack,
+        "start_dependencies",
+        lambda services: calls.append(("deps", tuple(services))),
+    )
+    monkeypatch.setattr(stack, "owned_dependencies", lambda: {})
+    monkeypatch.setattr(
+        stack,
+        "launch",
+        lambda name, args, cwd, log: calls.append(name),
+    )
+
+    stack.start(apps_only=False)
+    assert calls[:2] == ["apps-check", "model"]
+    assert calls[2][0] == "deps"
+    assert set(calls[2][1]) == {"redis", "whisper"}
+    assert calls[3:] == ["api", "worker", "bot"]
+
+    calls.clear()
+    stack.start(apps_only=True)
+    assert "model" not in calls
+    assert calls[0] == "apps-check"
+
+
+def test_ensure_lmstudio_starts_headless_server_and_loads_model(monkeypatch, tmp_path):
+    stack = manage_stack.Stack(tmp_path)
+    monkeypatch.setenv("LMSTUDIO_MODEL", "test/model")
+    monkeypatch.setenv("LMSTUDIO_PORT", "1234")
+    monkeypatch.setenv("LMSTUDIO_CONTEXT_LENGTH", "4096")
+    monkeypatch.setenv("LMSTUDIO_TTL_S", "120")
+    state = {"server": False, "loaded": False}
+    commands = []
+    monkeypatch.setattr(stack, "lmstudio_cli", lambda: "/opt/lms")
+    monkeypatch.setattr(stack, "lmstudio_server_ready", lambda port: state["server"])
+    monkeypatch.setattr(
+        stack,
+        "lmstudio_model_loaded",
+        lambda port, model: state["loaded"],
+    )
+
+    def run(cli, args, timeout):
+        commands.append((cli, tuple(args), timeout))
+        if args[:2] == ("server", "start"):
+            state["server"] = True
+        elif args[0] == "load":
+            state["loaded"] = True
+        return ""
+
+    monkeypatch.setattr(stack, "run_lmstudio", run)
+    stack.ensure_lmstudio()
+
+    assert [entry[1][0] for entry in commands] == ["server", "load"]
+    assert commands[0][1] == (
+        "server",
+        "start",
+        "--port",
+        "1234",
+        "--bind",
+        "127.0.0.1",
+    )
+    assert commands[1][1] == (
+        "load",
+        "test/model",
+        "-y",
+        "-c",
+        "4096",
+        "--ttl",
+        "120",
+    )
+
+
+def test_ensure_lmstudio_skips_running_server_loaded_model_and_zero_ttl(
+    monkeypatch, tmp_path
+):
+    stack = manage_stack.Stack(tmp_path)
+    monkeypatch.setenv("LMSTUDIO_MODEL", "test/model")
+    monkeypatch.setenv("LMSTUDIO_TTL_S", "0")
+    state = {"server": True, "loaded": False}
+    commands = []
+    monkeypatch.setattr(stack, "lmstudio_cli", lambda: "/opt/lms")
+    monkeypatch.setattr(stack, "lmstudio_server_ready", lambda port: state["server"])
+    monkeypatch.setattr(
+        stack,
+        "lmstudio_model_loaded",
+        lambda port, model: state["loaded"],
+    )
+
+    def run(cli, args, timeout):
+        commands.append(tuple(args))
+        state["loaded"] = True
+        return ""
+
+    monkeypatch.setattr(stack, "run_lmstudio", run)
+    stack.ensure_lmstudio()
+    assert commands == [("load", "test/model", "-y", "-c", "8192")]
+    assert "--ttl" not in commands[0]
+
+    commands.clear()
+    stack.ensure_lmstudio()
+    assert state["loaded"] is True
+    assert commands == []
+
+
+def test_lmstudio_command_failure_reports_clean_output(monkeypatch, tmp_path):
+    stack = manage_stack.Stack(tmp_path)
+
+    def fail(*args, **kwargs):
+        return subprocess.CompletedProcess(
+            args,
+            2,
+            stdout="\x1b[31mboom\x1b[0m\r\nmodel failed to load\n",
+        )
+
+    monkeypatch.setattr(manage_stack.subprocess, "run", fail)
+    with pytest.raises(manage_stack.StackError, match="model failed to load"):
+        stack.run_lmstudio("/opt/lms", ("load", "test/model"), 5)
+
+
+def test_model_status_reports_server_and_loaded_model(monkeypatch, tmp_path):
+    stack = manage_stack.Stack(tmp_path)
+    monkeypatch.setenv("LMSTUDIO_MODEL", "test/model")
+    monkeypatch.setattr(manage_stack, "CLIENT_DIR", tmp_path)
+    monkeypatch.setattr(stack, "lmstudio_server_ready", lambda port: False)
+    monkeypatch.setattr(stack, "lmstudio_model_loaded", lambda port, model: False)
+    monkeypatch.setattr(
+        manage_stack,
+        "Stack",
+        lambda client_dir: stack,
+    )
+    assert manage_stack._run_status("model") == 1
+
+    monkeypatch.setattr(stack, "lmstudio_server_ready", lambda port: True)
+    assert manage_stack._run_status("model") == 1
+    monkeypatch.setattr(stack, "lmstudio_model_loaded", lambda port, model: True)
+    assert manage_stack._run_status("model") == 0
 
 
 def test_start_component_only_launches_selected_app(monkeypatch, tmp_path):

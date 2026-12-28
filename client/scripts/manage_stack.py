@@ -4,13 +4,19 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import selectors
+import shutil
 import signal
 import subprocess
 import sys
 import time
 from contextlib import ExitStack
+from http.client import HTTPException
 from pathlib import Path
+from urllib.request import urlopen
+
+from dotenv import load_dotenv
 
 CLIENT_DIR = Path(__file__).resolve().parents[1]
 DEPENDENCIES = ("redis", "whisper")
@@ -19,6 +25,15 @@ SERVICE_LABEL = "com.docker.compose.service"
 SHUTDOWN_TIMEOUT_S = 35
 LAUNCH_LOG_MAX_BYTES = 50 * 1024 * 1024
 APP_COMPONENTS = ("api", "worker", "bot")
+LMSTUDIO_DEFAULT_MODEL = "qwen/qwen3-4b-2507"
+LMSTUDIO_DEFAULT_PORT = 1234
+LMSTUDIO_DEFAULT_CONTEXT_LENGTH = 8192
+LMSTUDIO_DEFAULT_TTL_S = 86400
+LMSTUDIO_BIND = "127.0.0.1"
+LMSTUDIO_HTTP_TIMEOUT_S = 2
+LMSTUDIO_START_TIMEOUT_S = 30
+LMSTUDIO_LOAD_TIMEOUT_S = 300
+LMSTUDIO_WAIT_TIMEOUT_S = 30
 COMPONENT_ALIASES = {
     "all": "all",
     "apps": "apps",
@@ -38,7 +53,12 @@ COMPONENT_ALIASES = {
     "whisper_server": "whisper",
     "docker": "containers",
     "containers": "containers",
+    "model": "model",
+    "lmstudio": "model",
+    "lm-studio": "model",
+    "llmster": "model",
 }
+MODEL_COMPONENTS = ("model",)
 APP_LAUNCHES = (
     (
         "api",
@@ -57,7 +77,9 @@ def normalize_component(value: str | None) -> str:
     key = (value or "all").strip().lower()
     canonical = COMPONENT_ALIASES.get(key)
     if canonical is None:
-        choices = ", ".join(("all", "apps", *APP_COMPONENTS, "redis", "whisper", "containers"))
+        choices = ", ".join(
+            ("all", "apps", *APP_COMPONENTS, *MODEL_COMPONENTS, "redis", "whisper", "containers")
+        )
         raise ValueError(f"unknown component '{value}'; choose one of: {choices}")
     return canonical
 
@@ -74,6 +96,10 @@ def select_components(component: str | None, apps_only: bool) -> tuple[set[str],
         if apps_only:
             raise StackError("--apps-only cannot be combined with a container selector")
         return set(), set(DEPENDENCIES)
+    if canonical in MODEL_COMPONENTS:
+        if apps_only:
+            raise StackError("--apps-only cannot be combined with the model selector")
+        return set(), set()
     if canonical in APP_COMPONENTS:
         return {canonical}, set()
     if apps_only:
@@ -81,6 +107,57 @@ def select_components(component: str | None, apps_only: bool) -> tuple[set[str],
             f"--apps-only cannot be combined with the {canonical} dependency selector"
         )
     return set(), {canonical}
+
+
+def _clean_command_output(text: str) -> str:
+    cleaned = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text or "")
+    parts = [part.strip() for part in re.split(r"[\r\n]+", cleaned) if part.strip()]
+    return " | ".join(parts[-3:])[:500]
+
+
+def _parse_env_int(
+    name: str,
+    raw: str,
+    default: int,
+    minimum: int,
+    maximum: int | None = None,
+) -> int:
+    text = raw.strip()
+    if not text:
+        return default
+    try:
+        value = int(text)
+    except ValueError:
+        raise StackError(f"{name} must be an integer, got {text!r}") from None
+    if value < minimum or (maximum is not None and value > maximum):
+        bounds = f">= {minimum}" if maximum is None else f"between {minimum} and {maximum}"
+        raise StackError(f"{name} must be {bounds}, got {value}")
+    return value
+
+
+def lmstudio_settings() -> dict[str, object]:
+    return {
+        "model": os.getenv("LMSTUDIO_MODEL", "").strip() or LMSTUDIO_DEFAULT_MODEL,
+        "port": _parse_env_int(
+            "LMSTUDIO_PORT",
+            os.getenv("LMSTUDIO_PORT", ""),
+            LMSTUDIO_DEFAULT_PORT,
+            1,
+            65535,
+        ),
+        "context_length": _parse_env_int(
+            "LMSTUDIO_CONTEXT_LENGTH",
+            os.getenv("LMSTUDIO_CONTEXT_LENGTH", ""),
+            LMSTUDIO_DEFAULT_CONTEXT_LENGTH,
+            1,
+        ),
+        "ttl_s": _parse_env_int(
+            "LMSTUDIO_TTL_S",
+            os.getenv("LMSTUDIO_TTL_S", ""),
+            LMSTUDIO_DEFAULT_TTL_S,
+            0,
+        ),
+    }
 
 
 def checkout_app_pids(client_dir: Path) -> dict[str, set[int]]:
@@ -289,10 +366,153 @@ class Stack:
         self.save()
         print(f"Started {name} (PID {process.pid})")
 
+    def lmstudio_cli(self) -> str:
+        configured = os.getenv("LMSTUDIO_CLI", "").strip()
+        candidates: list[str] = []
+        if configured:
+            if os.sep in configured or configured.startswith("~"):
+                candidates.append(str(Path(configured).expanduser()))
+            else:
+                found = shutil.which(configured)
+                if found:
+                    return found
+                candidates.append(configured)
+        found = shutil.which("lms")
+        if found:
+            candidates.append(found)
+        candidates.append(str(Path.home() / ".lmstudio" / "bin" / "lms"))
+        for candidate in candidates:
+            path = Path(candidate)
+            if path.is_file() and os.access(path, os.X_OK):
+                return str(path)
+        hint = configured or "lms"
+        raise StackError(
+            f"LM Studio CLI not found ({hint}). Install LM Studio or set "
+            "LMSTUDIO_CLI to its lms binary."
+        )
+
+    @staticmethod
+    def _lmstudio_models(port: int) -> list[object] | None:
+        try:
+            with urlopen(
+                f"http://{LMSTUDIO_BIND}:{port}/api/v0/models",
+                timeout=LMSTUDIO_HTTP_TIMEOUT_S,
+            ) as response:
+                payload = json.load(response)
+        except (OSError, ValueError, HTTPException):
+            return None
+        models = payload.get("data") if isinstance(payload, dict) else None
+        return models if isinstance(models, list) else None
+
+    def lmstudio_server_ready(self, port: int) -> bool:
+        return self._lmstudio_models(port) is not None
+
+    def lmstudio_model_loaded(self, port: int, model: str) -> bool:
+        models = self._lmstudio_models(port)
+        if models is None:
+            return False
+        return any(
+            isinstance(entry, dict)
+            and entry.get("id") == model
+            and entry.get("state") == "loaded"
+            for entry in models
+        )
+
+    def run_lmstudio(self, cli: str, args, timeout: float) -> str:
+        command = (cli, *args)
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=self.client_dir,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise StackError(
+                f"LM Studio command timed out after {timeout:g}s: lms {' '.join(args)}"
+            ) from None
+        except OSError as error:
+            raise StackError(f"Failed to run LM Studio CLI {cli}: {error}") from None
+        output = completed.stdout or ""
+        if completed.returncode != 0:
+            detail = _clean_command_output(output)
+            message = (
+                f"LM Studio command failed ({completed.returncode}): "
+                f"lms {' '.join(args)}"
+            )
+            if detail:
+                message += f" - {detail}"
+            raise StackError(message)
+        return output
+
+    def _wait_lmstudio(self, check, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if check():
+                return True
+            time.sleep(0.5)
+        return bool(check())
+
+    def ensure_lmstudio(self) -> None:
+        load_dotenv(self.client_dir / ".env", override=False)
+        settings = lmstudio_settings()
+        port = int(settings["port"])
+        model = str(settings["model"])
+        cli = self.lmstudio_cli()
+        if not self.lmstudio_server_ready(port):
+            print(f"Starting LM Studio headless server on {LMSTUDIO_BIND}:{port}")
+            self.run_lmstudio(
+                cli,
+                ("server", "start", "--port", str(port), "--bind", LMSTUDIO_BIND),
+                timeout=LMSTUDIO_START_TIMEOUT_S,
+            )
+            if not self._wait_lmstudio(
+                lambda: self.lmstudio_server_ready(port), LMSTUDIO_WAIT_TIMEOUT_S
+            ):
+                raise StackError(
+                    f"LM Studio server did not become ready on {LMSTUDIO_BIND}:{port}"
+                )
+        if self.lmstudio_model_loaded(port, model):
+            print(f"LM Studio model {model} is already loaded")
+            return
+        context_length = int(settings["context_length"])
+        ttl_s = int(settings["ttl_s"])
+        print(f"Loading LM Studio model {model} (context {context_length})")
+        args = ["load", model, "-y", "-c", str(context_length)]
+        if ttl_s > 0:
+            args.extend(["--ttl", str(ttl_s)])
+        self.run_lmstudio(cli, args, timeout=LMSTUDIO_LOAD_TIMEOUT_S)
+        if not self._wait_lmstudio(
+            lambda: self.lmstudio_model_loaded(port, model), LMSTUDIO_WAIT_TIMEOUT_S
+        ):
+            raise StackError(
+                f"LM Studio model {model} did not report loaded on port {port}"
+            )
+        print(f"Loaded LM Studio model {model}")
+
+    def lmstudio_status(self) -> tuple[bool, str]:
+        load_dotenv(self.client_dir / ".env", override=False)
+        settings = lmstudio_settings()
+        port = int(settings["port"])
+        model = str(settings["model"])
+        if not self.lmstudio_server_ready(port):
+            return False, f"server not ready on {LMSTUDIO_BIND}:{port}"
+        if not self.lmstudio_model_loaded(port, model):
+            return False, f"model {model} not loaded"
+        return True, f"{model} loaded on {LMSTUDIO_BIND}:{port}"
+
     def start(self, *, apps_only: bool, component: str = "all") -> None:
+        canonical = normalize_component(component)
         app_names, dep_names = select_components(component, apps_only)
         if app_names:
             self.ensure_apps_are_managed()
+        if canonical in MODEL_COMPONENTS or (canonical == "all" and not apps_only):
+            self.ensure_lmstudio()
         if dep_names:
             self.start_dependencies(tuple(dep_names))
             for service, container_id in self.owned_dependencies().items():
@@ -356,6 +576,8 @@ class Stack:
             self.stop_processes(apps_only=apps_only)
             if not apps_only:
                 self.stop_dependencies()
+            return
+        if canonical in MODEL_COMPONENTS:
             return
         if app_names:
             self.ensure_apps_are_managed()
@@ -427,6 +649,13 @@ def _run_status(component: str) -> int:
         except ImportError:
             import check_stack
         return check_stack.main()
+    if component in MODEL_COMPONENTS:
+        try:
+            ok, detail = Stack(CLIENT_DIR).lmstudio_status()
+        except (StackError, OSError, ValueError) as error:
+            ok, detail = False, str(error)
+        print(f"{'model':<12} {'OK' if ok else 'FAIL'} ({detail})")
+        return 0 if ok else 1
     selected = logs.expand_components(component)
     healthy = True
     for name in selected:
@@ -466,7 +695,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "service",
         nargs="?",
-        help="component selector (all, apps, bot, worker, api, redis, whisper, containers)",
+        help=(
+            "component selector "
+            "(all, apps, bot, worker, api, model, redis, whisper, containers)"
+        ),
     )
     parser.add_argument(
         "--apps-only", action="store_true", help="Leave Redis, Whisper, and log followers running"

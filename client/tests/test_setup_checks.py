@@ -212,6 +212,53 @@ def test_ready_waits_for_redis_and_uses_configured_whisper_url(monkeypatch):
     assert urls == ["http://127.0.0.1:8100/api/health"] * 2 + ["http://example.invalid/stt/"]
 
 
+def test_ready_waits_for_required_worker_heartbeats(monkeypatch):
+    health_calls = []
+    missing_workers = {
+        "redis": True,
+        "components": {
+            "workers": {
+                "ok": False,
+                "queues": {
+                    "response_queue": {"ready": False},
+                    "response_android_queue": {"ready": True},
+                    "response_desktop_queue": {"ready": True},
+                    "pet_check_queue": {"ready": True},
+                },
+            }
+        },
+    }
+    ready_health = {
+        "redis": True,
+        "components": {
+            "workers": {
+                "ok": True,
+                "queues": {
+                    "response_queue": {"ready": True},
+                    "response_android_queue": {"ready": True},
+                    "response_desktop_queue": {"ready": True},
+                    "pet_check_queue": {"ready": True},
+                },
+            }
+        },
+    }
+
+    def open_url(url, *, timeout):
+        if url == check_stack.API_HEALTH_URL:
+            payload = missing_workers if not health_calls else ready_health
+            health_calls.append(url)
+            response = io.BytesIO(json.dumps(payload).encode())
+        else:
+            response = io.BytesIO(b"")
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(check_stack, "urlopen", open_url)
+    monkeypatch.setattr(check_stack.time, "sleep", lambda _: None)
+    assert check_stack.wait_ready(5) is True
+    assert len(health_calls) == 2
+
+
 def test_ready_deadline_interrupts_hung_endpoint(monkeypatch):
     def hang(url, *, timeout):
         assert 0 < timeout <= 0.05
