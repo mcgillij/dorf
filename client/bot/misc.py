@@ -13,6 +13,13 @@ from discord.ext import commands
 from bot import config, lms, personas, prompts, server_config
 from bot import tts as tts_pkg
 from bot.log_digest import recent_error_digest
+from bot.slash import (
+    DICE_NOTATIONS,
+    filter_choices,
+    maybe_defer,
+    prefix_tokens,
+    respond_autocomplete,
+)
 from bot.admin_commands import (
     DEADLETTER_MAX_ACTION_ITEMS,
     DeadLetterConfirmView,
@@ -376,6 +383,15 @@ class MiscCog(commands.Cog):
         entries.sort(key=lambda item: (str(item[0]).lower(), item[1].lower()))
         return entries
 
+    @staticmethod
+    def _is_hybrid(cmd):
+        return getattr(cmd, "app_command", None) is not None
+
+    def _slash_hint(self, cmd):
+        if not self._is_hybrid(cmd):
+            return None
+        return f"/{getattr(cmd, 'name', '')}"
+
     def _format_help_entry(self, cmd, prefix):
         usage = _command_usage(cmd, prefix)
         doc = _command_doc(cmd)
@@ -384,6 +400,9 @@ class MiscCog(commands.Cog):
         if summary:
             lines.append(summary)
         extras = []
+        slash = self._slash_hint(cmd)
+        if slash:
+            extras.append(f"slash: {slash}")
         aliases = [alias for alias in getattr(cmd, "aliases", ()) if alias]
         if aliases:
             extras.append("aliases: " + ", ".join(f"{prefix}{alias}" for alias in aliases))
@@ -407,7 +426,10 @@ class MiscCog(commands.Cog):
             )
             return
         start = (page - 1) * HELP_PAGE_SIZE
-        lines = [f"**Help - Page {page}/{total_pages}** (prefix `{prefix}`)"]
+        lines = [
+            f"**Help - Page {page}/{total_pages}** (prefix `{prefix}`; "
+            "commands marked `slash:` also work as `/name`)"
+        ]
         current_category = None
         for category, _name, cmd in entries[start : start + HELP_PAGE_SIZE]:
             if category != current_category:
@@ -415,8 +437,9 @@ class MiscCog(commands.Cog):
                 current_category = category
             lines.append(self._format_help_entry(cmd, prefix))
         lines.append(
-            f"\nUse `{prefix}help <page>` to page through commands or "
-            f"`{prefix}help <command>` for details."
+            f"\nUse `{prefix}help <page>` to page through commands, "
+            f"`{prefix}help <command>` for details, or `/help` for slash commands. "
+            "Prefix commands and aliases remain supported."
         )
         for chunk in split_message("\n".join(lines)):
             await ctx.send(chunk)
@@ -427,6 +450,9 @@ class MiscCog(commands.Cog):
         doc = _command_doc(cmd)
         if doc:
             lines.append(doc)
+        slash = self._slash_hint(cmd)
+        if slash:
+            lines.append(f"Slash: `{slash}`")
         aliases = [alias for alias in getattr(cmd, "aliases", ()) if alias]
         if aliases:
             lines.append("Aliases: " + ", ".join(f"{prefix}{alias}" for alias in aliases))
@@ -436,9 +462,13 @@ class MiscCog(commands.Cog):
         for chunk in split_message("\n".join(lines)):
             await ctx.send(chunk)
 
-    @commands.command(name="help", aliases=["list", "commands"])
+    @commands.hybrid_command(
+        name="help",
+        aliases=["list", "commands"],
+        description="Show commands by category, or details for one command.",
+    )
     async def help(self, ctx, *, arg: str = None):
-        """Show commands by category, with usage, aliases and permission hints.
+        """Show commands by category, with usage, aliases, slash equivalents and permission hints.
         Use `help <page>` to page through commands or `help <command>` for details."""
         prefix = getattr(ctx, "prefix", None) or "!"
         if arg is None or not str(arg).strip():
@@ -464,7 +494,22 @@ class MiscCog(commands.Cog):
             return
         await self._send_command_detail(ctx, cmd)
 
-    @commands.command(name="health", aliases=["status"])
+    @help.autocomplete("arg")
+    async def help_autocomplete(self, interaction, current):
+        try:
+            names = sorted(
+                {name for _cat, name, _cmd in self._help_entries()}
+            )
+        except Exception:
+            names = []
+        choices = [(name, name) for name in names] or [("help", "help")]
+        await respond_autocomplete(interaction, filter_choices(choices, current))
+
+    @commands.hybrid_command(
+        name="health",
+        aliases=["status"],
+        description="Admin: show Redis, API, Whisper, worker, queue and voice health.",
+    )
     @commands.has_permissions(manage_messages=True)
     async def health(self, ctx):
         """Admin: show Redis, API, Whisper, workers, TTS, queues, dead letters,
@@ -766,10 +811,14 @@ class MiscCog(commands.Cog):
                 )
         return "\n".join(lines)
 
-    @commands.command(name="voices")
+    @commands.hybrid_command(
+        name="voices",
+        description="Show TTS providers, capabilities and available voices.",
+    )
     async def voices(self, ctx, *, provider: str = None):
         """Show TTS providers, capabilities and available voices.
         Usage: `voices` (all providers) or `voices <provider>` (e.g. kokoro, piper)."""
+        await maybe_defer(ctx)
         query = (provider or "").strip()
         known = await asyncio.to_thread(tts_pkg.available_provider_names)
         selected = None
@@ -814,7 +863,17 @@ class MiscCog(commands.Cog):
                 chunk, allowed_mentions=discord.AllowedMentions.none()
             )
 
-    @commands.command()
+    @voices.autocomplete("provider")
+    async def voices_autocomplete(self, interaction, current):
+        try:
+            names = await asyncio.to_thread(tts_pkg.available_provider_names)
+        except Exception:
+            names = []
+        await respond_autocomplete(
+            interaction, filter_choices([(name, name) for name in names], current)
+        )
+
+    @commands.hybrid_command(description="Show Discord gateway latency and response timing.")
     async def ping(self, ctx):
         """Show Discord gateway latency and command response timing."""
         started = time.perf_counter()
@@ -832,9 +891,20 @@ class MiscCog(commands.Cog):
             f"Pong! Gateway: {gateway} | Response: {elapsed_ms:.1f}ms"
         )
 
-    @commands.command(name="persona", aliases=["personas"])
+    @commands.hybrid_command(
+        name="persona",
+        aliases=["personas"],
+        description="Admin: inspect or update per-persona runtime configuration.",
+    )
     @_admin_or_owner_check()
-    async def persona(self, ctx, *args):
+    async def persona(
+        self,
+        ctx,
+        action: str = "list",
+        name: str = None,
+        field: str = None,
+        value: str = None,
+    ):
         """Admin: inspect or update per-persona runtime configuration.
         Usage: `persona` (list all), `persona show [name]`, `persona reload`,
         `persona set <name> <field> <value>`.
@@ -843,15 +913,10 @@ class MiscCog(commands.Cog):
         not written to disk and `persona reload` or a restart restores the
         tracked personas.toml defaults."""
         prefix = self._prefix(ctx)
-        tokens = []
-        for arg in args:
-            if arg is None:
-                continue
-            if isinstance(arg, (list, tuple)):
-                for item in arg:
-                    tokens.extend(str(item).split())
-            else:
-                tokens.extend(str(arg).split())
+        fallback = [action, name, field, value]
+        tokens = prefix_tokens(ctx, fallback)
+        if not tokens or not str(tokens[0]).strip():
+            tokens = []
         active = self._persona()
         action = tokens[0].lower() if tokens else "list"
 
@@ -939,7 +1004,46 @@ class MiscCog(commands.Cog):
             f"`{prefix}persona reload`, `{prefix}persona set <name> <field> <value>`."
         )
 
-    @commands.command(name="about", aliases=["version"])
+    @persona.autocomplete("action")
+    async def persona_action_autocomplete(self, interaction, current):
+        options = ("list", "show", "reload", "set")
+        await respond_autocomplete(
+            interaction, filter_choices([(o, o) for o in options], current)
+        )
+
+    @persona.autocomplete("name")
+    async def persona_name_autocomplete(self, interaction, current):
+        try:
+            names = personas.list_personas()
+        except Exception:
+            names = []
+        await respond_autocomplete(
+            interaction, filter_choices([(n, n) for n in names], current)
+        )
+
+    @persona.autocomplete("field")
+    async def persona_field_autocomplete(self, interaction, current):
+        fields = (
+            "prompt",
+            "voice",
+            "model",
+            "workspace",
+            "timeout_s",
+            "max_spoken_chars",
+            "session_mode",
+            "label",
+            "temperature",
+            "max_tokens",
+        )
+        await respond_autocomplete(
+            interaction, filter_choices([(f, f) for f in fields], current)
+        )
+
+    @commands.hybrid_command(
+        name="about",
+        aliases=["version"],
+        description="Show bot name, persona, prefix, version and runtime information.",
+    )
     async def about(self, ctx):
         """Show bot name, persona, prefix, version and runtime information."""
         bot = self.bot
@@ -964,7 +1068,7 @@ class MiscCog(commands.Cog):
         ]
         await ctx.send("\n".join(lines))
 
-    @commands.command()
+    @commands.hybrid_command(description="Show how long this bot process has been running.")
     async def uptime(self, ctx):
         """Displays the bot's uptime."""
         await ctx.send(f"Uptime: {format_uptime(self._uptime_seconds())}")
@@ -989,7 +1093,9 @@ class MiscCog(commands.Cog):
             parts.append("capture disabled")
         return ", ".join(parts)
 
-    @commands.command()
+    @commands.hybrid_command(
+        description="Show the configured/current voice room and each bot's connection status."
+    )
     async def check_bots(self, ctx):
         """Show the configured/current voice room and each bot's connected,
         listening, playing and capture status."""
@@ -1079,12 +1185,17 @@ class MiscCog(commands.Cog):
             return content.strip()
         return None
 
-    @commands.command(name="summarize", aliases=["summary", "tldr"])
+    @commands.hybrid_command(
+        name="summarize",
+        aliases=["summary", "tldr"],
+        description="Summarize text, a replied-to message, or a URL.",
+    )
     async def summarize(self, ctx, *, text: str = None):
         """Summarize text, a replied-to message, or a URL.
         Examples: `summarize <text>`, reply to a message with `summarize`,
         or `summarize https://example.com/article`."""
         prefix = self._prefix(ctx)
+        await maybe_defer(ctx)
         source = await self._resolve_summarize_input(ctx, text)
         if not source:
             await ctx.send(
@@ -1140,7 +1251,11 @@ class MiscCog(commands.Cog):
         for chunk in split_message(summary.strip()):
             await ctx.send(chunk)
 
-    @commands.command(name="errors", aliases=["logerrors"])
+    @commands.hybrid_command(
+        name="errors",
+        aliases=["logerrors"],
+        description="Admin: summarize recent ERROR/CRITICAL log events (metadata only).",
+    )
     @commands.has_permissions(manage_messages=True)
     async def errors(self, ctx, limit: int = 10):
         """Admin: summarize recent ERROR/CRITICAL log events (metadata only).
@@ -1164,7 +1279,7 @@ class MiscCog(commands.Cog):
         for chunk in split_message("\n".join(lines)):
             await ctx.send(chunk)
 
-    @commands.command()
+    @commands.hybrid_command(description="Send a random image from the frieren directory.")
     async def frieren(self, ctx):
         """Sends a random image from the frieren directory."""
         image_path = get_random_image_path(FRIEREN_DIR)
@@ -1199,12 +1314,16 @@ class MiscCog(commands.Cog):
                 await message.channel.send("NO U CHUP!")
                 return
 
-    @commands.command()
+    @commands.hybrid_command(description="Send the URL to spackmarne.com.")
     async def marne(self, ctx):
         """send the url to spackmarne.com"""
         await ctx.send("<https://spackmarne.com>")
 
-    @commands.command(name="roll", aliases=["r"])
+    @commands.hybrid_command(
+        name="roll",
+        aliases=["r"],
+        description="Roll dice using standard notation (e.g. d20, 2d6+3).",
+    )
     async def roll_dice(self, ctx, *, dice_notation: str):
         """Rolls dice using standard dice notation (e.g., !roll d20, !r 2d8+4)."""
 
@@ -1251,6 +1370,15 @@ class MiscCog(commands.Cog):
             await ctx.send(
                 "An unexpected error occurred while trying to roll the dice."
             )
+
+    @roll_dice.autocomplete("dice_notation")
+    async def roll_dice_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction,
+            filter_choices(
+                [(notation, notation) for notation in DICE_NOTATIONS], current
+            ),
+        )
 
 
 async def setup(bot):

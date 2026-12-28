@@ -4,6 +4,7 @@ from random import choice
 
 import asyncio
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from bot.processing import (
@@ -43,6 +44,7 @@ from bot.constants import (
 )
 from bot.config import AvatarState
 from bot.redis_client import async_redis_client
+from bot.slash import sync_guild_id
 from bot.statemanager import avatar_activity
 
 logger = logging.getLogger(__name__)
@@ -144,6 +146,12 @@ class BaseBot(commands.Bot):
         self._workers_started = False
         self._worker_tasks = []
         self._shutdown_task: asyncio.Task[None] | None = None
+        self._app_sync_task: asyncio.Task[None] | None = None
+        self._app_sync_started = False
+        self._app_sync_done = False
+        self._app_sync_error: BaseException | None = None
+        self._app_sync_result = None
+        self.tree.on_error = self.on_app_command_error
 
     def spawn_workers(self, factories):
         """Start each (name, coroutine_fn) worker once per bot process.
@@ -184,6 +192,10 @@ class BaseBot(commands.Bot):
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        sync_task = getattr(self, "_app_sync_task", None)
+        if sync_task is not None and not sync_task.done():
+            sync_task.cancel()
+            await asyncio.gather(sync_task, return_exceptions=True)
         try:
             await self.voice_session.close()
         finally:
@@ -233,6 +245,116 @@ class BaseBot(commands.Bot):
 
     async def on_ready(self):
         logger.info(f"{self.name} is ready.")
+
+    def schedule_app_command_sync(self):
+        """Schedule a single background application-command tree sync.
+
+        Commands are synced once per process after extensions are loaded, so
+        gateway reconnects do not issue duplicate syncs and startup is never
+        blocked by Discord's command-registration API. Set SLASH_SYNC_GUILD_ID
+        for guild-scoped sync while developing.
+        """
+        if getattr(self, "_app_sync_started", False):
+            return getattr(self, "_app_sync_task", None)
+        tree = getattr(self, "tree", None)
+        if tree is None or not callable(getattr(tree, "sync", None)):
+            return None
+        self._app_sync_started = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # No running loop (e.g. direct method use in tests); sync can be
+            # run explicitly through _sync_app_commands instead.
+            self._app_sync_started = False
+            return None
+        self._app_sync_task = loop.create_task(
+            self._sync_app_commands(), name=f"{self.name}:slash_sync"
+        )
+        return self._app_sync_task
+
+    async def _sync_app_commands(self, *, guild_id: int | None = None):
+        """Sync hybrid/app commands once; log failures without crashing."""
+        if getattr(self, "_app_sync_done", False):
+            return getattr(self, "_app_sync_result", None)
+        if getattr(self, "_app_sync_error", None) is not None:
+            return None
+        target_guild_id = sync_guild_id() if guild_id is None else guild_id
+        tree = getattr(self, "tree", None)
+        if tree is None or not callable(getattr(tree, "sync", None)):
+            return None
+        scope = f"guild:{target_guild_id}" if target_guild_id else "global"
+        try:
+            if target_guild_id:
+                synced = await tree.sync(guild=discord.Object(id=target_guild_id))
+            else:
+                synced = await tree.sync()
+        except Exception as error:
+            self._app_sync_error = error
+            self._app_sync_done = True
+            logger.error(
+                "slash.command_sync_failed bot=%s scope=%s error=%s; "
+                "prefix commands remain available",
+                getattr(self, "name", "bot"),
+                scope,
+                type(error).__name__,
+                exc_info=error,
+            )
+            return None
+        self._app_sync_done = True
+        self._app_sync_result = synced
+        logger.info(
+            "slash.commands_synced bot=%s scope=%s count=%s",
+            getattr(self, "name", "bot"),
+            scope,
+            len(synced or ()),
+        )
+        return synced
+
+    async def _send_interaction_error(self, interaction, content: str) -> None:
+        try:
+            response = getattr(interaction, "response", None)
+            is_done = getattr(response, "is_done", None)
+            if response is not None and (not callable(is_done) or not is_done()):
+                await response.send_message(content, ephemeral=True)
+                return
+            followup = getattr(interaction, "followup", None)
+            if followup is not None:
+                await followup.send(content, ephemeral=True)
+        except discord.HTTPException:
+            pass
+        except Exception:
+            logger.debug("slash.error_response_failed", exc_info=True)
+
+    async def on_app_command_error(self, interaction, error):
+        """Report application-command failures once with the prefix wording."""
+        if isinstance(error, app_commands.CommandOnCooldown):
+            message = f"Slow down — try again in {error.retry_after:.0f}s"
+        elif isinstance(error, app_commands.CheckFailure):
+            message = "You don't have permission to use that here."
+        elif isinstance(error, app_commands.TransformerError):
+            message = f"Bad arguments: {error}"
+        elif isinstance(error, app_commands.CommandInvokeError):
+            original = getattr(error, "original", error)
+            logger.error(
+                "app command %s failed: %s",
+                getattr(getattr(interaction, "command", None), "name", "unknown"),
+                original,
+                exc_info=original,
+            )
+            message = (
+                "Something went wrong running that command — it's been logged."
+            )
+        else:
+            logger.error(
+                "app command %s failed: %s",
+                getattr(getattr(interaction, "command", None), "name", "unknown"),
+                error,
+                exc_info=error,
+            )
+            message = (
+                "Something went wrong running that command — it's been logged."
+            )
+        await self._send_interaction_error(interaction, message)
 
     async def on_command_error(self, ctx, error):
         """Report command failures once for both bots."""
@@ -328,6 +450,7 @@ class NicBot(BaseBot):
                         f"Failed to load extension {extension}; continuing without it."
                     )
 
+        self.schedule_app_command_sync()
         logger.info(f"{self.name} setup complete")
 
 
@@ -379,4 +502,5 @@ class DerfBot(BaseBot):
             )
 
         await self.voice_session.reconcile()
+        self.schedule_app_command_sync()
         logger.info(f"{self.name} setup complete")

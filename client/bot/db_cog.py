@@ -50,7 +50,10 @@ class DatabaseStatusCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @commands.command(name="dbstatus")
+    @commands.hybrid_command(
+        name="dbstatus",
+        description="Admin: show SQLite schema migration ledger status for every bot database.",
+    )
     @commands.has_permissions(manage_messages=True)
     async def dbstatus(self, ctx):
         """Show SQLite schema migration ledger status for every bot database."""

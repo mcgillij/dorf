@@ -4,6 +4,74 @@ Follow the [checkout setup](../README.md#set-up-a-checkout) and copy
 `.env.example` to `.env` in this directory. The bot and Whisper worker read
 this file. Exported variables take precedence.
 
+## Slash and hybrid commands
+
+High-value commands are hybrid (`discord.ext.commands.hybrid_command` with
+`discord.app_commands` metadata) while the original prefix commands and
+aliases remain supported during the transition. Derf still uses prefix `!`
+and Nic uses `#`; the same commands also appear as `/name` in Discord's slash
+command picker once each bot application is invited with the
+`applications.commands` OAuth scope. An existing invite can be updated by
+re-running the OAuth2 URL generator with scopes `bot` and
+`applications.commands` and the same permissions; prefix commands continue to
+work without it.
+
+Both bots register hybrid commands on their command tree and sync once in the
+background after extensions load on the first `on_ready`. Startup and voice
+work are not blocked, gateway reconnects do not trigger duplicate syncs, and
+global changes can take time to propagate in Discord. For development or
+smoke checks, set `SLASH_SYNC_GUILD_ID` to a server ID for immediate
+guild-scoped sync (`0`/empty keeps global sync). A failed sync is logged as
+`slash.command_sync_failed` and leaves prefix commands available; restart the
+bot to retry. `!help`/`#help` and `/help` mark hybrid commands with their
+slash equivalent.
+
+Hybrid commands keep their permission/guild checks, cooldowns, confirmation
+buttons and existing response text. Interactive slash responses are deferred
+when slow work (model calls, reports, moderation DMs) needs more than the
+initial interaction window; prefix responses remain unchanged. Autocomplete
+and choices cover the IDs, keys, languages, dice notations, report filters,
+durations and subcommands used by the commands, bounded to 25 suggestions and
+backed by local caches/stores without extra network calls.
+
+Hybrid commands include utility/admin/status commands (`help`, `ping`,
+`about`/`version`, `uptime`, `health`/`status`, `check_bots`, `voices`,
+`summarize`, `errors`, `dbstatus`, `services`, `translate`, `roll`/`r`),
+per-server config and retention (`config`, `ignore_channel`,
+`ignore_category`, `unignore`, `ignored`, `privacy`/`tracking`, `retention`,
+`sweep`), preferences/language/memory (`timezone`, `units`, `language`/`lang`,
+`prefs`, `memory`, `reset`/`newchat`), quotes (`quote`/`q`, `addquote`/`aq`,
+`listquotes`/`lq`, `searchquote`/`sq`, `deletequote`/`dq`,
+`pinquote`/`pin`, `unpinquote`/`unpin`), macros (`addmacro`, `showmacro`,
+`editmacro`, `delmacro`, `listmacros`), polls (`poll`/`p`), reminders
+(`remind`, `reminders`/`remindlist`, `unremind`/`remindcancel`), notes/lists
+(`notes`/`note`, `lists`/`checklist`/`todo`), moderation (`warn`, `warnings`,
+`delwarn`, `clearwarnings`, `timeout`, `kick`, `purge`, `ban`), leveling
+(`profile`, `rank`, `leaderboard`/`lb`, `prestige`, `adminxp`, `levelrole`,
+`reassign_all_roles`), emoji stats (`emojistats`, `emojitop`, `emojidaily`,
+`emojirange`, `emojileaderboard`), metrics reports (`metrics`/`metric_events`,
+`activity_over_time`, `top_users`, `channel_breakdown`, `command_usage`,
+`weekly_summary`, `command_trends`, `emoji_usage`, `emoji_trends`), factions
+and wars (`factioninfo`, `factionleaderboard`, `warstatus`, `startwar`,
+`endwar`, `cancelwar`, `extendwar`, `joinfaction`, `leavefaction`,
+`optoutfaction`, `myfaction`, `faction_assign`, `factionscore`,
+`war_history`), adventure actions (`adventure`/`adv`, `adventure_status`,
+`adventure_cancel`, `adventure_stats`), scheduled tasks/topics/schedules
+(`add_task`, `remove_task`, `list_tasks`, `edit_task`, `pause_task`,
+`resume_task`, `run_task`, `add_topic`, `list_topics`, `remove_topic`,
+`clear_topics`, `news`, `update_location`, `get_weather`, `qa_add_task`,
+`qa_remove_task`, `qa_list_tasks`, `insult`/`burn`) and voice controls
+(`voice`/`voiceops`).
+
+Intentionally prefix-only during this transition: the free-form chat entry
+points `!derf`/`#nic`; `deadletters` and `data` admin commands (variadic
+arguments plus confirmation/attachment flows); interactive image-generation
+commands (`generate`/`spack`/`dnd`/`spork`, `img`, `photo`, `draw`) because of
+reaction/button retry flows and DM/guild permission semantics; and `search`
+(background queue-based result delivery). These keep their existing prefix
+commands and aliases. Further commands can be ported incrementally with
+`@commands.hybrid_command`.
+
 ## Discord data and schedules
 
 Set `GUILD_ID` to the server's numeric ID and `CHAT_CHANNEL_ID` to a channel

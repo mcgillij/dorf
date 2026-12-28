@@ -16,10 +16,18 @@ import logging
 import re
 from pathlib import Path
 
+from discord import app_commands
 from discord.ext import commands
 
 from bot import server_config
 from bot.guild_scope import GuildCog, in_configured_guild
+from bot.slash import (
+    filter_choices,
+    maybe_defer,
+    prefix_rest,
+    prefix_tokens,
+    respond_autocomplete,
+)
 from bot.ui import ConfirmView
 from bot.utilities import split_message
 
@@ -363,10 +371,25 @@ class ServerConfigCog(GuildCog):
         command = getattr(ctx, "command", None)
         return getattr(command, "name", None) == "config"
 
-    @commands.command(name="config", aliases=["serverconfig", "guildconfig"])
+    @commands.hybrid_command(
+        name="config",
+        aliases=["serverconfig", "guildconfig"],
+        description="Show or change this server's runtime configuration (Manage Server).",
+    )
+    @app_commands.describe(
+        action="show, get, keys, set, clear, reset, or help",
+        key="configuration key (e.g. chat_channel_id, features.quotes)",
+        value="new value for set",
+    )
     @commands.has_permissions(manage_guild=True)
     @commands.guild_only()
-    async def config(self, ctx, *args):
+    async def config(
+        self,
+        ctx,
+        action: str = "show",
+        key: str = None,
+        value: str = None,
+    ):
         """Show or change this server's runtime configuration (Manage Server).
 
         Usage:
@@ -383,12 +406,18 @@ class ServerConfigCog(GuildCog):
         `config set xp_cooldown_seconds 30`, `config set retention.quotes 30`,
         `config set image_allow_guild true`, `config set image_quota_per_hour 5`.
         """
+        await maybe_defer(ctx)
         prefix = _prefix(ctx)
         guild_id = _guild_id(ctx)
         if guild_id is None:
             await ctx.send("This command must be used in a server.")
             return
-        tokens = [str(token) for token in args if str(token).strip()]
+        raw_rest = prefix_rest(ctx)
+        if raw_rest is not None:
+            parts = raw_rest.split(None, 2)
+            tokens = [part for part in parts if part.strip()]
+        else:
+            tokens = prefix_tokens(ctx, [action, key, value])
         action = tokens[0].strip().lower() if tokens else "show"
         if action in ("help", "usage", "?"):
             for chunk in split_message(_config_key_help(prefix)):
@@ -565,14 +594,58 @@ class ServerConfigCog(GuildCog):
             f"Use `{prefix}config` for current values or `{prefix}config help`."
         )
 
-    @commands.command(name="ignore_channel", aliases=["ignorechannel"])
+    @config.autocomplete("action")
+    async def config_action_autocomplete(self, interaction, current):
+        actions = (
+            "show",
+            "get",
+            "keys",
+            "set",
+            "clear",
+            "reset",
+            "help",
+        )
+        await respond_autocomplete(
+            interaction, filter_choices([(a, a) for a in actions], current)
+        )
+
+    @config.autocomplete("key")
+    async def config_key_autocomplete(self, interaction, current):
+        try:
+            entries = server_config.list_config_keys()
+        except Exception:
+            entries = []
+        choices = [
+            (f"{entry['key']} — {entry.get('description', '')[:60]}", entry["key"])
+            for entry in entries
+            if entry.get("key")
+        ]
+        await respond_autocomplete(interaction, filter_choices(choices, current))
+
+    @commands.hybrid_command(
+        name="ignore_channel",
+        aliases=["ignorechannel"],
+        description="Ignore a channel for xp, emoji, faction, metrics, or all.",
+    )
+    @app_commands.describe(
+        feature="xp, emoji, faction, metrics, or all",
+        target="channel mention, name, or ID",
+    )
     @commands.has_permissions(manage_guild=True)
     @commands.guild_only()
     async def ignore_channel(self, ctx, feature: str, target: str):
         """Ignore a channel for xp, emoji, faction, metrics, or all."""
         await self._ignore_scope(ctx, "channel", feature, target)
 
-    @commands.command(name="ignore_category", aliases=["ignorecategory"])
+    @commands.hybrid_command(
+        name="ignore_category",
+        aliases=["ignorecategory"],
+        description="Ignore a category for xp, emoji, faction, metrics, or all.",
+    )
+    @app_commands.describe(
+        feature="xp, emoji, faction, metrics, or all",
+        target="category name or ID",
+    )
     @commands.has_permissions(manage_guild=True)
     @commands.guild_only()
     async def ignore_category(self, ctx, feature: str, target: str):
@@ -609,7 +682,15 @@ class ServerConfigCog(GuildCog):
         else:
             await ctx.send(f"**{feat}** is already ignored in {noun} {label}.")
 
-    @commands.command(name="unignore")
+    @commands.hybrid_command(
+        name="unignore",
+        description="Remove an ignore rule for a channel or category.",
+    )
+    @app_commands.describe(
+        scope="channel or category",
+        feature="xp, emoji, faction, metrics, or all",
+        target="channel/category mention, name, or ID",
+    )
     @commands.has_permissions(manage_guild=True)
     @commands.guild_only()
     async def unignore(self, ctx, scope: str, feature: str, target: str):
@@ -645,7 +726,10 @@ class ServerConfigCog(GuildCog):
         else:
             await ctx.send(f"No **{feat}** ignore rule existed for {noun} {label}.")
 
-    @commands.command(name="ignored")
+    @commands.hybrid_command(
+        name="ignored",
+        description="List this server's ignored channels and categories.",
+    )
     @commands.has_permissions(manage_guild=True)
     @commands.guild_only()
     async def ignored(self, ctx, page: int = 1):
@@ -683,8 +767,55 @@ class ServerConfigCog(GuildCog):
             lines.append(f"• {scope_type} {label}: **{rule['feature']}**")
         await ctx.send("\n".join(lines))
 
-    @commands.command(name="privacy", aliases=["tracking"])
-    async def privacy(self, ctx, *args):
+    @ignore_channel.autocomplete("feature")
+    @ignore_category.autocomplete("feature")
+    @unignore.autocomplete("feature")
+    async def ignore_feature_autocomplete(self, interaction, current):
+        values = tuple(server_config.IGNORE_FEATURES)
+        await respond_autocomplete(
+            interaction, filter_choices([(v, v) for v in values], current)
+        )
+
+    @unignore.autocomplete("scope")
+    async def ignore_scope_autocomplete(self, interaction, current):
+        values = tuple(server_config.SCOPE_TYPES)
+        await respond_autocomplete(
+            interaction, filter_choices([(v, v) for v in values], current)
+        )
+
+    @ignore_channel.autocomplete("target")
+    async def ignore_channel_target_autocomplete(self, interaction, current):
+        guild = getattr(interaction, "guild", None)
+        channels = list(getattr(guild, "text_channels", None) or [])[:100]
+        choices = [
+            (f"#{_safe_label(getattr(c, 'name', ''), 60)}", str(getattr(c, "id", "")))
+            for c in channels
+            if getattr(c, "id", None) is not None
+        ]
+        await respond_autocomplete(interaction, filter_choices(choices, current))
+
+    @ignore_category.autocomplete("target")
+    async def ignore_category_target_autocomplete(self, interaction, current):
+        guild = getattr(interaction, "guild", None)
+        categories = list(getattr(guild, "categories", None) or [])[:100]
+        choices = [
+            (_safe_label(getattr(c, "name", ""), 60), str(getattr(c, "id", "")))
+            for c in categories
+            if getattr(c, "id", None) is not None
+        ]
+        await respond_autocomplete(interaction, filter_choices(choices, current))
+
+    @commands.hybrid_command(
+        name="privacy",
+        aliases=["tracking"],
+        description="View or change your tracking and leaderboard visibility opt-outs.",
+    )
+    @app_commands.describe(
+        feature="xp, emoji, faction, metrics, visibility, all, or status/help",
+        action="status, on, or off",
+        extra="optional extra token for long-form optout syntax",
+    )
+    async def privacy(self, ctx, feature: str = None, action: str = None, extra: str = None):
         """View or change your tracking and leaderboard visibility opt-outs.
 
         Use `privacy` for status, `privacy <feature> on|off`, or
@@ -699,7 +830,11 @@ class ServerConfigCog(GuildCog):
         if not user_id:
             await ctx.send("Could not identify your Discord user.")
             return
-        tokens = [str(arg).strip().lower() for arg in args if str(arg).strip()]
+        tokens = [
+            str(token).strip().lower()
+            for token in prefix_tokens(ctx, [feature, action, extra])
+            if str(token).strip()
+        ]
         features = set(server_config.OPT_OUT_FEATURES)
         prefix = _prefix(ctx)
 
@@ -824,7 +959,33 @@ class ServerConfigCog(GuildCog):
                 message = f"🔓 You opted back into `{feature}` tracking."
         await ctx.send(message)
 
-    @commands.command(name="retention")
+    @privacy.autocomplete("feature")
+    async def privacy_feature_autocomplete(self, interaction, current):
+        values = (
+            "status",
+            "help",
+            *server_config.OPT_OUT_FEATURES,
+        )
+        await respond_autocomplete(
+            interaction, filter_choices([(v, v) for v in values], current)
+        )
+
+    @privacy.autocomplete("action")
+    async def privacy_action_autocomplete(self, interaction, current):
+        values = ("status", "on", "off", "optout", "optin")
+        await respond_autocomplete(
+            interaction, filter_choices([(v, v) for v in values], current)
+        )
+
+    @commands.hybrid_command(
+        name="retention",
+        description="Show or configure data retention (Manage Server).",
+    )
+    @app_commands.describe(
+        action="show, set, or reset",
+        data_type="retention data type or all",
+        days="days to keep (0 = keep forever)",
+    )
     @commands.has_permissions(manage_guild=True)
     @commands.guild_only()
     async def retention(
@@ -917,7 +1078,35 @@ class ServerConfigCog(GuildCog):
             + "."
         )
 
-    @commands.command(name="sweep")
+    @retention.autocomplete("action")
+    async def retention_action_autocomplete(self, interaction, current):
+        values = ("show", "set", "reset")
+        await respond_autocomplete(
+            interaction, filter_choices([(v, v) for v in values], current)
+        )
+
+    @retention.autocomplete("data_type")
+    async def retention_type_autocomplete(self, interaction, current):
+        values = (*server_config.RETENTION_DATA_TYPES, "all")
+        await respond_autocomplete(
+            interaction, filter_choices([(v, v) for v in values], current)
+        )
+
+    @retention.autocomplete("days")
+    async def retention_days_autocomplete(self, interaction, current):
+        values = ("0", "30", "90", "180", "365")
+        await respond_autocomplete(
+            interaction, filter_choices([(v, v) for v in values], current)
+        )
+
+    @commands.hybrid_command(
+        name="sweep",
+        description="Preview or run a retention sweep (Manage Server).",
+    )
+    @app_commands.describe(
+        target="data type to sweep or all",
+        mode="dry-run, preview, or confirm",
+    )
     @commands.has_permissions(manage_guild=True)
     @commands.guild_only()
     async def sweep(self, ctx, target: str = "all", mode: str = None):
@@ -1001,6 +1190,20 @@ class ServerConfigCog(GuildCog):
                 await ctx.send(chunk, view=view)
             else:
                 await ctx.send(chunk)
+
+    @sweep.autocomplete("target")
+    async def sweep_target_autocomplete(self, interaction, current):
+        values = (*server_config.RETENTION_DATA_TYPES, "all")
+        await respond_autocomplete(
+            interaction, filter_choices([(v, v) for v in values], current)
+        )
+
+    @sweep.autocomplete("mode")
+    async def sweep_mode_autocomplete(self, interaction, current):
+        values = ("dry-run", "confirm")
+        await respond_autocomplete(
+            interaction, filter_choices([(v, v) for v in values], current)
+        )
 
 
 async def setup(bot):

@@ -5,7 +5,10 @@ import shlex
 from dataclasses import dataclass
 
 import discord
+from discord import app_commands
 from discord.ext import commands
+
+from bot.slash import POLL_DURATIONS, filter_choices, prefix_rest, respond_autocomplete
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +152,51 @@ def parse_poll_args(raw) -> PollSpec:
     return PollSpec(question, options, duration, legacy_yes_no)
 
 
+def parse_poll_components(question, options_raw=None, duration_raw=None) -> PollSpec:
+    """Parse slash-style poll arguments with typed question/options/duration."""
+    question_text = _clean_text(question, MAX_QUESTION_LENGTH, "Question")
+    raw_options = str(options_raw or "").strip()
+    legacy = not raw_options
+    if legacy:
+        options_raw_list = ["Yes", "No"]
+    elif any(separator in raw_options for separator in (",", "|", "\n")):
+        options_raw_list = [
+            part.strip()
+            for part in re.split(r"[,|\n]", raw_options)
+            if part.strip()
+        ]
+    else:
+        try:
+            options_raw_list = shlex.split(raw_options, posix=True)
+        except ValueError:
+            raise ValueError(
+                "Could not parse poll options. Check your quotes or use commas."
+            ) from None
+        if len(options_raw_list) == 1 and " " in raw_options:
+            options_raw_list = raw_options.split()
+    if not legacy and not (MIN_OPTIONS <= len(options_raw_list) <= MAX_OPTIONS):
+        raise ValueError(
+            f"A poll needs between {MIN_OPTIONS} and {MAX_OPTIONS} options "
+            "(or leave options empty for a Yes/No poll)."
+        )
+    options = tuple(
+        _clean_text(option, MAX_OPTION_LENGTH, "Option", single_line=True)
+        for option in options_raw_list
+    )
+    seen = set()
+    for option in options:
+        key = option.casefold()
+        if key in seen:
+            raise ValueError("Poll options must be unique.")
+        seen.add(key)
+    duration = (
+        parse_duration(duration_raw)
+        if str(duration_raw or "").strip()
+        else POLL_SECONDS
+    )
+    return PollSpec(question_text, options, duration, legacy)
+
+
 class PollCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -160,18 +208,40 @@ class PollCog(commands.Cog):
             task.cancel()
         await asyncio.gather(*self.active_polls, return_exceptions=True)
 
-    @commands.command(name="poll", aliases=["p"])
-    async def poll(self, ctx, *, question: str):
+    @commands.hybrid_command(
+        name="poll",
+        aliases=["p"],
+        description="Create a poll with 2-10 options and an optional duration.",
+    )
+    @app_commands.describe(
+        question="poll question",
+        options="comma/space-separated options (omit for Yes/No)",
+        duration="30s-24h (e.g. 5m, 1h); default 5m",
+    )
+    async def poll(
+        self,
+        ctx,
+        question: str = "",
+        options: str = None,
+        duration: str = None,
+    ):
         """Create a poll.
 
         Examples:
           poll Is tea good?                      (Yes/No, 5 minutes)
           poll "Lunch?" "Pizza" "Tacos" 5m       (2-10 options, optional duration)
           poll "Release today?" 2m               (Yes/No with custom duration)
+        Slash: `/poll question options: "Pizza, Tacos" duration: 5m`.
         Duration accepts 60s, 5m, 2h or seconds, from 30s to 24h.
         """
         try:
-            spec = parse_poll_args(question)
+            rest = prefix_rest(ctx)
+            if rest is not None:
+                spec = parse_poll_args(rest)
+            elif options is not None or duration is not None:
+                spec = parse_poll_components(question, options, duration)
+            else:
+                spec = parse_poll_args(question)
         except ValueError as exc:
             await ctx.send(
                 f"❌ {exc}",
@@ -224,6 +294,14 @@ class PollCog(commands.Cog):
             task.add_done_callback(release)
         finally:
             self._pending_polls -= 1
+
+
+    @poll.autocomplete("duration")
+    async def poll_duration_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction,
+            filter_choices([(value, value) for value in POLL_DURATIONS], current),
+        )
 
 
 async def close_poll_after_delay(message, question, view):

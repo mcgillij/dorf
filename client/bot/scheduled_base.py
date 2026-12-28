@@ -6,11 +6,17 @@ import sqlite3
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 
+from discord import app_commands
 from discord.ext import commands, tasks
 
 from bot import config, server_config
 from bot.db import open_db
 from bot.migrations import SCHEDULED_TASK_MIGRATIONS, apply_migrations
+from bot.slash import (
+    filter_choices,
+    filter_int_choices,
+    respond_autocomplete,
+)
 from bot.guild_scope import (
     GuildCog,
     configured_channel,
@@ -344,7 +350,35 @@ class ScheduledTaskCog(GuildCog):
             return False, None, "That channel is not in this server."
         return True, target_id, channel
 
-    @commands.command(name="edit_task")
+    def _task_id_choices(self, interaction, limit=100):
+        try:
+            guild_id, channel_id = self._scope()
+        except Exception:
+            return []
+        user = getattr(interaction, "user", None)
+        user_id = getattr(user, "id", None)
+        perms = getattr(user, "guild_permissions", None)
+        is_mod = bool(getattr(perms, "manage_guild", False))
+        try:
+            rows = self.db.execute(
+                """SELECT id, task_name FROM scheduled_tasks
+                   WHERE guild_id = ? AND channel_id = ?
+                   AND (user_id = ? OR ?) ORDER BY id LIMIT ?""",
+                (guild_id, channel_id, user_id, int(is_mod), max(1, min(int(limit), 100))),
+            ).fetchall()
+        except Exception:
+            return []
+        return [(f"#{task_id} — {name}", task_id) for task_id, name in rows]
+
+    @commands.hybrid_command(
+        name="edit_task",
+        description="Edit a scheduled task's interval or delivery target.",
+    )
+    @app_commands.describe(
+        task_id="scheduled task ID",
+        field="interval or target",
+        value="minutes, channel mention/ID, here, or none",
+    )
     async def edit_task(self, ctx, task_id: int, field: str, value: str = ""):
         """Edit a scheduled task's interval or delivery target.
 
@@ -413,7 +447,10 @@ class ScheduledTaskCog(GuildCog):
         await ctx.send("Usage: `edit_task <task_id> interval <minutes>` or "
                        "`edit_task <task_id> target <#channel|channel-id|here|none>`.")
 
-    @commands.command(name="pause_task")
+    @commands.hybrid_command(
+        name="pause_task",
+        description="Pause a scheduled task until resumed.",
+    )
     async def pause_task(self, ctx, task_id: int):
         """Pause a scheduled task so it stops running until resumed.
 
@@ -439,7 +476,10 @@ class ScheduledTaskCog(GuildCog):
         await self._cancel_runner(task_id)
         await ctx.send(f"Task with ID {task_id} has been paused.")
 
-    @commands.command(name="resume_task")
+    @commands.hybrid_command(
+        name="resume_task",
+        description="Resume a paused scheduled task.",
+    )
     async def resume_task(self, ctx, task_id: int):
         """Resume a paused scheduled task.
 
@@ -477,7 +517,10 @@ class ScheduledTaskCog(GuildCog):
         self._reconcile_tasks()
         await ctx.send(f"Task with ID {task_id} has been resumed.")
 
-    @commands.command(name="run_task")
+    @commands.hybrid_command(
+        name="run_task",
+        description="Run a scheduled task immediately without changing its next run.",
+    )
     async def run_task(self, ctx, task_id: int):
         """Run a scheduled task immediately without changing its next run.
 
@@ -500,6 +543,23 @@ class ScheduledTaskCog(GuildCog):
         status_text = delivery[0] if delivery else "unknown"
         await ctx.send(
             f"Task with ID {task_id} ran now (delivery: {status_text or 'unknown'})."
+        )
+
+    @edit_task.autocomplete("task_id")
+    @pause_task.autocomplete("task_id")
+    @resume_task.autocomplete("task_id")
+    @run_task.autocomplete("task_id")
+    async def task_id_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction,
+            filter_int_choices(self._task_id_choices(interaction), current),
+        )
+
+    @edit_task.autocomplete("field")
+    async def edit_task_field_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction,
+            filter_choices([("interval", "interval"), ("target", "target")], current),
         )
 
     async def show_schedules(self, ctx):

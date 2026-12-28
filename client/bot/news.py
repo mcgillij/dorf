@@ -5,6 +5,7 @@ from typing import Dict, List, Tuple
 from urllib.parse import quote_plus
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from bot import preferences as preference_store
@@ -12,6 +13,13 @@ from bot.constants import NEWS_DB
 from bot.lms import summarize
 from bot.migrations import NEWS_DB_MIGRATIONS
 from bot.scheduled_base import ScheduledTaskCog
+from bot.slash import (
+    filter_choices,
+    filter_int_choices,
+    interaction_user_id,
+    maybe_defer,
+    respond_autocomplete,
+)
 from bot.tools.searxng_search import search_source
 from bot.utilities import split_message
 
@@ -133,7 +141,10 @@ class NewsAgent(ScheduledTaskCog):
         else:
             return f"No updates found for task '{task_name}'."
 
-    @commands.command(name="add_task")
+    @commands.hybrid_command(
+        name="add_task",
+        description="Schedule news or weather with an interval in minutes.",
+    )
     async def add_task_command(self, ctx, task_name: str, interval: int):
         """Schedule news or weather with an interval in minutes.
 
@@ -145,7 +156,10 @@ class NewsAgent(ScheduledTaskCog):
             return
         await self.schedule(ctx, task_name, interval)
 
-    @commands.command(name="remove_task")
+    @commands.hybrid_command(
+        name="remove_task",
+        description="Remove a scheduled task by ID.",
+    )
     async def remove_task_command(self, ctx, task_id: int):
         """Remove a scheduled task by ID.
 
@@ -153,7 +167,10 @@ class NewsAgent(ScheduledTaskCog):
         """
         await self.remove_schedule(ctx, task_id)
 
-    @commands.command(name="list_tasks")
+    @commands.hybrid_command(
+        name="list_tasks",
+        description="List your scheduled tasks with status, next run, and target.",
+    )
     async def list_tasks_command(self, ctx):
         """List your scheduled tasks with status, next run, and target.
 
@@ -161,7 +178,11 @@ class NewsAgent(ScheduledTaskCog):
         """
         await self.show_schedules(ctx)
 
-    @commands.command(name="add_topic")
+    @commands.hybrid_command(
+        name="add_topic",
+        description="Add a topic and optional source to your news preferences.",
+    )
+    @app_commands.describe(topic="news topic", source="optional source domain")
     async def add_topic(self, ctx, topic: str, source: str = ""):
         """Add a topic and optional source to your news preferences.
 
@@ -216,7 +237,10 @@ class NewsAgent(ScheduledTaskCog):
             f"Added topic '{topic}' with source '{source or 'any'}' to your preferences."
         )
 
-    @commands.command(name="list_topics")
+    @commands.hybrid_command(
+        name="list_topics",
+        description="List your news topics and their sources, numbered for removal.",
+    )
     async def list_topics(self, ctx):
         """List your news topics and their sources, numbered for removal.
 
@@ -241,7 +265,11 @@ class NewsAgent(ScheduledTaskCog):
         for chunk in split_message(response):
             await ctx.send(chunk)
 
-    @commands.command(name="remove_topic")
+    @commands.hybrid_command(
+        name="remove_topic",
+        description="Remove one of your news topics by name, name+source, or list number.",
+    )
+    @app_commands.describe(topic="topic name or list number", source="optional source domain")
     async def remove_topic(self, ctx, topic: str = "", source: str = ""):
         """Remove one of your news topics by name, name+source, or list number.
 
@@ -331,7 +359,11 @@ class NewsAgent(ScheduledTaskCog):
             f"Removed topic '{matched_topic}' (source: {matched_source or 'any'})."
         )
 
-    @commands.command(name="clear_topics")
+    @commands.hybrid_command(
+        name="clear_topics",
+        description="Remove all of your news topics.",
+    )
+    @app_commands.describe(confirmation="type confirm to clear all topics")
     async def clear_topics(self, ctx, confirmation: str = ""):
         """Remove all of your news topics.
 
@@ -356,9 +388,13 @@ class NewsAgent(ScheduledTaskCog):
         else:
             await ctx.send("You have no topics in your preferences.")
 
-    @commands.command(name="news")
+    @commands.hybrid_command(
+        name="news",
+        description="Search for news articles based on your preferences.",
+    )
     async def news(self, ctx):
         """Search for news articles based on your preferences."""
+        await maybe_defer(ctx)
         user_preferences = await self.get_user_preferences(ctx.author.id)
 
         if not user_preferences:
@@ -379,7 +415,10 @@ class NewsAgent(ScheduledTaskCog):
         for chunk in split_message(response):
             await ctx.send(chunk)
 
-    @commands.command(name="update_location")
+    @commands.hybrid_command(
+        name="update_location",
+        description="Update your saved weather location and country.",
+    )
     async def update_location(self, ctx, location: str, country: str):
         """Update the user's location. format: <location>:str <country>:str"""
         user_id = ctx.author.id
@@ -418,9 +457,13 @@ class NewsAgent(ScheduledTaskCog):
             f"Your location has been updated to '{location}', and country={country}."
         )
 
-    @commands.command(name="get_weather")
+    @commands.hybrid_command(
+        name="get_weather",
+        description="Fetch the weather based on your saved location.",
+    )
     async def get_weather(self, ctx):
         """Fetch the weather based on the user's location."""
+        await maybe_defer(ctx)
         user_id = ctx.author.id
         try:
             weather_embed = await self.fetch_weather_embed(user_id)
@@ -481,6 +524,45 @@ class NewsAgent(ScheduledTaskCog):
 
                 weather_data = await response.json()
                 return build_weather_embed(weather_data, units)
+
+    def _topic_choices(self, interaction, limit=100):
+        user_id = interaction_user_id(interaction)
+        if not user_id:
+            return []
+        try:
+            rows = self.db.execute(
+                "SELECT topic, source FROM preferences WHERE user_id = ? "
+                "ORDER BY rowid LIMIT ?",
+                (user_id, max(1, min(int(limit), 100))),
+            ).fetchall()
+        except Exception:
+            return []
+        choices = []
+        for index, (topic, source) in enumerate(rows, start=1):
+            label = f"{index}. {topic}"
+            if source:
+                label += f" ({source})"
+            choices.append((label, str(topic)))
+        return choices
+
+    @remove_task_command.autocomplete("task_id")
+    async def news_task_id_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction,
+            filter_int_choices(self._task_id_choices(interaction), current),
+        )
+
+    @remove_topic.autocomplete("topic")
+    async def remove_topic_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction, filter_choices(self._topic_choices(interaction), current)
+        )
+
+    @clear_topics.autocomplete("confirmation")
+    async def clear_topics_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction, filter_choices([("confirm", "confirm")], current)
+        )
 
 
 async def setup(bot):

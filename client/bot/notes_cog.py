@@ -13,9 +13,18 @@ import asyncio
 import logging
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from bot import notes as note_store
+from bot.slash import (
+    LISTS_SUBCOMMANDS,
+    NOTES_SUBCOMMANDS,
+    filter_choices,
+    interaction_guild_id,
+    interaction_user_id,
+    respond_autocomplete,
+)
 from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
@@ -234,7 +243,12 @@ class NotesCog(commands.Cog):
     # Notes
     # ------------------------------------------------------------------
 
-    @commands.command(name="notes", aliases=["note"])
+    @commands.hybrid_command(
+        name="notes",
+        aliases=["note"],
+        description="Manage your personal notes: add, list, show, search, delete.",
+    )
+    @app_commands.describe(args="add <text> | list [page] | show <id> | search <query> | delete <id>")
     async def notes(self, ctx, *, args: str = ""):
         """Manage your personal notes.
 
@@ -467,9 +481,12 @@ class NotesCog(commands.Cog):
             return parts[0], parts[1].strip()
         return None, None
 
-    @commands.command(
-        name="lists", aliases=["checklist", "checklists", "todo", "todos"]
+    @commands.hybrid_command(
+        name="lists",
+        aliases=["checklist", "checklists", "todo", "todos"],
+        description="Manage your personal checklists.",
     )
+    @app_commands.describe(args="create <name> | list | show <name> | add <name> <item> | done/undo/remove <name> <id> | delete <name>")
     async def lists(self, ctx, *, args: str = ""):
         """Manage your personal checklists.
 
@@ -784,6 +801,82 @@ class NotesCog(commands.Cog):
             ctx,
             f"Delete checklist '{name}'? This cannot be undone.",
             view,
+        )
+
+    async def _user_notes(self, interaction, limit=25):
+        user_id = interaction_user_id(interaction)
+        guild_id = interaction_guild_id(interaction)
+        if not user_id:
+            return []
+        try:
+            return await asyncio.to_thread(
+                note_store.list_notes,
+                user_id,
+                guild_id,
+                limit=limit,
+                db_path=self.db_path,
+            )
+        except Exception:
+            return []
+
+    async def _user_lists(self, interaction):
+        user_id = interaction_user_id(interaction)
+        guild_id = interaction_guild_id(interaction)
+        if not user_id:
+            return []
+        try:
+            return await asyncio.to_thread(
+                note_store.list_lists,
+                user_id,
+                guild_id,
+                db_path=self.db_path,
+            )
+        except Exception:
+            return []
+
+    @notes.autocomplete("args")
+    async def notes_autocomplete(self, interaction, current):
+        text = str(current or "").strip()
+        parts = text.split(None, 1)
+        sub = parts[0].lower() if parts else ""
+        if sub in ("show", "view", "get", "delete", "del", "rm"):
+            command = "show" if sub in ("show", "view", "get") else "delete"
+            notes = await self._user_notes(interaction)
+            choices = [
+                (f"{command} {note.id} — {note_store.bounded_text(note.text, 50)}",
+                 f"{command} {note.id}")
+                for note in notes
+            ]
+            await respond_autocomplete(interaction, filter_choices(choices, text))
+            return
+        await respond_autocomplete(
+            interaction,
+            filter_choices([(item, item) for item in NOTES_SUBCOMMANDS], text),
+        )
+
+    @lists.autocomplete("args")
+    async def lists_autocomplete(self, interaction, current):
+        text = str(current or "").strip()
+        parts = text.split(None, 1)
+        sub = parts[0].lower() if parts else ""
+        if sub in ("show", "view", "get", "delete", "del", "rm", "done", "undo", "remove", "add"):
+            command = {
+                "view": "show",
+                "get": "show",
+                "del": "delete",
+                "rm": "delete",
+            }.get(sub, sub)
+            lists = await self._user_lists(interaction)
+            choices = [
+                (f"{command} {note_store.bounded_text(checklist.name, 60)}",
+                 f"{command} {checklist.name}")
+                for checklist in lists
+            ]
+            await respond_autocomplete(interaction, filter_choices(choices, text))
+            return
+        await respond_autocomplete(
+            interaction,
+            filter_choices([(item, item) for item in LISTS_SUBCOMMANDS], text),
         )
 
 

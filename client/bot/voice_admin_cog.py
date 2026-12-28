@@ -15,12 +15,19 @@ import logging
 import os
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from bot import config, constants, personas, voice_ops
 from bot.guild_scope import configured_guild_id
 from bot.notes import neutralize_mentions
 from bot.redis_client import redis_client
+from bot.slash import (
+    VOICE_SUBCOMMANDS,
+    filter_choices,
+    maybe_defer,
+    respond_autocomplete,
+)
 from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
@@ -804,13 +811,19 @@ class VoiceAdminCog(commands.Cog):
     # Command entry point
     # ------------------------------------------------------------------
 
-    @commands.command(name="voice", aliases=["voiceops"])
+    @commands.hybrid_command(
+        name="voice",
+        aliases=["voiceops"],
+        description="Voice operations controls, config, metrics and transcripts.",
+    )
+    @app_commands.describe(args="status, join, leave, skip, pause, resume, mute, relay, config, metrics, optout, transcripts")
     async def voice(self, ctx, *, args: str = ""):
         """Voice operations controls and transcripts.
         Usage: `voice status|join|leave|skip|pause|resume|mute|relay|config|metrics`,
         `voice optout on|off`, `voice transcripts [page]`.
         Examples: `!voice status`, `!voice skip`, `!voice optout on`,
         `!voice transcripts 2`."""
+        await maybe_defer(ctx)
         prefix = _prefix(ctx)
         self.voice.help = _VOICE_HELP.format(prefix=prefix)
         raw = str(args or "").strip()
@@ -860,6 +873,27 @@ class VoiceAdminCog(commands.Cog):
                 f"Unknown voice option `{_safe_text(sub, 32)}`.\n"
                 + _VOICE_HELP.format(prefix=prefix),
             )
+
+    @voice.autocomplete("args")
+    async def voice_args_autocomplete(self, interaction, current):
+        text = str(current or "").strip()
+        lower = text.lower()
+        if lower.startswith("config ") or lower == "config":
+            try:
+                keys = list(voice_ops.SETTING_SPECS_BY_KEY)
+            except Exception:
+                keys = []
+            choices = [
+                (f"config {action} {key}", f"config {action} {key}")
+                for action in ("get", "set", "reset")
+                for key in keys[:10]
+            ]
+            await respond_autocomplete(interaction, filter_choices(choices, text))
+            return
+        await respond_autocomplete(
+            interaction,
+            filter_choices([(item, item) for item in VOICE_SUBCOMMANDS], text),
+        )
 
 
 async def setup(bot):

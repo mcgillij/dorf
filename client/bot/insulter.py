@@ -1,12 +1,14 @@
 import logging
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from bot.constants import INSULT_DB
 from bot.lms import qa_insult
 from bot.migrations import INSULT_DB_MIGRATIONS
 from bot.scheduled_base import ScheduledTaskCog
+from bot.slash import maybe_defer
 from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
@@ -26,13 +28,19 @@ class Insulter(ScheduledTaskCog):
         for chunk in split_message(f"<@{user_id}>: {result}"):
             yield {"content": chunk}
 
-    @commands.command(name="insult", aliases=["burn"])
+    @commands.hybrid_command(
+        name="insult",
+        aliases=["burn"],
+        description="Get a QA-themed burn, optionally aimed at a target.",
+    )
+    @app_commands.describe(target="optional target")
     @commands.cooldown(3, 30.0, commands.BucketType.user)
     async def insult(self, ctx, *, target: str = ""):
         """Get a QA-themed burn, optionally aimed at a target.
 
         Example: `#insult QA team`
         """
+        await maybe_defer(ctx)
         target_text = discord.utils.escape_mentions(
             " ".join(target.split())[:TARGET_MAX_LENGTH]
         )
@@ -61,7 +69,10 @@ class Insulter(ScheduledTaskCog):
         for chunk in chunks:
             await ctx.send(chunk)
 
-    @commands.command(name="qa_add_task")
+    @commands.hybrid_command(
+        name="qa_add_task",
+        description="Add a QA task with an interval in minutes.",
+    )
     async def add_task_command(self, ctx, task_name: str, interval: int):
         """Add a QA task with an interval in minutes.
 
@@ -69,7 +80,10 @@ class Insulter(ScheduledTaskCog):
         """
         await self.schedule(ctx, task_name, interval)
 
-    @commands.command(name="qa_remove_task")
+    @commands.hybrid_command(
+        name="qa_remove_task",
+        description="Remove a scheduled QA task by ID.",
+    )
     async def remove_task_command(self, ctx, task_id: int):
         """Remove a scheduled QA task by ID.
 
@@ -77,7 +91,10 @@ class Insulter(ScheduledTaskCog):
         """
         await self.remove_schedule(ctx, task_id)
 
-    @commands.command(name="qa_list_tasks")
+    @commands.hybrid_command(
+        name="qa_list_tasks",
+        description="List your scheduled QA tasks with status, next run, and target.",
+    )
     async def list_tasks_command(self, ctx):
         """List your scheduled QA tasks with status, next run, and target.
 

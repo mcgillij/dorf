@@ -25,10 +25,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from bot.guild_scope import GuildCog
 from bot.migrations import Migration, apply_migrations
+from bot.slash import (
+    MODERATION_DURATIONS,
+    filter_choices,
+    maybe_defer,
+    respond_autocomplete,
+)
 from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
@@ -559,13 +566,18 @@ class ModerationCog(GuildCog):
 
     # -- warnings ----------------------------------------------------------
 
-    @commands.command(name="warn")
+    @commands.hybrid_command(
+        name="warn",
+        description="Warn a member, record the warning and DM them the reason.",
+    )
+    @app_commands.describe(member="member to warn", reason="warning reason")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     async def warn(self, ctx, member: discord.Member, *, reason: str = ""):
         """Warn a member, record the warning and DM them the reason.
         Usage: `warn <member> <reason>`
         Example: `warn @Alex spamming links`"""
+        await maybe_defer(ctx)
         error = self._validate_target(ctx, member)
         if error:
             await ctx.send(error)
@@ -601,13 +613,19 @@ class ModerationCog(GuildCog):
         )
         await self._send_audit(ctx, embed)
 
-    @commands.command(name="warnings", aliases=["warns"])
+    @commands.hybrid_command(
+        name="warnings",
+        aliases=["warns"],
+        description="List warnings for a member, or recent warnings in this server.",
+    )
+    @app_commands.describe(member="optional member to filter warnings")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     async def warnings(self, ctx, member: discord.Member = None):
         """List warnings for a member, or recent warnings in this server.
         Usage: `warnings [member]`
         Example: `warnings @Alex` (or `warns`)."""
+        await maybe_defer(ctx)
         if member is not None:
             target_guild = getattr(member, "guild", None)
             if (
@@ -667,13 +685,18 @@ class ModerationCog(GuildCog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 
-    @commands.command(name="delwarn", aliases=["unwarn"])
+    @commands.hybrid_command(
+        name="delwarn",
+        aliases=["unwarn"],
+        description="Delete one warning by ID (Manage Server).",
+    )
     @commands.guild_only()
     @commands.has_permissions(manage_guild=True)
     async def delwarn(self, ctx, warning_id: int):
         """Delete one warning by ID (Manage Server).
         Usage: `delwarn <warning_id>`
         Example: `delwarn 12`"""
+        await maybe_defer(ctx)
         if warning_id <= 0:
             await ctx.send(f"Usage: `{_prefix(ctx)}delwarn <warning_id>`")
             return
@@ -701,13 +724,18 @@ class ModerationCog(GuildCog):
         )
         await self._send_audit(ctx, embed)
 
-    @commands.command(name="clearwarnings", aliases=["clearwarns"])
+    @commands.hybrid_command(
+        name="clearwarnings",
+        aliases=["clearwarns"],
+        description="Delete every warning for a member (Manage Server).",
+    )
     @commands.guild_only()
     @commands.has_permissions(manage_guild=True)
     async def clearwarnings(self, ctx, member: discord.Member):
         """Delete every warning for a member (Manage Server).
         Usage: `clearwarnings <member>`
         Example: `clearwarnings @Alex`"""
+        await maybe_defer(ctx)
         if member is None:
             await ctx.send(f"Usage: `{_prefix(ctx)}clearwarnings <member>`")
             return
@@ -747,7 +775,15 @@ class ModerationCog(GuildCog):
 
     # -- timeout -----------------------------------------------------------
 
-    @commands.command(name="timeout")
+    @commands.hybrid_command(
+        name="timeout",
+        description="Time out a member for a duration up to 28 days.",
+    )
+    @app_commands.describe(
+        member="member to time out",
+        duration="duration like 10m, 1h, 1d, or 1h30m",
+        reason="timeout reason",
+    )
     @commands.guild_only()
     @commands.has_permissions(moderate_members=True)
     async def timeout(self, ctx, member: discord.Member, duration: str, *, reason: str = ""):
@@ -756,6 +792,7 @@ class ModerationCog(GuildCog):
         Examples: `timeout @Alex 10m spamming`, `timeout @Alex 1h`,
         `timeout @Alex 1d cooling off`.
         Durations use `s`, `m`, `h`, `d` and may combine (e.g. `1h30m`)."""
+        await maybe_defer(ctx)
         try:
             seconds = parse_duration(duration)
         except ModerationCommandError as exc:
@@ -799,7 +836,11 @@ class ModerationCog(GuildCog):
 
     # -- kick --------------------------------------------------------------
 
-    @commands.command(name="kick")
+    @commands.hybrid_command(
+        name="kick",
+        description="Kick a member from the server.",
+    )
+    @app_commands.describe(member="member to kick", reason="kick reason")
     @commands.guild_only()
     @commands.has_permissions(kick_members=True)
     async def kick(self, ctx, member: discord.Member, *, reason: str = ""):
@@ -807,6 +848,7 @@ class ModerationCog(GuildCog):
         Usage: `kick <member> [reason]`
         Example: `kick @Alex repeated rule breaks`
         Requires Kick Members and a role higher than the target."""
+        await maybe_defer(ctx)
         error = self._validate_target(ctx, member, check_bot_role=True)
         if error:
             await ctx.send(error)
@@ -841,13 +883,19 @@ class ModerationCog(GuildCog):
 
     # -- purge -------------------------------------------------------------
 
-    @commands.command(name="purge", aliases=["prune"])
+    @commands.hybrid_command(
+        name="purge",
+        aliases=["prune"],
+        description="Delete up to 100 recent messages, optionally only from one member.",
+    )
+    @app_commands.describe(count="number of messages (1-100)", member="optional member filter")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     async def purge(self, ctx, count: int, member: discord.Member = None):
         """Delete up to 100 recent messages, optionally only from one member.
         Usage: `purge <count> [member]`
         Examples: `purge 20`, `purge 50 @Alex`"""
+        await maybe_defer(ctx)
         prefix = _prefix(ctx)
         if count < 1 or count > MAX_PURGE:
             await ctx.send(
@@ -855,6 +903,7 @@ class ModerationCog(GuildCog):
                 f"Usage: `{prefix}purge <count> [member]`"
             )
             return
+        await maybe_defer(ctx)
         if member is not None:
             target_guild = getattr(member, "guild", None)
             if (
@@ -928,7 +977,11 @@ class ModerationCog(GuildCog):
 
     # -- ban ---------------------------------------------------------------
 
-    @commands.command(name="ban")
+    @commands.hybrid_command(
+        name="ban",
+        description="Ban a member after confirmation (Ban Members + Manage Server).",
+    )
+    @app_commands.describe(member="member to ban", reason="ban reason")
     @commands.guild_only()
     @commands.has_permissions(ban_members=True, manage_guild=True)
     async def ban(self, ctx, member: discord.Member, *, reason: str = ""):
@@ -936,6 +989,7 @@ class ModerationCog(GuildCog):
         Usage: `ban <member> [reason]`
         Example: `ban @Alex repeated spam`
         The prompt has Confirm and Cancel buttons restricted to the invoker."""
+        await maybe_defer(ctx)
         error = self._validate_target(ctx, member, check_bot_role=True)
         if error:
             await ctx.send(error)
@@ -994,6 +1048,15 @@ class ModerationCog(GuildCog):
         return (
             f"Banned **{_safe_text(_display_name(member), 80)}** "
             f"(ID {getattr(member, 'id', '?')})."
+        )
+
+    @timeout.autocomplete("duration")
+    async def timeout_duration_autocomplete(self, interaction, current):
+        await respond_autocomplete(
+            interaction,
+            filter_choices(
+                [(duration, duration) for duration in MODERATION_DURATIONS], current
+            ),
         )
 
 

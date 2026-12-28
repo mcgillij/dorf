@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import discord
 import pandas as pd
+from discord import app_commands
 from discord.ext import commands, tasks
 from matplotlib import rc_context
 from matplotlib.figure import Figure
@@ -21,6 +22,12 @@ from bot.constants import EMOJI_DB, METRICS_DB
 from bot.db import EventWriter, open_db
 from bot.guild_scope import GuildCog, in_configured_guild
 from bot.migrations import METRICS_MIGRATIONS, migrate_database
+from bot.slash import (
+    TIME_RANGE_CHOICES,
+    filter_choices,
+    maybe_defer,
+    respond_autocomplete,
+)
 
 logger = logging.getLogger(__name__)
 _writer = EventWriter("metrics")
@@ -576,9 +583,13 @@ class Metrics(GuildCog):
         buf.seek(0)
         return discord.File(buf, filename="plot.png")
 
-    @commands.command(name="emoji_usage")
+    @commands.hybrid_command(
+        name="emoji_usage",
+        description="Show overall emoji usage metrics.",
+    )
     async def emoji_usage(self, ctx):
         """Show overall emoji usage metrics."""
+        await maybe_defer(ctx)
         with closing(open_db(EMOJI_DB)) as conn:
             df = pd.read_sql_query(
                 """
@@ -597,9 +608,14 @@ class Metrics(GuildCog):
         file = await self.create_plot_and_send(ctx, df, "Top Emojis", "Emoji", "Usage Count")
         await ctx.send(file=file)
 
-    @commands.command(name="emoji_trends")
+    @commands.hybrid_command(
+        name="emoji_trends",
+        description="Show usage trends for a specific emoji.",
+    )
+    @app_commands.describe(emoji_char="emoji character or custom emoji token")
     async def emoji_trends(self, ctx, emoji_char: str):
         """Show usage trends for a specific emoji. format: <emoji>:str"""
+        await maybe_defer(ctx)
         with closing(open_db(EMOJI_DB)) as conn:
             df = pd.read_sql_query(
                 """
@@ -620,9 +636,14 @@ class Metrics(GuildCog):
         )
         await ctx.send(file=file)
 
-    @commands.command(name="activity_over_time")
+    @commands.hybrid_command(
+        name="activity_over_time",
+        description="Show activity over time with optional type/date filters.",
+    )
+    @app_commands.describe(filters="type=message, from=YYYY-MM-DD, to=YYYY-MM-DD, days=N")
     async def activity_over_time(self, ctx, *, filters: str = ""):
         """Shows activity over time. Filters: type=message, from=YYYY-MM-DD, to=YYYY-MM-DD, days=N."""
+        await maybe_defer(ctx)
         try:
             parsed = self._parse_filters(ctx, filters)
         except ValueError as exc:
@@ -653,9 +674,14 @@ class Metrics(GuildCog):
         )
         await ctx.send(file=file)
 
-    @commands.command(name="top_users")
+    @commands.hybrid_command(
+        name="top_users",
+        description="Show the top users with optional type/date filters.",
+    )
+    @app_commands.describe(filters="type=message, from=YYYY-MM-DD, to=YYYY-MM-DD, days=N")
     async def top_users(self, ctx, *, filters: str = ""):
         """Show the top users. Filters: type=message, from=YYYY-MM-DD, to=YYYY-MM-DD, days=N."""
+        await maybe_defer(ctx)
         try:
             parsed = self._parse_filters(ctx, filters)
         except ValueError as exc:
@@ -714,9 +740,14 @@ class Metrics(GuildCog):
         )
         await ctx.send(file=file)
 
-    @commands.command(name="channel_breakdown")
+    @commands.hybrid_command(
+        name="channel_breakdown",
+        description="DM a breakdown of channels you can read.",
+    )
+    @app_commands.describe(filters="type=message, from=YYYY-MM-DD, to=YYYY-MM-DD, days=N")
     async def channel_breakdown(self, ctx, *, filters: str = ""):
         """DM a breakdown of channels you can read. Filters: type=message, from=..., to=..., days=N."""
+        await maybe_defer(ctx)
         try:
             parsed = self._parse_filters(ctx, filters)
         except ValueError as exc:
@@ -769,9 +800,14 @@ class Metrics(GuildCog):
         except discord.Forbidden:
             await ctx.send("Enable direct messages to receive your channel breakdown.")
 
-    @commands.command(name="command_usage")
+    @commands.hybrid_command(
+        name="command_usage",
+        description="Show aggregate command usage with optional date filters.",
+    )
+    @app_commands.describe(filters="from=YYYY-MM-DD, to=YYYY-MM-DD, days=N")
     async def command_usage(self, ctx, *, filters: str = ""):
         """Shows the aggregate command usage. Filters: from=..., to=..., days=N."""
+        await maybe_defer(ctx)
         try:
             parsed = self._parse_filters(ctx, filters)
         except ValueError as exc:
@@ -798,9 +834,14 @@ class Metrics(GuildCog):
         file = await self.create_plot_and_send(ctx, df, title, "Command", "Count")
         await ctx.send(file=file)
 
-    @commands.command(name="weekly_summary")
+    @commands.hybrid_command(
+        name="weekly_summary",
+        description="Show the weekly summary with optional type/date filters.",
+    )
+    @app_commands.describe(filters="type=message, from=YYYY-MM-DD, to=YYYY-MM-DD, days=N")
     async def weekly_summary(self, ctx, *, filters: str = ""):
         """Show the weekly summary. Filters: type=message, from=..., to=..., days=N."""
+        await maybe_defer(ctx)
         try:
             parsed = self._parse_filters(ctx, filters)
         except ValueError as exc:
@@ -828,9 +869,17 @@ class Metrics(GuildCog):
         )
         await ctx.send(file=file)
 
-    @commands.command(name="command_trends")
-    async def command_trends(self, ctx, command_name, *, filters: str = ""):
+    @commands.hybrid_command(
+        name="command_trends",
+        description="Show daily usage trends for one command.",
+    )
+    @app_commands.describe(
+        command_name="command name",
+        filters="from=YYYY-MM-DD, to=YYYY-MM-DD, days=N",
+    )
+    async def command_trends(self, ctx, command_name: str, *, filters: str = ""):
         """Show the command trends of a particular command. format: <command_name>:str [filters]"""
+        await maybe_defer(ctx)
         try:
             parsed = self._parse_filters(ctx, filters)
         except ValueError as exc:
@@ -859,13 +908,19 @@ class Metrics(GuildCog):
         )
         await ctx.send(file=file)
 
-    @commands.command(name="metrics", aliases=["metric_events"])
+    @commands.hybrid_command(
+        name="metrics",
+        aliases=["metric_events"],
+        description="Show voice/pet/image/LLM success, failure and duration metrics.",
+    )
+    @app_commands.describe(filters="type=voice|pet|image|llm, from=YYYY-MM-DD, to=YYYY-MM-DD, days=N")
     async def metrics_summary(self, ctx, *, filters: str = ""):
         """Show voice/pet/image/LLM success, failure and duration metrics.
 
         Filters: type=voice|pet|image|llm, from=YYYY-MM-DD, to=YYYY-MM-DD,
         days=N. Day bounds use your saved timezone (UTC when unset).
         """
+        await maybe_defer(ctx)
         if getattr(ctx, "guild", None) is None:
             await ctx.send("This report must be used in a server.")
             return
@@ -926,6 +981,111 @@ class Metrics(GuildCog):
         if len(text) > 2000:
             text = text[:1980] + "\n… (truncated)"
         await ctx.send(text)
+
+    @staticmethod
+    def _filter_suggestions(current, allowed_types):
+        text = str(current or "").strip()
+        tokens = text.split()
+        base_tokens = tokens[:-1] if tokens else []
+        last = tokens[-1] if tokens else ""
+        base = " ".join(base_tokens)
+        today = datetime.now(timezone.utc).date()
+
+        def dates_for(prefix, key):
+            values = []
+            for offset in range(0, 8):
+                value = (today - timedelta(days=offset)).isoformat()
+                if value.startswith(prefix):
+                    values.append(f"{key}={value}")
+            return values
+
+        if last.startswith("type="):
+            partial = last[len("type=") :].casefold()
+            suffixes = [
+                f"type={item}"
+                for item in allowed_types
+                if item.casefold().startswith(partial)
+            ]
+        elif last.startswith("days="):
+            partial = last[len("days=") :]
+            suffixes = [
+                f"days={days}"
+                for days in (1, 7, 14, 30, 90)
+                if str(days).startswith(partial)
+            ]
+        elif last.startswith("from="):
+            suffixes = dates_for(last[len("from=") :], "from")
+        elif last.startswith("to="):
+            suffixes = dates_for(last[len("to=") :], "to")
+        else:
+            suffixes = [f"type={item}" for item in allowed_types]
+            suffixes += [f"days={days}" for days in (1, 7, 14, 30, 90)]
+            suffixes += [f"from={(today - timedelta(days=6)).isoformat()}"]
+            suffixes += [f"to={today.isoformat()}"]
+            if last:
+                suffixes = [
+                    suffix for suffix in suffixes if suffix.startswith(last)
+                ]
+        return [
+            (f"{base} {suffix}".strip(), f"{base} {suffix}".strip())
+            for suffix in suffixes[:25]
+        ]
+
+    async def _report_filter_autocomplete(self, interaction, current, allowed_types):
+        choices = self._filter_suggestions(current, allowed_types)
+        if not choices:
+            choices = [(TIME_RANGE_CHOICES[0], TIME_RANGE_CHOICES[0])]
+        await respond_autocomplete(
+            interaction,
+            filter_choices(choices, current, limit=25),
+        )
+
+    @activity_over_time.autocomplete("filters")
+    @top_users.autocomplete("filters")
+    @weekly_summary.autocomplete("filters")
+    async def report_type_filter_autocomplete(self, interaction, current):
+        await self._report_filter_autocomplete(
+            interaction, current, REPORT_TYPE_CHOICES
+        )
+
+    @command_usage.autocomplete("filters")
+    @command_trends.autocomplete("filters")
+    @channel_breakdown.autocomplete("filters")
+    async def report_date_filter_autocomplete(self, interaction, current):
+        await self._report_filter_autocomplete(
+            interaction, current, REPORT_TYPE_CHOICES
+        )
+
+    @metrics_summary.autocomplete("filters")
+    async def metrics_filter_autocomplete(self, interaction, current):
+        await self._report_filter_autocomplete(
+            interaction, current, METRIC_EVENT_KINDS
+        )
+
+    @emoji_trends.autocomplete("emoji_char")
+    async def emoji_trends_autocomplete(self, interaction, current):
+        choices = []
+        try:
+            with closing(open_db(EMOJI_DB)) as conn:
+                rows = conn.execute(
+                    "SELECT emoji, SUM(usage_count) AS total FROM emoji_daily "
+                    "GROUP BY emoji ORDER BY total DESC LIMIT 100"
+                ).fetchall()
+            choices = [(str(emoji_used), str(emoji_used)) for emoji_used, _ in rows]
+        except Exception:
+            choices = []
+        await respond_autocomplete(interaction, filter_choices(choices, current))
+
+    @command_trends.autocomplete("command_name")
+    async def command_trends_name_autocomplete(self, interaction, current):
+        names = set()
+        bot = getattr(self, "bot", None)
+        for command in getattr(bot, "commands", ()) or ():
+            name = getattr(command, "name", None)
+            if name:
+                names.add(str(name))
+        choices = [(name, name) for name in sorted(names)]
+        await respond_autocomplete(interaction, filter_choices(choices, current))
 
 
 async def setup(bot):

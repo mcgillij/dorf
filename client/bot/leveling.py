@@ -8,6 +8,7 @@ import asyncio
 
 import logging
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from bot import server_config
@@ -21,6 +22,7 @@ from bot.constants import (
 from bot.guild_scope import GuildCog, configured_channel, in_configured_guild
 from bot.db import EventWriter, open_db
 from bot.migrations import LEVELING_MIGRATIONS, Migration, migrate_database
+from bot.slash import filter_choices, respond_autocomplete
 from bot.ui import PaginatedView
 from bot.utilities import split_message
 
@@ -267,7 +269,10 @@ class Leveling(GuildCog):
             return "failed"
         return "updated"
 
-    @commands.command(name="reassign_all_roles")
+    @commands.hybrid_command(
+        name="reassign_all_roles",
+        description="Admin: recompute and reassign level roles for all members.",
+    )
     @commands.has_permissions(administrator=True)
     @commands.guild_only()
     async def reassign_all_roles(self, ctx):
@@ -464,8 +469,15 @@ class Leveling(GuildCog):
                 "created": not exists,
             }
 
-    @commands.command(
-        name="adminxp", aliases=["admin_xp", "xp_adjust", "xpadmin", "xp"]
+    @commands.hybrid_command(
+        name="adminxp",
+        aliases=["admin_xp", "xp_adjust", "xpadmin", "xp"],
+        description="Adjust a member's XP with add, remove, or set (Manage Server).",
+    )
+    @app_commands.describe(
+        action="add, remove, or set",
+        member="member whose XP changes",
+        amount="XP amount",
     )
     @commands.has_permissions(manage_guild=True)
     async def adminxp(self, ctx, action: str, member: discord.Member, amount: int):
@@ -528,7 +540,16 @@ class Leveling(GuildCog):
             message += " Role update failed."
         await ctx.send(message)
 
-    @commands.command(name="levelrole", aliases=["levelroles"])
+    @commands.hybrid_command(
+        name="levelrole",
+        aliases=["levelroles"],
+        description="View or override level-to-role mappings (Manage Server).",
+    )
+    @app_commands.describe(
+        action="list, set, clear, or reset",
+        level="level number",
+        role="role mention, ID, or name",
+    )
     @commands.has_permissions(manage_guild=True)
     async def levelrole(self, ctx, action: str = "list", level: str = None, role: str = None):
         """View or override level-to-role mappings (Manage Server)."""
@@ -646,6 +667,20 @@ class Leveling(GuildCog):
             "`!levelrole clear <level>`, or `!levelrole reset`."
         )
 
+    @adminxp.autocomplete("action")
+    async def adminxp_action_autocomplete(self, interaction, current):
+        values = ("add", "remove", "set")
+        await respond_autocomplete(
+            interaction, filter_choices([(v, v) for v in values], current)
+        )
+
+    @levelrole.autocomplete("action")
+    async def levelrole_action_autocomplete(self, interaction, current):
+        values = ("list", "set", "clear", "reset")
+        await respond_autocomplete(
+            interaction, filter_choices([(v, v) for v in values], current)
+        )
+
     @commands.Cog.listener()
     async def on_message(self, message):
         if message.author.bot or not in_configured_guild(message.guild):
@@ -678,7 +713,8 @@ class Leveling(GuildCog):
             user.id, 5, guild=reaction.message.guild, channel=channel
         )
 
-    @commands.command(name="profile")
+    @commands.hybrid_command(name="profile", description="Display a user's XP, level and prestige profile.")
+    @app_commands.describe(user="optional user (defaults to you)")
     async def profile(self, ctx, user: discord.User = None):
         """Displays the users profile"""
         user = user or ctx.author
@@ -730,7 +766,8 @@ class Leveling(GuildCog):
 
         await ctx.send(embed=embed)
 
-    @commands.command(name="rank")
+    @commands.hybrid_command(name="rank", description="Show a user's XP rank on the server.")
+    @app_commands.describe(user="optional user (defaults to you)")
     async def rank(self, ctx, user: discord.User = None):
         """Shows the rank of the user"""
         user = user or ctx.author
@@ -762,7 +799,11 @@ class Leveling(GuildCog):
             f"{len(user_ids)} adventurers! ({share:.1f}% of server XP)"
         )
 
-    @commands.command(name="leaderboard", aliases=["lb"])
+    @commands.hybrid_command(
+        name="leaderboard",
+        aliases=["lb"],
+        description="Show the level leaderboard (10 adventurers per page).",
+    )
     async def leaderboard(self, ctx, page: int = 1):
         """Show the level leaderboard (10 adventurers per page)."""
         hidden = _hidden_user_ids(ctx)
@@ -849,7 +890,10 @@ class Leveling(GuildCog):
         )
         await view.send(ctx)
 
-    @commands.command(name="prestige")
+    @commands.hybrid_command(
+        name="prestige",
+        description="Prestige at level 50 to reset to level 1 with a permanent +10% XP boost.",
+    )
     @commands.guild_only()
     async def prestige(self, ctx):
         """Allows a user to prestige if they meet the requirements. (level50)"""

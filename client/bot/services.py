@@ -6,6 +6,7 @@ from discord.ext import commands
 from bot import preferences
 from bot.config import discord_diagnostics_allowed
 from bot.lms import query_with_tools
+from bot.slash import maybe_defer
 from bot.tools.context import from_discord_ctx, use_tool_context
 from bot.utilities import split_message
 
@@ -25,11 +26,16 @@ class ServicesCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @commands.command(name="services", aliases=["svc", "containers", "docker"])
+    @commands.hybrid_command(
+        name="services",
+        aliases=["svc", "containers", "docker"],
+        description="Owner: ask about service and container status.",
+    )
     @commands.cooldown(3, 30.0, commands.BucketType.user)
     @owner_only()
     async def services(self, ctx, *, message: str = ""):
         """Ask about service/container status, e.g. !services how is ymir doing"""
+        await maybe_defer(ctx)
         query = message.strip() or "How are my services doing? Summarize the status of each host."
         user_preferences = None
         try:

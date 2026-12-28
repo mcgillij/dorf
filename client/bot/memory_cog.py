@@ -3,9 +3,11 @@
 import asyncio
 import logging
 
+from discord import app_commands
 from discord.ext import commands
 
 from bot import config, history, memory, server_config
+from bot.slash import filter_choices, respond_autocomplete
 
 logger = logging.getLogger(__name__)
 
@@ -397,7 +399,11 @@ class MemoryCog(commands.Cog):
             f"`{prefix}memory pet status|on|off|clear`."
         )
 
-    @commands.command(name="memory")
+    @commands.hybrid_command(
+        name="memory",
+        description="Show or change opt-in conversation memory settings.",
+    )
+    @app_commands.describe(arg="status, on, off, mode, clear, room, or pet")
     async def memory(self, ctx, *, arg: str = ""):
         """Show or change opt-in conversation memory settings.
         Examples: `!memory status`, `!memory on`, `!memory on channel`,
@@ -467,7 +473,36 @@ class MemoryCog(commands.Cog):
             "to see status and usage."
         )
 
-    @commands.command(name="reset", aliases=["newchat"])
+    @memory.autocomplete("arg")
+    async def memory_autocomplete(self, interaction, current):
+        options = (
+            "status",
+            "on",
+            "off",
+            "on channel",
+            "clear",
+            "mode none",
+            "mode user",
+            "mode channel",
+            "room status",
+            "room on",
+            "room user",
+            "room off",
+            "room clear",
+            "pet status",
+            "pet on",
+            "pet off",
+            "pet clear",
+        )
+        await respond_autocomplete(
+            interaction, filter_choices([(item, item) for item in options], current)
+        )
+
+    @commands.hybrid_command(
+        name="reset",
+        aliases=["newchat"],
+        description="Clear stored text memory for this conversation.",
+    )
     async def reset(self, ctx):
         """Clear stored text memory for this conversation. Alias: `newchat`."""
         await self._clear_text(ctx)
