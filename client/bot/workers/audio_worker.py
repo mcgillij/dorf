@@ -35,6 +35,35 @@ from bot.constants import (
 
 logger = logging.getLogger(__name__)
 
+
+async def _record_voice_audio_event(
+    name,
+    *,
+    outcome,
+    started=None,
+    guild_id=None,
+    channel_id=None,
+    error_type=None,
+):
+    try:
+        from bot import metrics as metrics_store
+
+        await metrics_store.record_event_async(
+            "voice",
+            name,
+            outcome=outcome,
+            duration_ms=(
+                (perf_counter() - started) * 1000 if started is not None else None
+            ),
+            guild_id=guild_id,
+            channel_id=channel_id,
+            source="voice",
+            error_type=error_type,
+        )
+    except Exception:
+        logger.debug("audio_worker.metric_failed name=%s", name)
+
+
 # Kokoro + audio conversion get a dedicated executor so they can't starve
 # (or be starved by) redis ops and capture flushes on the default pool.
 _TTS_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tts")
@@ -175,12 +204,16 @@ async def audio_task(queue_name, playback_queue_name, tts_voice, bot_instance):
 async def _process_audio_job(
     queue, raw, bot_instance, tts_voice, output_dir, queue_name, playback_queue_name
 ):
+    started = perf_counter()
     try:
         job = TTSJob.decode(
             raw, room=bot_instance.voice_session.room, persona=bot_instance.persona
         )
     except (ValueError, KeyError, TypeError):
         await queue.dead_letter(raw, "invalid_job")
+        await _record_voice_audio_event(
+            "tts", outcome="failure", started=started, error_type="InvalidJob"
+        )
         return
 
     # Keep a complete artifact available if Redis loses a reply to the handoff.
@@ -205,6 +238,14 @@ async def _process_audio_job(
             metadata["error_type"],
         )
         _remove_opus(opus_path)
+        await _record_voice_audio_event(
+            "tts",
+            outcome="failure",
+            started=started,
+            guild_id=job.speech.room.guild_id,
+            channel_id=job.speech.room.channel_id,
+            error_type=metadata["error_type"],
+        )
         await publish_tts_error(
             queue.redis,
             provider=TTS_PROVIDER,
@@ -227,10 +268,24 @@ async def _process_audio_job(
 
     if not ready:
         _remove_opus(opus_path)
+        await _record_voice_audio_event(
+            "tts",
+            outcome="cancelled",
+            started=started,
+            guild_id=job.speech.room.guild_id,
+            channel_id=job.speech.room.channel_id,
+        )
         await queue.settle(raw)
         return
     playback = PlaybackJob(job.unique_id, opus_path, job.speech, job.line_number)
     await queue.settle(raw, playback_queue_name, playback.encode(), marker=marker)
+    await _record_voice_audio_event(
+        "tts",
+        outcome="success",
+        started=started,
+        guild_id=job.speech.room.guild_id,
+        channel_id=job.speech.room.channel_id,
+    )
     logger.info(
         "audio_worker.enqueued_playback trace_id=%s unique_id=%s line_number=%s",
         job.speech.trace_id,

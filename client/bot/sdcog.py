@@ -1,31 +1,28 @@
-import random
-from contextlib import closing
-import uuid
+import asyncio
 import json
-import os
-import time
 import logging
+import os
+import random
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from contextlib import closing
 from io import BytesIO
 from pathlib import Path
-import tempfile
-from typing import List, Dict
+from typing import Dict, List
 
-import asyncio
 import aiohttp
 import discord
-from discord.ext import commands
 import websockets
-
-# import websocket
-import urllib.request
-import urllib.parse
-
+from discord.ext import commands
 from PIL import Image
 
-from bot.constants import (
-    SPACK_DIR,
-)
+from bot import image_jobs
 from bot.config import AvatarState
+from bot.constants import SPACK_DIR
+from bot.redis_client import redis_client
 from bot.statemanager import avatar_activity
 from bot.utilities import get_random_image_path
 
@@ -48,18 +45,128 @@ CHARACTER_PROMPTS = {
 logger = logging.getLogger(__name__)
 
 
+class ImageJobCancelled(RuntimeError):
+    """Raised when a queued image job was cancelled before delivery."""
+
+
+class RetryImageView(discord.ui.View):
+    """Retry button attached to generated results; restricted to the requester."""
+
+    def __init__(self, invoker_id, callback, *, timeout: float = 900):
+        super().__init__(timeout=timeout)
+        self.invoker_id = invoker_id
+        self._callback = callback
+        self._busy = False
+        self.message = None
+
+    async def interaction_check(self, interaction):
+        if self.invoker_id is None:
+            return True
+        user_id = getattr(getattr(interaction, "user", None), "id", None)
+        if user_id is not None and user_id != self.invoker_id:
+            response = getattr(interaction, "response", None)
+            send_message = getattr(response, "send_message", None)
+            if callable(send_message):
+                await send_message(
+                    "Only the person who requested this image can retry it.",
+                    ephemeral=True,
+                )
+            return False
+        return True
+
+    @discord.ui.button(label="Retry", emoji="🔄", style=discord.ButtonStyle.secondary)
+    async def retry_button(self, interaction, button):
+        if self._busy:
+            return
+        self._busy = True
+        try:
+            response = getattr(interaction, "response", None)
+            defer = getattr(response, "defer", None)
+            if callable(defer):
+                try:
+                    await defer()
+                except Exception:
+                    pass
+            await self._callback(interaction)
+        except Exception as exc:
+            logger.error("image.retry_failed error=%s", type(exc).__name__)
+            response = getattr(interaction, "response", None)
+            send_message = getattr(response, "send_message", None)
+            if callable(send_message):
+                try:
+                    await send_message(
+                        "Could not retry that image request. Please try again.",
+                        ephemeral=True,
+                    )
+                except Exception:
+                    pass
+        finally:
+            self._busy = False
+
+    async def on_timeout(self):
+        for child in self.children:
+            child.disabled = True
+        if self.message is not None:
+            edit = getattr(self.message, "edit", None)
+            if callable(edit):
+                try:
+                    await edit(view=self)
+                except Exception:
+                    pass
+        self.stop()
+
+
+async def _record_image_metric(
+    task_type,
+    *,
+    outcome,
+    duration_ms,
+    user_id=None,
+    guild_id=None,
+    channel_id=None,
+    error_type=None,
+):
+    try:
+        from bot import metrics as metrics_store
+
+        await metrics_store.record_event_async(
+            "image",
+            task_type if isinstance(task_type, str) and task_type else "job",
+            outcome=outcome,
+            duration_ms=duration_ms,
+            user_id=user_id,
+            guild_id=guild_id,
+            channel_id=channel_id,
+            source="discord",
+            error_type=error_type,
+        )
+    except Exception as exc:
+        logger.debug("image.metric_failed error=%s", type(exc).__name__)
+
+
 def _verify_image(data):
     with Image.open(BytesIO(data)) as image:
         image.verify()
 
 
-async def _upload_images(send, images):
+async def _upload_images(send, images, *, view=None):
     if not any(images.values()):
         raise RuntimeError("ComfyUI returned no output images")
-    for batch in images.values():
-        for data in batch:
-            with closing(discord.File(BytesIO(data), filename="output.png")) as file:
-                await send(file=file)
+    batches = [
+        [(node_id, index, data) for index, data in enumerate(batch)]
+        for node_id, batch in images.items()
+        if batch
+    ]
+    flat = [item for batch in batches for item in batch]
+    total = len(flat)
+    sent = 0
+    for node_id, index, data in flat:
+        sent += 1
+        with closing(discord.File(BytesIO(data), filename="output.png")) as file:
+            kwargs = {"file": file}
+            if view is not None and sent == total:
+                kwargs["view"] = view
+            await send(**kwargs)
 
 
 def _read_json(path):
@@ -68,7 +175,7 @@ def _read_json(path):
 
 
 def _missing_image_assets(task_type, data) -> list[str]:
-    if task_type in ("spack", "spork", "dnd"):
+    if task_type in ("spack", "spork", "dnd", "img"):
         files = [TEXT_WORKFLOW, CHECKPOINTS_FILE]
         if task_type == "spack":
             files.append(WAIFU_PROMPTS)
@@ -85,6 +192,95 @@ def _missing_image_assets(task_type, data) -> list[str]:
     return missing
 
 
+def _prefix_for(ctx, message=None) -> str:
+    prefix = getattr(ctx, "prefix", None)
+    if prefix:
+        return str(prefix)
+    bot = getattr(ctx, "bot", None)
+    command_prefix = getattr(bot, "command_prefix", None)
+    if isinstance(command_prefix, str) and command_prefix:
+        return command_prefix
+    content = getattr(message, "content", "") or getattr(
+        getattr(ctx, "message", None), "content", ""
+    )
+    if isinstance(content, str) and content[:1] in ("!", "#"):
+        return content[0]
+    return "!"
+
+
+def _is_moderator(ctx) -> bool:
+    author = getattr(ctx, "author", None)
+    permissions = getattr(author, "guild_permissions", None)
+    if permissions is None:
+        return False
+    return bool(
+        getattr(permissions, "manage_messages", False)
+        or getattr(permissions, "manage_guild", False)
+    )
+
+
+def _ctx_ids(ctx=None, message=None) -> dict:
+    author = getattr(ctx, "author", None) or getattr(message, "author", None)
+    guild = getattr(ctx, "guild", None) if ctx is not None else None
+    if guild is None and message is not None:
+        guild = getattr(message, "guild", None)
+    channel = None
+    if ctx is not None:
+        channel = getattr(ctx, "channel", None)
+    if channel is None and message is not None:
+        channel = getattr(message, "channel", None)
+    message_id = getattr(message, "id", None)
+    if message_id is None and ctx is not None:
+        message_id = getattr(getattr(ctx, "message", None), "id", None)
+    return {
+        "user_id": getattr(author, "id", None),
+        "guild_id": getattr(guild, "id", None) if guild is not None else None,
+        "channel_id": getattr(channel, "id", None) if channel is not None else None,
+        "message_id": message_id,
+    }
+
+
+async def _submit_image_job(
+    cog,
+    ctx,
+    task_type,
+    data,
+    *,
+    prompt=None,
+    options=None,
+    message=None,
+    ids=None,
+) -> dict:
+    """Admit into Redis metadata and the cog's single-consumer in-memory queue."""
+    submitter = getattr(cog, "_submit_job", None)
+    if callable(submitter):
+        return await submitter(
+            ctx,
+            task_type,
+            data,
+            prompt=prompt,
+            options=options,
+            message=message,
+            ids=ids,
+        )
+    # Lightweight test doubles may only expose unified_queue.
+    try:
+        cog.unified_queue.put_nowait((task_type, data))
+        return {"admitted": True, "legacy": True}
+    except asyncio.QueueFull:
+        return {
+            "admitted": False,
+            "reason": "queue_full",
+            "message": "The image queue is full, try again in a bit.",
+        }
+
+
+def _ack_text(result: dict, version: str, prefix: str) -> str:
+    if result.get("legacy"):
+        return version
+    return f"{version}\n{image_jobs.format_admission(result, prefix=prefix)}"
+
+
 class ImageGen(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -96,6 +292,7 @@ class ImageGen(commands.Cog):
         self.photo_emoji = "📷"
         self.goblin_emoji = "👺"
         self.retry_emoji = "🔄"
+        self.job_store = image_jobs.ImageJobStore(redis_client)
         # Bounded queue: cap pending image jobs so ComfyUI can't fall
         # hopelessly behind (use put_nowait + QueueFull at call sites).
         self.unified_queue = asyncio.Queue(maxsize=20)
@@ -114,6 +311,65 @@ class ImageGen(commands.Cog):
             except asyncio.CancelledError:
                 pass
 
+    async def _submit_job(
+        self,
+        ctx,
+        task_type,
+        data,
+        *,
+        prompt=None,
+        options=None,
+        message=None,
+        ids=None,
+    ) -> dict:
+        if message is None and ctx is not None:
+            message = getattr(ctx, "message", None)
+        info = _ctx_ids(ctx, message)
+        if ids:
+            info.update({key: value for key, value in ids.items() if value is not None})
+        store = getattr(self, "job_store", None)
+        if store is None:
+            store = image_jobs.ImageJobStore(redis_client)
+            self.job_store = store
+        try:
+            result = await asyncio.to_thread(
+                store.admit_job,
+                user_id=info.get("user_id"),
+                guild_id=info.get("guild_id"),
+                channel_id=info.get("channel_id"),
+                message_id=info.get("message_id"),
+                task_type=task_type,
+                prompt=prompt,
+                options=options if isinstance(options, image_jobs.ImageOptions) else (
+                    image_jobs.ImageOptions.from_dict(options) if options else None
+                ),
+            )
+        except Exception as exc:
+            logger.error("image.admission_failed error=%s", type(exc).__name__)
+            return {
+                "admitted": False,
+                "reason": "unavailable",
+                "message": "Could not queue the image request right now.",
+            }
+        if not result.get("admitted"):
+            return result
+        data["job_id"] = result["job_id"]
+        if info.get("user_id") is not None:
+            data.setdefault("user_id", info.get("user_id"))
+        try:
+            self.unified_queue.put_nowait((task_type, data))
+        except asyncio.QueueFull:
+            try:
+                await asyncio.to_thread(store.cancel_job, result["job_id"], is_admin=True)
+            except Exception:
+                pass
+            return {
+                "admitted": False,
+                "reason": "queue_full",
+                "message": "The image queue is full, try again in a bit.",
+            }
+        return result
+
     async def process_unified_queue(self):
         logger.info("Processing unified queue...")
         while True:
@@ -127,31 +383,144 @@ class ImageGen(commands.Cog):
                 del job
                 self.unified_queue.task_done()
 
+    async def _check_cancelled(self, job_id):
+        if not job_id:
+            return False
+        store = getattr(self, "job_store", None)
+        if store is None:
+            return False
+        try:
+            return await asyncio.to_thread(store.is_cancel_requested, job_id)
+        except Exception:
+            return False
+
+    def _retry_view(self, source, task_type, data):
+        ids = _ctx_ids(None, source)
+        invoker_id = ids.get("user_id")
+        if invoker_id is None:
+            ctx = getattr(source, "ctx", None)
+            invoker_id = _ctx_ids(ctx).get("user_id")
+        if invoker_id is None:
+            return None
+
+        async def retry(interaction):
+            ctx = data.get("ctx")
+            message = data.get("message") or getattr(ctx, "message", None) or source
+            clean = {key: value for key, value in data.items() if key != "job_id"}
+            clean.pop("user_id", None)
+            retry_options = image_jobs.ImageOptions.from_dict(clean.get("options"))
+            prompt = clean.get("prompt")
+            result = await self._submit_job(
+                ctx,
+                task_type,
+                clean,
+                prompt=prompt,
+                options=retry_options if clean.get("options") else None,
+                message=message,
+            )
+            target = ctx.send if ctx is not None else message.channel.send
+            if result.get("admitted"):
+                await target(
+                    _ack_text(
+                        result,
+                        "Your request has been added to the queue. Please wait...",
+                        _prefix_for(ctx, message),
+                    )
+                )
+            else:
+                await target(str(result.get("message") or "Could not retry image request."))
+
+        return RetryImageView(invoker_id, retry)
+
     async def _process_job(self, task_type, data):
         started = time.monotonic()
         ctx = data.get("ctx")
         message = data.get("message") or getattr(ctx, "message", None)
         request_id = getattr(message, "id", None)
-        logger.info("image.dequeued task=%s request_id=%s", task_type, request_id)
+        job_id = data.get("job_id")
+        store = getattr(self, "job_store", None)
+        ids = _ctx_ids(ctx, message)
+        if data.get("user_id") is not None:
+            ids["user_id"] = data.get("user_id")
+        logger.info("image.dequeued task=%s request_id=%s job_id=%s", task_type, request_id, job_id)
+
+        outcome = "failure"
+        error_type = None
         try:
+            if job_id and store is not None:
+                job = await asyncio.to_thread(store.start_job, job_id)
+                if job is None:
+                    logger.info("image.job_missing job_id=%s", job_id)
+                    outcome = "cancelled"
+                    return
+                if job.get("status") == "cancelled":
+                    outcome = "cancelled"
+                    return
+                if job.get("cancel_requested"):
+                    await asyncio.to_thread(store.finalize_cancelled, job_id)
+                    logger.info("image.cancelled request_id=%s job_id=%s", request_id, job_id)
+                    outcome = "cancelled"
+                    return
+
             missing = _missing_image_assets(task_type, data)
             if missing:
                 names = ", ".join(missing)
                 logger.info("image.assets_missing request_id=%s missing=%s", request_id, names)
+                if job_id and store is not None:
+                    await asyncio.to_thread(store.fail_job, job_id, "missing_assets")
                 if task_type == "spack" and Path(SPACK_DIR).is_dir():
                     await self.spack_old(ctx)
+                    outcome = "success"
                 else:
                     send = ctx.send if ctx is not None else message.channel.send
                     await send(f"Image generation needs {names}. Ask the bot operator to set up ComfyUI.")
                 return
 
+            view = self._retry_view(message or ctx, task_type, data)
+            if await self._check_cancelled(job_id):
+                raise ImageJobCancelled("cancelled")
+
+            generation_ok = True
             async with avatar_activity(self.bot, AvatarState.DRAWING):
                 if task_type == "spack":
-                    await self.process_image_request(ctx)
+                    if job_id or view is not None:
+                        result = await self.process_image_request(
+                            ctx, job_id=job_id, view=view
+                        )
+                    else:
+                        result = await self.process_image_request(ctx)
+                    if result is False:
+                        generation_ok = False
                 elif task_type == "spork":
-                    await self.process_image_request(ctx, data["prompt"])
+                    if job_id or view is not None:
+                        result = await self.process_image_request(
+                            ctx, data["prompt"], job_id=job_id, view=view, task_type="spork"
+                        )
+                    else:
+                        result = await self.process_image_request(ctx, data["prompt"])
+                    if result is False:
+                        generation_ok = False
+                elif task_type == "img":
+                    options = image_jobs.ImageOptions.from_dict(data.get("options"))
+                    result = await self.process_image_request(
+                        ctx,
+                        data.get("prompt") or data.get("user_prompt"),
+                        options=options,
+                        job_id=job_id,
+                        view=view,
+                        task_type="img",
+                    )
+                    if result is False:
+                        generation_ok = False
                 elif task_type == "dnd":
-                    await self.process_dnd_image_request(ctx, data["character"])
+                    if job_id or view is not None:
+                        result = await self.process_dnd_image_request(
+                            ctx, data["character"], job_id=job_id, view=view
+                        )
+                    else:
+                        result = await self.process_dnd_image_request(ctx, data["character"])
+                    if result is False:
+                        generation_ok = False
                 elif task_type in ("draw", "photo"):
                     # Read only jobs that passed queue admission and asset checks.
                     try:
@@ -160,29 +529,92 @@ class ImageGen(commands.Cog):
                         logger.error(
                             "image.download_failed request_id=%s error=%s", request_id, type(e).__name__
                         )
+                        error_type = type(e).__name__
+                        if job_id and store is not None:
+                            await asyncio.to_thread(store.fail_job, job_id, error_type)
                         await ctx.send("Failed to download your image.")
                         return
                     logger.info("image.downloaded request_id=%s bytes=%d", request_id, len(image_data))
                     image = await asyncio.to_thread(process_image_data, image_data)
                     file_path, file_name = await asyncio.to_thread(save_image_to_input_dir, image)
                     try:
-                        await self.generate_and_send_images(
-                            file_name, message, user_prompt=data["prompt"], photo=task_type == "photo"
+                        if await self._check_cancelled(job_id):
+                            raise ImageJobCancelled("cancelled")
+                        kwargs = {}
+                        if job_id:
+                            kwargs["job_id"] = job_id
+                        if view is not None:
+                            kwargs["view"] = view
+                        result = await self.generate_and_send_images(
+                            file_name,
+                            message,
+                            user_prompt=data["prompt"],
+                            photo=task_type == "photo",
+                            **kwargs,
                         )
+                        if result is False:
+                            generation_ok = False
                     finally:
                         cleanup_temp_input(file_path)
                 elif task_type in ("reaction", "goblin"):
-                    await self.process_reaction(
-                        data["attachment_url"], message, data["photo"], goblin=task_type == "goblin"
+                    kwargs = {}
+                    if job_id:
+                        kwargs["job_id"] = job_id
+                    if view is not None:
+                        kwargs["view"] = view
+                    result = await self.process_reaction(
+                        data["attachment_url"],
+                        message,
+                        data["photo"],
+                        goblin=task_type == "goblin",
+                        **kwargs,
                     )
+                    if result is False:
+                        generation_ok = False
+            if generation_ok and await self._check_cancelled(job_id):
+                raise ImageJobCancelled("cancelled")
+            if not generation_ok:
+                error_type = "generation_failed"
+                if job_id and store is not None:
+                    await asyncio.to_thread(store.fail_job, job_id, error_type)
+                outcome = "failure"
+            else:
+                if job_id and store is not None:
+                    completed = await asyncio.to_thread(
+                        store.complete_job, job_id, output_count=1
+                    )
+                    if completed and completed.get("status") == "cancelled":
+                        outcome = "cancelled"
+                    else:
+                        outcome = "success"
+                else:
+                    outcome = "success"
+        except ImageJobCancelled:
+            logger.info("image.cancelled request_id=%s job_id=%s", request_id, job_id)
+            if job_id and store is not None:
+                await asyncio.to_thread(store.finalize_cancelled, job_id)
+            outcome = "cancelled"
         except Exception as exc:
             logger.error("image.job_failed request_id=%s error=%s", request_id, type(exc).__name__)
+            error_type = type(exc).__name__
+            if job_id and store is not None:
+                await asyncio.to_thread(store.fail_job, job_id, error_type or "generation_failed")
             send = ctx.send if ctx is not None else message.channel.send
             await send("Image processing failed. Please try again.")
         finally:
+            duration_ms = (time.monotonic() - started) * 1000
             logger.info(
                 "image.finished request_id=%s duration_ms=%.0f",
-                request_id, (time.monotonic() - started) * 1000,
+                request_id, duration_ms,
+            )
+            await _record_image_metric(
+                task_type,
+                outcome=outcome,
+                duration_ms=duration_ms,
+                user_id=ids.get("user_id"),
+                guild_id=ids.get("guild_id"),
+                channel_id=ids.get("channel_id"),
+                error_type=error_type,
             )
 
     @commands.Cog.listener()
@@ -206,6 +638,7 @@ class ImageGen(commands.Cog):
                 message.content.startswith("!photo")
                 or message.content.startswith("!draw")
                 or message.content.startswith("!spork")
+                or message.content.startswith("!img")
             ):
                 logger.info("image.retry request_id=%s", message.id)
                 # Extract the command and parameters
@@ -220,6 +653,8 @@ class ImageGen(commands.Cog):
                     await self.generate_draw_image(ctx, prompt=parameter)
                 elif command == "!spork":
                     await self.generate_image_request(ctx, parameter=parameter)
+                elif command == "!img":
+                    await self.generate_img_image(ctx, args=parameter)
             return
 
         if str(reaction.emoji) in [
@@ -231,39 +666,37 @@ class ImageGen(commands.Cog):
             if message.attachments:
                 attachment_url = message.attachments[0].url
                 if reaction.emoji == str(self.goblin_emoji):
-                    try:
-                        self.unified_queue.put_nowait(
-                            (
-                                "goblin",
-                                {
-                                    "attachment_url": attachment_url,
-                                    "message": message,
-                                    "photo": photo,
-                                },
-                            )
-                        )
-                        logger.info("Goblin request gone through")
-                    except asyncio.QueueFull:
-                        logger.warning("Image queue is full; dropping goblin request")
-                        await message.channel.send(
-                            "The image queue is full, try again in a bit."
-                        )
+                    task_type = "goblin"
+                    log_ok = "Goblin request gone through"
+                    log_full = "Image queue is full; dropping goblin request"
                 else:
-                    try:
-                        self.unified_queue.put_nowait(
-                            (
-                                "reaction",
-                                {
-                                    "attachment_url": attachment_url,
-                                    "message": message,
-                                    "photo": photo,
-                                },
-                            )
-                        )
-                        logger.info("Reaction added to unified queue.")
-                    except asyncio.QueueFull:
-                        logger.warning("Image queue is full; dropping reaction request")
-                        await message.channel.send(
+                    task_type = "reaction"
+                    log_ok = "Reaction added to unified queue."
+                    log_full = "Image queue is full; dropping reaction request"
+                channel = getattr(message, "channel", None)
+                result = await _submit_image_job(
+                    self,
+                    None,
+                    task_type,
+                    {
+                        "attachment_url": attachment_url,
+                        "message": message,
+                        "photo": photo,
+                        "user_id": getattr(user, "id", None),
+                    },
+                    ids={
+                        "user_id": getattr(user, "id", None),
+                        "guild_id": getattr(getattr(message, "guild", None), "id", None),
+                        "channel_id": getattr(channel, "id", None),
+                        "message_id": getattr(message, "id", None),
+                    },
+                )
+                if result.get("admitted"):
+                    logger.info("%s", log_ok)
+                else:
+                    logger.warning("%s", log_full)
+                    if channel is not None:
+                        await channel.send(
                             "The image queue is full, try again in a bit."
                         )
 
@@ -273,37 +706,57 @@ class ImageGen(commands.Cog):
         message: discord.Message,
         photo: bool,
         goblin: bool = False,
+        *,
+        job_id=None,
+        view=None,
     ):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
             async with session.get(attachment_url) as response:
                 if response.status != 200:
                     await message.channel.send("Failed to download the attached image.")
-                    return
+                    return False
                 image_data = await response.read()
         logger.info("image.downloaded request_id=%s bytes=%d", message.id, len(image_data))
 
         image = await asyncio.to_thread(process_image_data, image_data)
         file_path, file_name = await asyncio.to_thread(save_image_to_input_dir, image)
         try:
+            if await self._check_cancelled(job_id):
+                raise ImageJobCancelled("cancelled")
             user_prompt = "Make the people in the images look like Orcs, green skin orc teeth, angry scowl" if goblin else None
-            await self.generate_and_send_images(file_name, message, user_prompt=user_prompt, photo=photo or goblin)
+            kwargs = {}
+            if job_id:
+                kwargs["job_id"] = job_id
+            if view is not None:
+                kwargs["view"] = view
+            return await self.generate_and_send_images(
+                file_name, message, user_prompt=user_prompt, photo=photo or goblin, **kwargs
+            )
         finally:
             cleanup_temp_input(file_path)
 
     async def generate_and_send_images(
-        self, file_name, message, user_prompt=None, photo=False
+        self, file_name, message, user_prompt=None, photo=False, *, job_id=None, view=None
     ):
         try:
             prompt = await asyncio.to_thread(_read_json, ATTACHMENT_WORKFLOW)
             self.update_prompt(prompt, file_name, user_prompt, photo)
 
+            if await self._check_cancelled(job_id):
+                raise ImageJobCancelled("cancelled")
             images = await self.get_images(prompt)
-            await _upload_images(message.channel.send, images)
+            if await self._check_cancelled(job_id):
+                raise ImageJobCancelled("cancelled")
+            await _upload_images(message.channel.send, images, view=view)
             await message.channel.send("Done processing ...")
+            return True
+        except ImageJobCancelled:
+            raise
         except Exception as e:
             logger.error("image.generation_failed error=%s", type(e).__name__)
 
             await message.channel.send("Image generation or upload failed. Please try again.")
+            return False
 
     def update_prompt(self, prompt, file_name, user_prompt, photo):
         prompt["2"]["inputs"]["image"] = file_name
@@ -426,45 +879,195 @@ class ImageGen(commands.Cog):
     async def generate_image_request(self, ctx, *, parameter: str = ""):
         """Generates Image based on, !spack, !dnd <character>:str, !spork <prompt>:str"""
         invoked_alias = ctx.invoked_with  # Get the alias or command name used
+        prefix = _prefix_for(ctx)
         if invoked_alias == "dnd":
             if parameter.lower() not in CHARACTER_PROMPTS:
                 await ctx.send(f"Character must be one of {', '.join(CHARACTER_PROMPTS)}.")
                 return
-            try:
-                self.unified_queue.put_nowait(
-                    ("dnd", {"ctx": ctx, "character": parameter})
-                )
-            except asyncio.QueueFull:
-                logger.warning("Image queue is full; rejecting request")
-                await ctx.send("The image queue is full, try again in a bit.")
+            result = await _submit_image_job(
+                self, ctx, "dnd", {"ctx": ctx, "character": parameter}
+            )
+            if not result.get("admitted"):
+                await ctx.send(str(result.get("message") or "Could not queue image request."))
                 return
-            await ctx.send("Your request has been added to the queue. Please wait...")
+            await ctx.send(
+                _ack_text(
+                    result,
+                    "Your request has been added to the queue. Please wait...",
+                    prefix,
+                )
+            )
         elif invoked_alias == "spork":
-            if ctx.guild is not None:
-                await ctx.send("This command can only be used in DMs.")
+            location_error = image_jobs.image_location_error(
+                in_guild=getattr(ctx, "guild", None) is not None
+            )
+            if location_error:
+                await ctx.send(location_error)
                 return
             if parameter == "":
                 await ctx.send("You must provide a prompt for the spork command.")
                 return
-            try:
-                self.unified_queue.put_nowait(
-                    ("spork", {"ctx": ctx, "prompt": parameter})
+            result = await _submit_image_job(
+                self, ctx, "spork", {"ctx": ctx, "prompt": parameter}, prompt=parameter
+            )
+            if not result.get("admitted"):
+                await ctx.send(str(result.get("message") or "Could not queue image request."))
+                return
+            await ctx.send(
+                _ack_text(
+                    result,
+                    "Your request has been added to the queue. Please wait...",
+                    prefix,
                 )
-            except asyncio.QueueFull:
-                logger.warning("Image queue is full; rejecting request")
-                await ctx.send("The image queue is full, try again in a bit.")
-                return
-            await ctx.send("Your request has been added to the queue. Please wait...")
+            )
         else:  # Default to spack
-            try:
-                self.unified_queue.put_nowait(("spack", {"ctx": ctx}))
-            except asyncio.QueueFull:
-                logger.warning("Image queue is full; rejecting request")
-                await ctx.send("The image queue is full, try again in a bit.")
+            result = await _submit_image_job(
+                self, ctx, "spack", {"ctx": ctx}, prompt=None
+            )
+            if not result.get("admitted"):
+                await ctx.send(str(result.get("message") or "Could not queue image request."))
                 return
-            await ctx.send("Your request has been added to the queue. Please wait...")
+            await ctx.send(
+                _ack_text(
+                    result,
+                    "Your request has been added to the queue. Please wait...",
+                    prefix,
+                )
+            )
 
-    async def process_dnd_image_request(self, ctx, character):
+    @commands.command(name="img")
+    @commands.cooldown(2, 60.0, commands.BucketType.user)
+    async def generate_img_image(self, ctx, *, args: str = ""):
+        """Generate an image with options. Usage: !img <prompt> [--seed N] [--size WxH] [--negative "text"], !img status [id], !img history, !img cancel <id>"""
+        raw = (args or "").strip()
+        first, _, rest = raw.partition(" ")
+        subcommand = first.lower()
+        if subcommand == "cancel":
+            await self._img_cancel(ctx, rest.strip())
+            return
+        if subcommand == "status":
+            await self._img_status(ctx, rest.strip())
+            return
+        if subcommand == "history":
+            await self._img_history(ctx)
+            return
+        if not raw:
+            await ctx.send(
+                "Usage: `!img <prompt>` with optional `--seed N`, `--size WxH`, "
+                "`--negative \"text\"`; also `!img status [id]`, `!img history`, "
+                "`!img cancel <id>`."
+            )
+            return
+        location_error = image_jobs.image_location_error(
+            in_guild=getattr(ctx, "guild", None) is not None
+        )
+        if location_error:
+            await ctx.send(location_error)
+            return
+        try:
+            prompt, options = image_jobs.parse_image_command(raw)
+        except ValueError as exc:
+            await ctx.send(str(exc))
+            return
+        result = await _submit_image_job(
+            self,
+            ctx,
+            "img",
+            {"ctx": ctx, "prompt": prompt, "options": options.as_dict()},
+            prompt=prompt,
+            options=options,
+        )
+        if not result.get("admitted"):
+            await ctx.send(str(result.get("message") or "Could not queue image request."))
+            return
+        await ctx.send(
+            _ack_text(
+                result,
+                "Your request has been added to the queue. Please wait...",
+                _prefix_for(ctx),
+            )
+        )
+
+    async def _img_cancel(self, ctx, job_id):
+        if not job_id:
+            await ctx.send("Usage: `!img cancel <job_id>`")
+            return
+        store = getattr(self, "job_store", None)
+        if store is None:
+            store = image_jobs.ImageJobStore(redis_client)
+            self.job_store = store
+        try:
+            result = await asyncio.to_thread(
+                store.cancel_job,
+                job_id,
+                user_id=getattr(getattr(ctx, "author", None), "id", None),
+                is_admin=_is_moderator(ctx),
+            )
+        except Exception as exc:
+            logger.error("image.cancel_failed error=%s", type(exc).__name__)
+            await ctx.send("Could not cancel that image job right now.")
+            return
+        status = result.get("status")
+        if status == "cancelled":
+            await ctx.send(f"Cancelled image job `{job_id}`.")
+        elif status == "cancelling":
+            await ctx.send(f"Cancellation requested for image job `{job_id}`.")
+        elif status == "already_cancelled":
+            await ctx.send(f"Image job `{job_id}` was already cancelled.")
+        elif status == "finished":
+            await ctx.send(f"Image job `{job_id}` already finished and cannot be cancelled.")
+        elif status == "forbidden":
+            await ctx.send("You can only cancel your own image jobs.")
+        else:
+            await ctx.send("Unknown or expired image job.")
+
+    async def _img_status(self, ctx, job_id):
+        store = getattr(self, "job_store", None)
+        if store is None:
+            store = image_jobs.ImageJobStore(redis_client)
+            self.job_store = store
+        author_id = getattr(getattr(ctx, "author", None), "id", None)
+        if not job_id:
+            history = await asyncio.to_thread(store.get_history, author_id, limit=1)
+            if not history:
+                await ctx.send("Usage: `!img status <job_id>` (no recent image jobs).")
+                return
+            job_id = history[0].get("job_id")
+        try:
+            status = await asyncio.to_thread(store.job_status, job_id)
+        except Exception as exc:
+            logger.error("image.status_failed error=%s", type(exc).__name__)
+            await ctx.send("Could not load that image job right now.")
+            return
+        if not status:
+            await ctx.send("Unknown or expired image job.")
+            return
+        owner = status.get("user_id")
+        if (
+            author_id is not None
+            and owner is not None
+            and int(owner) != int(author_id)
+            and not _is_moderator(ctx)
+        ):
+            await ctx.send("You can only inspect your own image jobs.")
+            return
+        await ctx.send(image_jobs.format_status(status, prefix=_prefix_for(ctx)))
+
+    async def _img_history(self, ctx):
+        store = getattr(self, "job_store", None)
+        if store is None:
+            store = image_jobs.ImageJobStore(redis_client)
+            self.job_store = store
+        author_id = getattr(getattr(ctx, "author", None), "id", None)
+        try:
+            entries = await asyncio.to_thread(store.get_history, author_id, limit=10)
+        except Exception as exc:
+            logger.error("image.history_failed error=%s", type(exc).__name__)
+            await ctx.send("Could not load image history right now.")
+            return
+        await ctx.send(image_jobs.format_history(entries))
+
+    async def process_dnd_image_request(self, ctx, character, *, job_id=None, view=None):
         async with ctx.typing():
             character_prompt = CHARACTER_PROMPTS[character.lower()]
             try:
@@ -491,19 +1094,30 @@ class ImageGen(commands.Cog):
                     QUALITY_PROMPT_SUFFIX
                 )
 
+                if await self._check_cancelled(job_id):
+                    raise ImageJobCancelled("cancelled")
                 images = await self.get_images(prompt)
-                await _upload_images(ctx.send, images)
+                if await self._check_cancelled(job_id):
+                    raise ImageJobCancelled("cancelled")
+                await _upload_images(ctx.send, images, view=view)
+                return True
+            except ImageJobCancelled:
+                raise
             except Exception as e:
                 logger.error("image.generation_failed error=%s", type(e).__name__)
 
                 await ctx.send("Image generation or upload failed. Please try again.")
+                return False
 
     @commands.command(name="photo", aliases=["ph"])
     @commands.cooldown(2, 60.0, commands.BucketType.user)
     async def generate_photo_image(self, ctx, *, prompt: str):
         """Uses an attached image to generate a photo based on a user-provided prompt. format: !photo <prompt>:str (attached image)"""
-        if ctx.guild is not None:
-            await ctx.send("This command can only be used in DMs.")
+        location_error = image_jobs.image_location_error(
+            in_guild=getattr(ctx, "guild", None) is not None
+        )
+        if location_error:
+            await ctx.send(location_error)
             return
         if not ctx.message.attachments or not ctx.message:
             await ctx.send("Please attach an image to your message, and prompt")
@@ -515,13 +1129,23 @@ class ImageGen(commands.Cog):
             return
 
         try:
-            self.unified_queue.put_nowait(
-                ("photo", {"ctx": ctx, "attachment": attachment, "prompt": prompt})
+            result = await _submit_image_job(
+                self,
+                ctx,
+                "photo",
+                {"ctx": ctx, "attachment": attachment, "prompt": prompt},
+                prompt=prompt,
             )
-            await ctx.send("Your request has been added to the queue. Please wait...")
-        except asyncio.QueueFull:
-            logger.warning("Image queue is full; rejecting request")
-            await ctx.send("The image queue is full, try again in a bit.")
+            if not result.get("admitted"):
+                await ctx.send(str(result.get("message") or "The image queue is full, try again in a bit."))
+                return
+            await ctx.send(
+                _ack_text(
+                    result,
+                    "Your request has been added to the queue. Please wait...",
+                    _prefix_for(ctx),
+                )
+            )
         except Exception as e:
             logger.error("image.enqueue_failed error=%s", type(e).__name__)
             await ctx.send("Failed to add your request to the queue.")
@@ -530,8 +1154,11 @@ class ImageGen(commands.Cog):
     @commands.cooldown(2, 60.0, commands.BucketType.user)
     async def generate_draw_image(self, ctx, *, prompt: str):
         """Uses an attached image to generate a drawing based on a user-provided prompt. format: !draw <prompt>:str (attached image)"""
-        if ctx.guild is not None:
-            await ctx.send("This command can only be used in DMs.")
+        location_error = image_jobs.image_location_error(
+            in_guild=getattr(ctx, "guild", None) is not None
+        )
+        if location_error:
+            await ctx.send(location_error)
             return
         if not ctx.message.attachments or not ctx.message:
             await ctx.send("Please attach an image to your message, and prompt")
@@ -543,25 +1170,50 @@ class ImageGen(commands.Cog):
             return
 
         try:
-            self.unified_queue.put_nowait(
-                ("draw", {"ctx": ctx, "attachment": attachment, "prompt": prompt})
+            result = await _submit_image_job(
+                self,
+                ctx,
+                "draw",
+                {"ctx": ctx, "attachment": attachment, "prompt": prompt},
+                prompt=prompt,
             )
-            await ctx.send("Your request has been added to the queue. Please wait...")
-        except asyncio.QueueFull:
-            logger.warning("Image queue is full; rejecting request")
-            await ctx.send("The image queue is full, try again in a bit.")
+            if not result.get("admitted"):
+                await ctx.send(str(result.get("message") or "The image queue is full, try again in a bit."))
+                return
+            await ctx.send(
+                _ack_text(
+                    result,
+                    "Your request has been added to the queue. Please wait...",
+                    _prefix_for(ctx),
+                )
+            )
         except Exception as e:
             logger.error("image.enqueue_failed error=%s", type(e).__name__)
             await ctx.send("Failed to add your request to the queue.")
 
-    async def process_image_request(self, ctx, user_prompt=None):
+    async def process_image_request(
+        self,
+        ctx,
+        user_prompt=None,
+        *,
+        options=None,
+        job_id=None,
+        view=None,
+        task_type="spack",
+    ):
+        if isinstance(options, dict):
+            options = image_jobs.ImageOptions.from_dict(options)
         async with ctx.typing():  # have derf look like he's typing
             try:
                 prompt = await asyncio.to_thread(_read_json, TEXT_WORKFLOW)
                 checkpoint = await asyncio.to_thread(get_random_checkpoints)
                 ckpt_name, ckpt_data = next(iter(checkpoint.items()))
                 prompt["4"]["inputs"]["ckpt_name"] = ckpt_name
-                prompt["3"]["inputs"]["seed"] = generate_random_seed()
+                prompt["3"]["inputs"]["seed"] = (
+                    options.seed
+                    if options is not None and options.seed is not None
+                    else generate_random_seed()
+                )
                 prompt["3"]["inputs"]["steps"] = get_random_steps(
                     min(ckpt_data["steps"]), max(ckpt_data["steps"])
                 )
@@ -580,12 +1232,27 @@ class ImageGen(commands.Cog):
                     prompt["6"]["inputs"]["text"] = random_prompt + ",".join(
                         QUALITY_PROMPT_SUFFIX
                     )
+                if options is not None:
+                    if options.size and "5" in prompt:
+                        prompt["5"].setdefault("inputs", {}).update(
+                            {"width": options.width, "height": options.height}
+                        )
+                    if options.negative is not None and "7" in prompt:
+                        prompt["7"].setdefault("inputs", {})["text"] = options.negative
 
+                if await self._check_cancelled(job_id):
+                    raise ImageJobCancelled("cancelled")
                 images = await self.get_images(prompt)
-                await _upload_images(ctx.send, images)
+                if await self._check_cancelled(job_id):
+                    raise ImageJobCancelled("cancelled")
+                await _upload_images(ctx.send, images, view=view)
+                return True
+            except ImageJobCancelled:
+                raise
             except Exception as e:
                 logger.error("image.generation_failed error=%s", type(e).__name__)
                 await self.spack_old(ctx)
+                return False
 
     async def spack_old(self, ctx):
         """Sends a random image from the images directory."""
@@ -660,17 +1327,6 @@ def get_random_cfg(min: float = 5.0, max: float = 7.0) -> float:
     return random.uniform(min, max)
 
 
-def load_prompts() -> None:
-    global _cached_prompts
-    with open(WAIFU_PROMPTS, "r") as file:
-        _cached_prompts = json.load(file)
-
-
-def get_character_prompt(prompt_file) -> str:
-    with open(prompt_file, "r") as file:
-        return random.choice(json.load(file))
-
-
 def get_random_checkpoints() -> Dict:
     with open(CHECKPOINTS_FILE, "r") as file:
         return random.choice(json.load(file))
@@ -680,6 +1336,17 @@ def get_random_prompt() -> str:
     if not _cached_prompts:
         load_prompts()
     return random.choice(_cached_prompts)
+
+
+def load_prompts() -> None:
+    global _cached_prompts
+    with open(WAIFU_PROMPTS, "r") as file:
+        _cached_prompts = json.load(file)
+
+
+def get_character_prompt(prompt_file) -> str:
+    with open(prompt_file, "r") as file:
+        return random.choice(json.load(file))
 
 
 async def setup(bot):

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from hashlib import sha256
 
 from bot import preferences, server_config, voice_ops
@@ -44,8 +45,48 @@ def _record_metric(metric: str) -> None:
     voice_ops.increment_metric(metric)
 
 
-async def _retry_or_record(queue, raw, data, attempt, reason):
+async def _record_voice_event(
+    name,
+    *,
+    outcome,
+    started=None,
+    guild_id=None,
+    channel_id=None,
+    user_id=None,
+    error_type=None,
+):
+    try:
+        from bot import metrics as metrics_store
+
+        duration_ms = (
+            (time.perf_counter() - started) * 1000 if started is not None else None
+        )
+        await metrics_store.record_event_async(
+            "voice",
+            name,
+            outcome=outcome,
+            duration_ms=duration_ms,
+            user_id=user_id,
+            channel_id=channel_id,
+            guild_id=guild_id,
+            source="voice",
+            error_type=error_type,
+        )
+    except Exception:
+        logger.debug("voice_pipeline.metric_failed name=%s", name)
+
+
+async def _retry_or_record(queue, raw, data, attempt, reason, started=None):
     _record_metric("responses_failed")
+    await _record_voice_event(
+        "response",
+        outcome="failure",
+        started=started,
+        guild_id=data.get("guild_id"),
+        channel_id=data.get("channel_id"),
+        user_id=data.get("user_id"),
+        error_type=reason,
+    )
     if attempt < MAX_PIPELINE_ATTEMPTS:
         retry = {**data, "attempt": attempt + 1}
         await queue.settle(raw, queue.name, json.dumps(retry))
@@ -61,6 +102,7 @@ async def _retry_or_record(queue, raw, data, attempt, reason):
 
 
 async def _process_response(queue, raw, bot, summarizer_queue_name):
+    started = time.perf_counter()
     session = bot.voice_session
     try:
         data = json.loads(raw)
@@ -77,6 +119,9 @@ async def _process_response(queue, raw, bot, summarizer_queue_name):
         failed = {"raw": raw, "dead_reason": "invalid_job", "stage": "response"}
         await queue.settle(raw, VOICE_RESPONSE_DEAD_QUEUE, json.dumps(failed), limit=200)
         _record_metric("responses_failed")
+        await _record_voice_event(
+            "response", outcome="failure", started=started, error_type="InvalidJob"
+        )
         logger.warning("voice_pipeline.invalid_job queue=%s", queue.name)
         return
 
@@ -125,7 +170,9 @@ async def _process_response(queue, raw, bot, summarizer_queue_name):
 
     channel = bot.get_channel(CHAT_CHANNEL_ID)
     if channel is None or getattr(getattr(channel, "guild", None), "id", None) != room.guild_id:
-        await _retry_or_record(queue, raw, data, attempt, "channel_not_found")
+        await _retry_or_record(
+            queue, raw, data, attempt, "channel_not_found", started=started
+        )
         return
 
     persona = bot.persona
@@ -205,12 +252,27 @@ async def _process_response(queue, raw, bot, summarizer_queue_name):
         raise
     except Exception as error:
         logger.exception("voice_pipeline.failed trace_id=%s queue=%s", trace_id, queue.name)
-        await _retry_or_record(queue, raw, data, attempt, f"pipeline_error:{type(error).__name__}")
+        await _retry_or_record(
+            queue,
+            raw,
+            data,
+            attempt,
+            f"pipeline_error:{type(error).__name__}",
+            started=started,
+        )
     else:
         progress["completed"] = True
         await save_progress()
         await queue.settle(raw)
         _record_metric("responses_dispatched")
+        await _record_voice_event(
+            "response",
+            outcome="success",
+            started=started,
+            guild_id=room.guild_id,
+            channel_id=room.channel_id,
+            user_id=data.get("user_id"),
+        )
 
 
 async def process_response_queue(queue_name, bot_instance, summarizer_queue_name):

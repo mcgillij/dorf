@@ -171,6 +171,34 @@ def _record_metric(metric: str) -> None:
     voice_ops.increment_metric(metric)
 
 
+async def _record_playback_event(
+    name,
+    *,
+    outcome,
+    started=None,
+    guild_id=None,
+    channel_id=None,
+    error_type=None,
+):
+    try:
+        from bot import metrics as metrics_store
+
+        await metrics_store.record_event_async(
+            "voice",
+            name,
+            outcome=outcome,
+            duration_ms=(
+                (time.monotonic() - started) * 1000 if started is not None else None
+            ),
+            guild_id=guild_id,
+            channel_id=channel_id,
+            source="voice",
+            error_type=error_type,
+        )
+    except Exception:
+        logger.debug("playback_worker.metric_failed name=%s", name)
+
+
 async def _play_item(bot_instance, job: PlaybackJob) -> bool:
     """Play a queued item in its recorded voice room."""
     session = bot_instance.voice_session
@@ -374,12 +402,16 @@ async def playback_task(bot_instance, queue_name):
 
 
 async def _process_playback_job(queue, raw, interrupted, bot_instance, *, orderer=None):
+    started = time.monotonic()
     try:
         job = PlaybackJob.decode(
             raw, room=bot_instance.voice_session.room, persona=bot_instance.persona
         )
     except (ValueError, KeyError, TypeError):
         await queue.dead_letter(raw, "invalid_job")
+        await _record_playback_event(
+            "playback", outcome="failure", started=started, error_type="InvalidJob"
+        )
         return
 
     if orderer is not None:
@@ -422,8 +454,23 @@ async def _process_playback_job(queue, raw, interrupted, bot_instance, *, ordere
         _remove_opus_file(job.opus_path)
     if reason is None:
         await queue.settle(raw)
+        await _record_playback_event(
+            "playback",
+            outcome="success" if played else "cancelled",
+            started=started,
+            guild_id=job.speech.room.guild_id,
+            channel_id=job.speech.room.channel_id,
+        )
     else:
         await queue.dead_letter(raw, reason, job)
+        await _record_playback_event(
+            "playback",
+            outcome="failure",
+            started=started,
+            guild_id=job.speech.room.guild_id,
+            channel_id=job.speech.room.channel_id,
+            error_type=reason,
+        )
     if orderer is not None:
         orderer.complete(job)
 

@@ -468,7 +468,7 @@ def test_version_capabilities_endpoints_and_openapi(api, monkeypatch):
     assert caps["api_version"] == "9.9.9"
     assert caps["request_cancel"] is True
     assert caps["unified_stages"] is True
-    assert caps["streaming"] is False
+    assert caps["streaming"] is True
     assert caps["tts_on_demand"] is True
     assert caps["max_prompt_chars"] == 4000
     assert caps["queue_limit"] == 8

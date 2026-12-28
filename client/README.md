@@ -176,6 +176,63 @@ seconds without changing the `pet_tts:<id>` result key. Set
 `TTS_FALLBACK_PROVIDER` to one or more comma-separated provider names to try
 after `TTS_PROVIDER` fails; each fallback is imported only when needed.
 
+## Image generation jobs and permissions
+
+Image generation keeps its single in-memory consumer per bot process while
+Redis stores bounded job metadata, queue order, ETA estimates, per-user quota
+counters, cancellation flags, and recent-output history. Each accepted job gets
+an ID such as `img-3`; the acknowledgement reports its queue position and a
+bounded ETA (based on recent successful job durations, clamped by
+`IMAGE_ETA_MIN_S`/`IMAGE_ETA_MAX_S`, default 45s per job when no history
+exists).
+
+Commands:
+
+- `!img <prompt> [--seed N] [--size WxH] [--negative "text"]` generates an image
+  with validated options (`--size` 64–1536 in multiples of 8, seed
+  0..2^63-1, negative prompt up to 500 characters). Prompts are capped at
+  1,000 characters.
+- `!img status [job_id]`, `!img history`, and `!img cancel <job_id>` inspect or
+  cancel a job from the same user (moderators may cancel/inspect any job).
+  Queued cancellation removes the job immediately; in-progress jobs observe a
+  cancel flag before generation and before delivery.
+- Existing `!draw`, `!photo`, `!spork`, `!spack`, `!generate`, `!dnd`, emoji,
+  and reaction flows keep working. Generated replies carry a Retry button
+  restricted to the requester; the existing `🔄` reaction also retries `!img`.
+- Recent-output history is per user and bounded (`IMAGE_HISTORY_MAX`, default
+  20 entries; `IMAGE_HISTORY_TTL_S`, default 86400 seconds). Job metadata
+  expires after `IMAGE_JOB_TTL_S` (default 3600). The mini image media API
+  endpoint was deferred for a later API batch; Discord delivery remains the
+  media path.
+
+Permissions are env-configurable and safe by default: direct messages are
+allowed (`IMAGE_ALLOW_DM=true`) and guild use is disabled (`IMAGE_ALLOW_GUILD=false`,
+preserving the existing DM-only behavior of `!photo`, `!draw`, `!spork`, and
+the new `!img`). Set `IMAGE_ALLOW_GUILD=true` to enable them in servers, or
+`IMAGE_ALLOW_DM=false` to disable DMs. Legacy `!spack`, `!dnd`, and reaction
+image flows keep their existing behavior.
+
+Per-user quota defaults to **10 jobs per hour and 20 jobs per day** and is
+stored in persistent Redis fixed-window counters, so limits survive bot
+restarts. Override with `IMAGE_QUOTA_PER_HOUR` / `IMAGE_QUOTA_PER_DAY` (`0`
+disables a window). The global queue limit is `IMAGE_QUEUE_MAX` (default 20).
+Quota is charged at admission, including jobs later cancelled.
+
+## Operational metrics and report filters
+
+`metrics.db` records voice, pet, image, and LLM outcomes and durations in the
+migrated `metric_events` table (kind, operation, outcome, duration, user/
+guild/channel IDs, source, and a safe error type). Prompts, answers,
+attachment bytes, and raw error messages are never stored or logged there.
+`!metrics [type=voice|pet|image|llm] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [days=N]`
+shows success/failure counts and average/max durations for the configured
+server (all time unless a date filter is supplied). Existing `!activity_over_time`,
+`!top_users`, `!channel_breakdown`, `!command_usage`, `!command_trends`, and
+`!weekly_summary` accept the same `type=`, `from=`, `to=`, and `days=` filters
+(plus `--type`, `--from`, `--to`, `--days` aliases). Date days are interpreted
+in the requester's saved timezone (UTC when unset), converted to UTC query
+bounds, and capped at 366 days; queries are guild-scoped and row-bounded.
+
 ## Optional ComfyUI assets
 
 See the [environment reference](../docs/environment.md) for every client and
@@ -190,7 +247,7 @@ The default input folder is `~/ComfyUI/input`.
 | Feature | Files relative to `client/` |
 |---|---|
 | `!spack` and `!generate` | `war_waifus.json`, `checkpoints.json`, `waifu_prompts.json` |
-| `!spork` | `war_waifus.json`, `checkpoints.json` |
+| `!spork` and `!img` | `war_waifus.json`, `checkpoints.json` |
 | `!dnd <character>` | `war_waifus.json`, `checkpoints.json`, `dndchars/<character>.json` |
 | `!photo`, `!draw`, image reactions | `input_spack.json` and the shared input folder. Random-prompt reactions also use `waifu_prompts.json`. |
 

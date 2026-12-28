@@ -1100,6 +1100,30 @@ METRICS_MIGRATIONS = (
             ON weekly_metrics (week, type, name)
         """,
     ),
+    Migration(
+        5,
+        "create_metric_events",
+        sql="""
+            CREATE TABLE IF NOT EXISTS metric_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL CHECK(kind IN ('voice', 'pet', 'image', 'llm')),
+                name TEXT NOT NULL,
+                outcome TEXT NOT NULL
+                    CHECK(outcome IN ('success', 'failure', 'cancelled', 'timeout')),
+                duration_ms REAL,
+                user_id INTEGER,
+                channel_id INTEGER,
+                guild_id INTEGER,
+                source TEXT,
+                error_type TEXT,
+                timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS metric_events_scope
+            ON metric_events (guild_id, timestamp, kind, outcome);
+            CREATE INDEX IF NOT EXISTS metric_events_kind_time
+            ON metric_events (kind, timestamp)
+        """,
+    ),
 )
 
 ALL_MIGRATION_SETS = {
