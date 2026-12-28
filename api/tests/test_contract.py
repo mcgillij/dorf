@@ -56,6 +56,8 @@ def test_api_constants_come_from_the_contract():
     )
     assert main.REQUEST_CALLER_KEY_PREFIX == data["key_prefixes"]["request_caller"]
     assert main.CLIENT_RATE_KEY_PREFIX == data["key_prefixes"]["client_rate"]
+    assert main.ATTACHMENT_KEY_PREFIX == data["key_prefixes"]["attachment"]
+    assert main.MEDIA_KEY_PREFIX == data["key_prefixes"]["media"]
     assert main.AVATAR_STATE_KEY == data["keys"]["avatar_state"]
     assert main._SUBMISSION_TTL_S == data["limits"]["submission_ttl_s"]
     assert main._QUEUE_LIMIT == data["limits"]["queue_limit"]
@@ -118,6 +120,35 @@ def test_api_constants_come_from_the_contract():
     assert main._REQUEST_ID.pattern == data["patterns"]["request_id"]
     assert main._IDEMPOTENCY_KEY.pattern == data["patterns"]["idempotency_key"]
     assert main._ID_PATTERN == f"^{data['patterns']['id']}$"
+    assert main._MEDIA_ID_PATTERN == f"^{data['patterns']['media_id']}$"
+    assert main._MEDIA_MAX_BYTES == int(
+        os.getenv("MEDIA_MAX_BYTES", str(data["limits"]["media_max_bytes"]))
+    )
+    assert main._MEDIA_MAX_DIMENSION == int(
+        os.getenv("MEDIA_MAX_DIMENSION", str(data["limits"]["media_max_dimension"]))
+    )
+    assert main._MEDIA_MAX_REQUEST_ATTACHMENTS == int(
+        os.getenv(
+            "MEDIA_MAX_REQUEST_ATTACHMENTS",
+            str(data["limits"]["media_max_request_attachments"]),
+        )
+    )
+    assert main._MEDIA_ATTACHMENT_TTL_S == int(
+        os.getenv(
+            "MEDIA_ATTACHMENT_TTL_S", str(data["limits"]["media_attachment_ttl_s"])
+        )
+    )
+    assert main._MEDIA_ATTACHMENT_MAX_PER_CALLER == int(
+        os.getenv(
+            "MEDIA_ATTACHMENT_MAX_PER_CALLER",
+            str(data["limits"]["media_attachment_max_per_caller"]),
+        )
+    )
+    assert main._MEDIA_OUTPUT_TTL_S == int(
+        os.getenv("MEDIA_OUTPUT_TTL_S", str(data["limits"]["media_output_ttl_s"]))
+    )
+    assert main._MEDIA_MIME_TYPES == tuple(data["media"]["mime_types"])
+    assert data["media"]["vision"] is False
     assert f"'{data['key_prefixes']['pet_stage']}:'" in main._QUEUE_IDEMPOTENT_QUERY
     assert f"'{data['key_prefixes']['pet_result']}:'" in main._QUEUE_IDEMPOTENT_QUERY
     pet_tts_ttl = main._PET_TTS_TTL_S
@@ -160,6 +191,8 @@ def test_request_id_validator_rejects_invalid_values(value):
     shared_contract.is_valid_id,
     shared_contract.is_valid_session_id,
     shared_contract.is_valid_idempotency_key,
+    shared_contract.is_valid_media_id,
+    shared_contract.is_valid_attachment_id,
 ])
 def test_shared_id_validators_match_contract_pattern(validator):
     for value in ("a", "A_b-9", "x" * 128):
@@ -191,6 +224,16 @@ def test_contract_validation_rejects_inconsistent_limits():
     bad = copy.deepcopy(shared_contract.CONTRACT)
     bad["queue_sources"]["desktop"] = "missing_queue"
     with pytest.raises(ValueError, match="queue_sources.desktop"):
+        shared_contract.validate_contract(bad)
+
+    bad = copy.deepcopy(shared_contract.CONTRACT)
+    bad["media"]["mime_types"] = []
+    with pytest.raises(ValueError, match="media.mime_types"):
+        shared_contract.validate_contract(bad)
+
+    bad = copy.deepcopy(shared_contract.CONTRACT)
+    bad["payloads"]["process_query"]["attachments"]["max_count"] = 99
+    with pytest.raises(ValueError, match="media_max_request_attachments"):
         shared_contract.validate_contract(bad)
 
     bad = copy.deepcopy(shared_contract.CONTRACT)

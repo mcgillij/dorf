@@ -328,3 +328,31 @@ def test_source_queue_consumers_publish_results_stages_tts_and_legacy_jobs(monke
                 assert not await db.exists(f"worker_ready:{queue}")
 
     asyncio.run(asyncio.wait_for(scenario(), 15))
+
+
+def test_real_redis_generated_media_key_registration(tmp_path, monkeypatch):
+    from bot import constants, media
+
+    monkeypatch.setenv("API_MEDIA_DIR", str(tmp_path / "api-media"))
+    with SyncRedis(host="127.0.0.1", port=int(PORT), decode_responses=True) as db:
+        monkeypatch.setattr(media, "redis_client", db)
+        payload = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;"
+        descriptor = media.register_media_bytes(
+            payload,
+            mime="image/gif",
+            width=1,
+            height=1,
+            request_id="realmedia1",
+            source="android",
+        )
+        media_id = descriptor["id"]
+        assert descriptor["url"] == f"/api/media/{media_id}"
+        key = f"{constants.MEDIA_KEY_PREFIX}:{media_id}"
+        assert db.get(key) is not None
+        assert 0 < db.ttl(key) <= constants.MEDIA_OUTPUT_TTL_S
+        metadata = __import__("json").loads(db.get(key))
+        assert metadata["request_id"] == "realmedia1"
+        assert "path" not in metadata
+        stored = media.media_dir() / f"{media_id}.gif"
+        assert stored.read_bytes() == payload
+        db.delete(key)

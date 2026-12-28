@@ -62,11 +62,16 @@ def validate_contract(data: Any) -> dict:
         raise ValueError("unsupported contract schema_version")
 
     queues = _require_string_map(data, "queues")
-    _require_string_map(data, "key_prefixes")
+    key_prefixes = _require_string_map(data, "key_prefixes")
     _require_string_map(data, "keys")
     patterns = _require_string_map(data, "patterns")
     limits = _require_int_map(data, "limits")
     queue_limits = _require_int_map(data, "queue_limits")
+    for prefix in ("attachment", "media"):
+        if prefix not in key_prefixes:
+            raise ValueError(f"contract.key_prefixes.{prefix} is required")
+    if "media_id" not in patterns:
+        raise ValueError("contract.patterns.media_id is required")
 
     for name, value in limits.items():
         if value <= 0:
@@ -153,7 +158,27 @@ def validate_contract(data: Any) -> dict:
         raise ValueError("contract process_query.language must reference the language catalog")
     if language_spec.get("default") != default_language:
         raise ValueError("contract process_query.language default mismatch")
+    attachments_spec = process_query.get("attachments")
+    if not isinstance(attachments_spec, dict):
+        raise ValueError("contract.payloads.process_query.attachments must be an object")
+    if attachments_spec.get("max_count") != limits["media_max_request_attachments"]:
+        raise ValueError("contract media_max_request_attachments mismatch")
+    if attachments_spec.get("pattern") != "media_id":
+        raise ValueError("contract process_query.attachments must use the media_id pattern")
+    if attachments_spec.get("unique") is not True:
+        raise ValueError("contract process_query.attachments must be unique")
     queued_task = payloads["queued_task"]
+    task_attachments = queued_task.get("attachments")
+    if not isinstance(task_attachments, dict):
+        raise ValueError("contract.payloads.queued_task.attachments must be an object")
+    if task_attachments.get("max_count") != limits["media_max_request_attachments"]:
+        raise ValueError("contract queued_task attachments limit mismatch")
+    if task_attachments.get("pattern") != "media_id":
+        raise ValueError("contract queued_task.attachments must use the media_id pattern")
+    _require_string_list(
+        task_attachments.get("descriptor_fields"),
+        "payloads.queued_task.attachments.descriptor_fields",
+    )
     if queued_task.get("message_max_chars") != limits["prompt_max_chars"]:
         raise ValueError("contract queued_task message limit mismatch")
     if queued_task.get("deadline_seconds") != limits["response_job_deadline_s"]:
@@ -171,6 +196,36 @@ def validate_contract(data: Any) -> dict:
         pattern_name = payloads[name].get("pattern")
         if pattern_name not in patterns:
             raise ValueError(f"contract.payloads.{name}.pattern is unknown")
+
+    media = data.get("media")
+    if not isinstance(media, dict):
+        raise ValueError("contract.media must be an object")
+    mime_types = _require_string_list(media.get("mime_types"), "media.mime_types")
+    if any(not re.fullmatch(r"image/[a-z0-9.+-]+", item) for item in mime_types):
+        raise ValueError("contract.media.mime_types must be image/* MIME types")
+    kinds = _require_string_list(media.get("kinds"), "media.kinds")
+    if "image" not in kinds:
+        raise ValueError("contract.media.kinds must include image")
+    if not isinstance(media.get("vision"), bool):
+        raise ValueError("contract.media.vision must be a boolean")
+    endpoints = media.get("endpoints")
+    if not isinstance(endpoints, dict):
+        raise ValueError("contract.media.endpoints must be an object")
+    for name in ("upload", "delete", "serve"):
+        endpoint = endpoints.get(name)
+        if not isinstance(endpoint, str) or not endpoint.startswith("/api/"):
+            raise ValueError(f"contract.media.endpoints.{name} must be an /api/ path")
+    required_media_limits = (
+        "media_max_bytes",
+        "media_max_dimension",
+        "media_max_request_attachments",
+        "media_attachment_ttl_s",
+        "media_attachment_max_per_caller",
+        "media_output_ttl_s",
+    )
+    for limit_name in required_media_limits:
+        if limit_name not in limits:
+            raise ValueError(f"contract.limits.{limit_name} is required")
 
     health = data.get("health")
     if not isinstance(health, dict):
@@ -261,6 +316,7 @@ REQUEST_ID_RE = re.compile(PATTERNS["request_id"])
 ID_RE = re.compile(PATTERNS["id"])
 SESSION_ID_RE = re.compile(PATTERNS["session_id"])
 IDEMPOTENCY_KEY_RE = re.compile(PATTERNS["idempotency_key"])
+MEDIA_ID_RE = re.compile(PATTERNS["media_id"])
 
 
 def is_valid_request_id(value: Any) -> bool:
@@ -277,6 +333,14 @@ def is_valid_session_id(value: Any) -> bool:
 
 def is_valid_idempotency_key(value: Any) -> bool:
     return isinstance(value, str) and bool(IDEMPOTENCY_KEY_RE.fullmatch(value))
+
+
+def is_valid_media_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(MEDIA_ID_RE.fullmatch(value))
+
+
+def is_valid_attachment_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(MEDIA_ID_RE.fullmatch(value))
 
 
 def is_valid_prompt(value: Any) -> bool:

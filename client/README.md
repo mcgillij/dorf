@@ -346,9 +346,25 @@ Commands:
   restricted to the requester; the existing `🔄` reaction also retries `!img`.
 - Recent-output history is per user and bounded (`IMAGE_HISTORY_MAX`, default
   20 entries; `IMAGE_HISTORY_TTL_S`, default 86400 seconds). Job metadata
-  expires after `IMAGE_JOB_TTL_S` (default 3600). The mini image media API
-  endpoint was deferred for a later API batch; Discord delivery remains the
-  media path.
+  expires after `IMAGE_JOB_TTL_S` (default 3600). Discord image jobs keep using
+  Discord attachments as their delivery path.
+- The public `generate_image` tool used by pet/API requests also registers each
+  generated image in shared API media storage: bytes are copied atomically to
+  `API_MEDIA_DIR` (default `client/output/api-media`, `0600`, symlink/path-escape
+  protection) and bounded metadata is written to `api_media:<id>` with
+  `MEDIA_OUTPUT_TTL_S` (default 3600). The worker collects structured descriptors
+  through a request-scoped context collector (like `collect_tool_links`) and
+  adds a `media` array to mobile results: `{"id","url":"/api/media/<id>","kind":"image","mime","bytes","width","height"}`.
+  Existing `links` and human-readable response text stay intact; desktop/Discord
+  replies remain human-readable. Generated keys are deleted by API request purge
+  and expire with their TTL. Limits shared with the API: `MEDIA_MAX_BYTES`
+  (5 MiB), `MEDIA_MAX_DIMENSION` (8192), `MEDIA_MAX_REQUEST_ATTACHMENTS` (4),
+  `MEDIA_ATTACHMENT_TTL_S`, `MEDIA_ATTACHMENT_MAX_PER_CALLER`,
+  `MEDIA_OUTPUT_TTL_S`. Prompt text, image bytes, and filesystem paths are never
+  logged or stored in Redis metadata. Model/prompt support for image inputs is
+  metadata-only (`vision` is false); the worker includes bounded attachment
+  kind/name/dimension markers in the prompt and tool context, not pixels or
+  absolute paths.
 
 Permissions are env-configurable and safe by default: direct messages are
 allowed (`IMAGE_ALLOW_DM=true`) and guild use is disabled (`IMAGE_ALLOW_GUILD=false`,

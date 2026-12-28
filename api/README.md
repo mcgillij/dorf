@@ -30,9 +30,17 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   Clients may also send an optional `session_id` of 1–128 ASCII letters, digits, hyphens, or underscores
   to scope conversation memory. It is passed to the worker in the queued task. Pet memory
   takes effect only after `!memory pet on` (or `#memory pet on`) has enabled it.
+  Clients may add an optional `attachments` array of up to 4 attachment IDs
+  returned by `POST /api/attachments` (letters, digits, hyphens, underscores;
+  unique ID per request, owned by the caller label, unexpired, and still present
+  on disk). Attachments are validated before admission and included in the queued
+  task as bounded descriptors (`attachment_id`, `media_id`, `kind`, `mime`,
+  `bytes`, `width`, `height`, `name`, `expires_at`) without bytes or server
+  paths. Quick checks are skipped when attachments are present.
   Send an `Idempotency-Key` header with 1–128 ASCII letters, digits, hyphens, or underscores
   to retry the same submission. The server returns the same ID for one hour.
-  Changing the client mode, question, context, session ID, or language on retry returns HTTP 409.
+  Changing the client mode, question, context, session ID, language, speech, or
+  attachment list on retry returns HTTP 409.
   Prompts are limited to 4,000 characters and request bodies to 128 KiB. An
   unavailable worker, a full global queue, or a full per-client queue returns
   HTTP 503 with machine-readable codes `worker_offline` or `queue_full`. A
@@ -44,10 +52,40 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   return HTTP 503 with code `queue_unavailable`.
 - `POST /api/fetch_response` takes `{"unique_id": ...}` and returns `{"response": ...}`
   or HTTP 504 after 125 seconds. Pet answers can be fetched again for one hour.
-  This remains the long-poll fallback for clients that do not use SSE. A
-  separate image/media API endpoint is intentionally deferred for a later API
-  batch; image generation outputs are still delivered through Discord.
+  This remains the long-poll fallback for clients that do not use SSE.
 - Mobile results include `speech_on_demand: true`. **Service health** and **GPU load** also return a `card` with a Unix timestamp (`checked_at`) and labeled readings. Service health checks the worker’s `SERVICE_URLS`, or Dorf API/Redis and Whisper when the list is empty. Matching quick-check prompts (`Service health`, `GPU load`) from authenticated desktop requests are also routed to `pet_check_queue`; legacy unauthenticated desktop mode stays on the normal model path and never gains host diagnostics. Built-in checks skip automatic speech synthesis.
+  Mobile pet/API results may also include a `media` array of generated images:
+  `[{"id": "...", "url": "/api/media/<id>", "kind": "image", "mime": "image/png", "bytes": N, "width": W, "height": H}]`.
+  Existing `links` and human-readable `response` fields are preserved; desktop
+  responses remain plain text for backwards compatibility.
+- `POST /api/attachments` (authenticated) accepts raw image bytes with
+  `Content-Type` `image/png`, `image/jpeg`, `image/webp`, or `image/gif` and an
+  optional `X-File-Name` display name. Bodies are bounded by the shared contract
+  `media_max_bytes` (default 5 MiB / `MEDIA_MAX_BYTES`); magic bytes, format,
+  and dimensions (`media_max_dimension`, default 8192) are validated with
+  stdlib parsers. Files are written atomically (`0600`) under `API_MEDIA_DIR`
+  (default `<repo>/client/output/api-media`) with symlink/path-escape
+  protection; metadata lives at `api_attachment:<id>` with
+  `MEDIA_ATTACHMENT_TTL_S` and a per-caller attachment cap
+  (`MEDIA_ATTACHMENT_MAX_PER_CALLER`, default 20). Success returns HTTP 201:
+  `{"attachment_id":"<id>","media_id":"<id>","kind":"image","mime":"image/png","bytes":N,"width":W,"height":H,"expires_at":<unix>,"url":"/api/media/<id>"}`.
+  Errors use the uniform `{detail, code, request_id}` body: `415 unsupported_media_type`,
+  `413 media_too_large`, `422 invalid_media`, `429 attachment_limit`,
+  `503 media_unavailable`.
+- `DELETE /api/attachments/{attachment_id}` (authenticated) discards an unused
+  attachment owned by the caller, deleting its Redis key and stored file; unknown,
+  expired, or other-caller IDs return 404 (`not_found`).
+- `GET /api/media/{media_id}` (authenticated) serves stored uploaded or generated
+  images with the validated `Content-Type`, an `inline` Content-Disposition using
+  only the opaque ID, `Cache-Control: private, max-age=300`, and
+  `X-Content-Type-Options: nosniff`. Unknown/expired IDs, missing files,
+  symlinks, and unsafe paths return 404; no server paths are disclosed.
+  Generated media keys use `api_media:<id>` with `MEDIA_OUTPUT_TTL_S` metadata;
+  request purge/delete removes associated media keys and files, and expired
+  files are swept opportunistically.
+  Provider vision/pixel inspection is not implemented (`media.vision: false`):
+  the worker adds bounded attachment metadata markers to the model prompt and
+  tool context, never image bytes or absolute paths.
 - `GET /api/pet/requests/{unique_id}` reports the mobile request’s stage. While running, it can be `queued`, `working`, `checking_services`, `checking_gpu`, or `generating`; the published reply determines `ready`, `failed`, or `cancelled`. Expired or unknown IDs return HTTP 404. Existing mobile stage values stay compatible.
 - `GET /api/requests` is the authenticated (legacy local mode allowed) recent
   request history. `?limit=` defaults to 20 and is bounded to 1..50 (HTTP 422
@@ -96,7 +134,9 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   HTTP 200 and `redis: true`. `just check` uses these deep checks and skips
   unconfigured optional components.
 - `GET /api/pet/status` checks access, Redis, and all required reply worker heartbeats (`response_queue`, `response_android_queue`, `response_desktop_queue`, `pet_check_queue`) for Android’s **Test** button. It returns HTTP 503 when authentication is unconfigured or a required reply worker is unavailable.
-- `GET /api/version` (alias `GET /api/v1/version`) returns the API version, git SHA, contract schema version, and advertised features including effective limits, admission codes, rate limits, and request history settings. `GET /api/capabilities` (alias `GET /api/v1/capabilities`) returns feature flags (`request_cancel`, `unified_stages`, `streaming: true`, `tts_on_demand`, `request_history`, `request_purge`, `admission_feedback`, `scoped_clients`, `per_client_rate_limit`, `per_client_queue_limit`, `language_preferences`, `translation`, `desktop_followup_context`, `desktop_quick_checks`, `source_queues`) plus
+- `GET /api/version` (alias `GET /api/v1/version`) returns the API version, git SHA, contract schema version, and advertised features including effective limits, admission codes, rate limits, and request history settings. `GET /api/capabilities` (alias `GET /api/v1/capabilities`) returns feature flags (`request_cancel`, `unified_stages`, `streaming: true`, `tts_on_demand`, `request_history`, `request_purge`, `admission_feedback`, `scoped_clients`, `per_client_rate_limit`, `per_client_queue_limit`, `language_preferences`, `translation`, `desktop_followup_context`, `desktop_quick_checks`, `source_queues`,
+  `attachments`, `media`, `media_input`, `media_output`) plus a `media` object
+  (`vision`, limits, MIME types, endpoints, status codes), plus
   `queue_sources` (`discord`/`android`/`desktop`/`quick` → queue names),
   `context_clients`, `quick_check_clients`, the `languages` catalog/default, and
   limits (prompt/body/follow-up limits, per-queue `queue_limits`, effective TTLs,
@@ -172,6 +212,12 @@ The API reads this file relative to `main.py`.
 | `STREAM_HEARTBEAT_S` | no | Idle comment heartbeat interval for SSE streams (`stream_heartbeat_s`, default 15). |
 | `STREAM_MAX_WAIT_S` | no | Maximum lifetime of one SSE stream before a `stream_timeout` error (`stream_max_wait_s`, default 125). |
 | `STREAM_POLL_S` | no | Redis event/state poll interval for SSE streams (default 0.25). |
+| `API_MEDIA_DIR` | no | Shared media storage directory (default `client/output/api-media`; relative values resolve under `client/`). |
+| `MEDIA_MAX_BYTES` / `MEDIA_MAX_DIMENSION` | no | Image upload/output byte and dimension bounds (contract defaults 5242880 / 8192). |
+| `MEDIA_MAX_REQUEST_ATTACHMENTS` | no | Maximum attachment IDs per query (contract default 4). |
+| `MEDIA_ATTACHMENT_TTL_S` | no | Attachment metadata/file TTL (contract default 3600). |
+| `MEDIA_ATTACHMENT_MAX_PER_CALLER` | no | Maximum live attachments per caller label (contract default 20). |
+| `MEDIA_OUTPUT_TTL_S` | no | Generated media metadata TTL (contract default 3600). |
 
 Retention and quota values are resolved at startup with `env > shared
 contract`. Both `api/main.py` and `client/bot/constants.py` read the same
@@ -218,6 +264,7 @@ just mock-api
 ```
 
 `mock_app.py` mirrors the pet endpoints (health/status, capabilities/version,
+media upload/serve/delete, attachment validation in process_query,
 avatar state, process_query/fetch_response, request state/history/cancel/purge,
 mobile status/speech, TTS voices and WAV download, and SSE events) from pure
 in-memory state. It returns deterministic echo/stub replies, simulates stages

@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from bot import constants
 from bot.preferences import (
     UNITS_METRIC,
     validate_country,
@@ -38,6 +39,7 @@ class ToolContext:
     country: str | None = None
     author_name: str | None = None
     request_id: str | None = None
+    attachments: tuple[dict[str, Any], ...] = ()
 
     def weather_location(self) -> str:
         """Human-readable location string for weather lookups, or empty."""
@@ -172,6 +174,55 @@ def _context_from_preferences(preferences) -> dict[str, Any]:
     }
 
 
+def _safe_attachments(value) -> tuple[dict[str, Any], ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    result: list[dict[str, Any]] = []
+    max_count = int(constants.MEDIA_MAX_REQUEST_ATTACHMENTS)
+    for item in value:
+        if len(result) >= max_count:
+            break
+        if not isinstance(item, Mapping):
+            continue
+        media_id = _safe_str(
+            item.get("media_id") or item.get("attachment_id"), max_len=128
+        )
+        kind = _safe_str(item.get("kind"), max_len=16)
+        mime = _safe_str(item.get("mime"), max_len=64)
+        if (
+            media_id is None
+            or kind != "image"
+            or mime not in constants.MEDIA_MIME_TYPES
+        ):
+            continue
+        byte_count = _safe_int(item.get("bytes"))
+        width = _safe_int(item.get("width"))
+        height = _safe_int(item.get("height"))
+        if (
+            byte_count is None
+            or byte_count > constants.MEDIA_MAX_BYTES
+            or width is None
+            or height is None
+            or width > constants.MEDIA_MAX_DIMENSION
+            or height > constants.MEDIA_MAX_DIMENSION
+        ):
+            continue
+        descriptor: dict[str, Any] = {
+            "attachment_id": media_id,
+            "media_id": media_id,
+            "kind": "image",
+            "mime": mime,
+            "bytes": byte_count,
+            "width": width,
+            "height": height,
+        }
+        name = _safe_str(item.get("name"), max_len=128)
+        if name:
+            descriptor["name"] = name
+        result.append(descriptor)
+    return tuple(result)
+
+
 def build_tool_context(task, persona, preferences) -> ToolContext:
     """Build a ToolContext from a queued worker task payload + preferences."""
     data = task if isinstance(task, Mapping) else {}
@@ -193,6 +244,7 @@ def build_tool_context(task, persona, preferences) -> ToolContext:
         country=pref_fields["country"],
         author_name=_safe_str(data.get("discord_author_name"), max_len=100),
         request_id=_safe_str(data.get("unique_id"), max_len=128),
+        attachments=_safe_attachments(data.get("attachments")),
     )
 
 

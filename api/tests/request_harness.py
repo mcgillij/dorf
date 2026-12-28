@@ -18,6 +18,20 @@ def _emulate_queue(script, count, *args, fake):
     caller = extra[0] if len(extra) > 0 else ""
     client_limit = int(extra[1]) if len(extra) > 1 else 0
     stage_ttl = int(extra[2]) if len(extra) > 2 else int(ttl)
+    if retry:
+        previous = fake.get(retry)
+        if previous:
+            previous_digest = previous[:64]
+            previous_id = previous[64:]
+            if previous_digest == digest:
+                return previous_id
+            if previous_digest == legacy_digest:
+                mobile = fake.exists(f"pet_stage:{previous_id}") or fake.exists(
+                    f"pet_result:{previous_id}"
+                )
+                if mobile == bool(stage):
+                    return previous_id
+            return ""
     if not fake.exists(ready):
         return "offline"
     if fake.llen(queue) >= int(limit):
@@ -54,6 +68,8 @@ def _emulate_queue(script, count, *args, fake):
         stage_data["caller"] = caller
         fake.set(f"request_caller:{uid}", caller, ex=stage_ttl)
     fake.set(f"request_stage:{uid}", json.dumps(stage_data), ex=stage_ttl)
+    if retry:
+        fake.set(retry, digest + uid, ex=int(ttl))
     return uid
 
 

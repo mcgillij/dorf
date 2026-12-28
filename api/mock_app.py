@@ -17,10 +17,12 @@ import io
 import json
 import math
 import re
+import struct
 import threading
 import time
 import uuid
 import wave
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -39,6 +41,7 @@ try:
         PET_CHECKS,
         normalize_language,
     )
+    import media as media_utils
 except ImportError:  # allow `uvicorn api.mock_app:app` from the repo root
     from api.contract import (
         CONTRACT,
@@ -48,6 +51,7 @@ except ImportError:  # allow `uvicorn api.mock_app:app` from the repo root
         PET_CHECKS,
         normalize_language,
     )
+    from api import media as media_utils
 
 APP_NAME = "DORF API (mock)"
 STAGE_SECONDS = 0.2
@@ -79,6 +83,15 @@ MAX_FOLLOWUP_ANSWER = LIMITS["followup_answer_max_chars"]
 HISTORY_MAX = LIMITS["request_history_max"]
 HISTORY_LIST_LIMIT_MAX = LIMITS["request_history_list_limit_max"]
 REQUEST_EVENT_MAX = LIMITS["request_event_max"]
+_MEDIA_CONFIG = CONTRACT.get("media") or {}
+MEDIA_MIME_TYPES = tuple(str(item) for item in (_MEDIA_CONFIG.get("mime_types") or ()))
+MEDIA_ENDPOINTS = dict(_MEDIA_CONFIG.get("endpoints") or {})
+MEDIA_MAX_BYTES = LIMITS["media_max_bytes"]
+MEDIA_MAX_DIMENSION = LIMITS["media_max_dimension"]
+MEDIA_MAX_REQUEST_ATTACHMENTS = LIMITS["media_max_request_attachments"]
+MEDIA_ATTACHMENT_TTL_S = LIMITS["media_attachment_ttl_s"]
+MEDIA_ATTACHMENT_MAX_PER_CALLER = LIMITS["media_attachment_max_per_caller"]
+MEDIA_OUTPUT_TTL_S = LIMITS["media_output_ttl_s"]
 STREAM_EVENTS = ("stage", "text_delta", "text_final", "tts_ready", "error")
 _PET_CHECK_LOOKUP = {
     check["id"].casefold(): check for check in PET_CHECKS
@@ -104,6 +117,7 @@ class MockRequest:
     session_id: str | None = None
     speech_deferred: bool = False
     quick_check: str | None = None
+    attachments: list[dict[str, Any]] = field(default_factory=list)
     stage: str = "queued"
     started_at: float | None = None
     updated_at: float | None = None
@@ -151,6 +165,8 @@ _LOCK = threading.RLock()
 _REQUESTS: dict[str, MockRequest] = {}
 _HISTORY: list[str] = []
 _IDEMPOTENCY: dict[str, tuple[str, str]] = {}
+_ATTACHMENTS: dict[str, dict[str, Any]] = {}
+_MEDIA: dict[str, dict[str, Any]] = {}
 _SEQUENCE = 0
 _STARTED_AT = time.monotonic()
 
@@ -162,6 +178,8 @@ def reset_state() -> None:
         _REQUESTS.clear()
         _HISTORY.clear()
         _IDEMPOTENCY.clear()
+        _ATTACHMENTS.clear()
+        _MEDIA.clear()
         _SEQUENCE = 0
         _STARTED_AT = time.monotonic()
 
@@ -213,6 +231,12 @@ def _limits_payload() -> dict[str, Any]:
         "admin_deadletter_sample_max": LIMITS["admin_deadletter_sample_max"],
         "admin_deadletter_action_default": LIMITS["admin_deadletter_action_default"],
         "admin_deadletter_action_max": LIMITS["admin_deadletter_action_max"],
+        "media_max_bytes": MEDIA_MAX_BYTES,
+        "media_max_dimension": MEDIA_MAX_DIMENSION,
+        "media_max_request_attachments": MEDIA_MAX_REQUEST_ATTACHMENTS,
+        "media_attachment_ttl_s": MEDIA_ATTACHMENT_TTL_S,
+        "media_attachment_max_per_caller": MEDIA_ATTACHMENT_MAX_PER_CALLER,
+        "media_output_ttl_s": MEDIA_OUTPUT_TTL_S,
     }
     return limits
 
@@ -236,6 +260,10 @@ def _capabilities_values() -> dict[str, Any]:
         "language_preferences": True,
         "translation": True,
         "links": True,
+        "attachments": True,
+        "media": True,
+        "media_input": True,
+        "media_output": True,
         "desktop_followup_context": True,
         "desktop_quick_checks": True,
     }
@@ -327,6 +355,26 @@ def _ttl_values() -> dict[str, Any]:
         "pet_tts_retry_cooldown_s": LIMITS["pet_tts_retry_cooldown_s"],
         "request_history_ttl_s": LIMITS["request_history_ttl_s"],
         "request_event_ttl_s": LIMITS["request_event_ttl_s"],
+        "media_attachment_ttl_s": MEDIA_ATTACHMENT_TTL_S,
+        "media_output_ttl_s": MEDIA_OUTPUT_TTL_S,
+    }
+
+
+def _media_payload() -> dict[str, Any]:
+    return {
+        "enabled": True,
+        "input": True,
+        "output": True,
+        "vision": False,
+        "max_bytes": MEDIA_MAX_BYTES,
+        "max_dimension": MEDIA_MAX_DIMENSION,
+        "max_request_attachments": MEDIA_MAX_REQUEST_ATTACHMENTS,
+        "max_attachments_per_caller": MEDIA_ATTACHMENT_MAX_PER_CALLER,
+        "attachment_ttl_s": MEDIA_ATTACHMENT_TTL_S,
+        "output_ttl_s": MEDIA_OUTPUT_TTL_S,
+        "mime_types": list(MEDIA_MIME_TYPES),
+        "kinds": ["image"],
+        "endpoints": dict(MEDIA_ENDPOINTS),
     }
 
 
@@ -348,6 +396,7 @@ def _capabilities_payload() -> dict[str, Any]:
         "admission": _admission_payload(),
         "rate_limits": _rate_limits_payload(),
         "history": _history_payload(),
+        "media": _media_payload(),
         "purge": _purge_payload(),
         "stream": {
             "enabled": True,
@@ -377,6 +426,9 @@ def _capabilities_payload() -> dict[str, Any]:
         "language_preferences": True,
         "translation": True,
         "links": True,
+        "attachments": True,
+        "media_input": True,
+        "media_output": True,
         "desktop_followup_context": True,
         "desktop_quick_checks": True,
         "context_clients": ["android", "godot"],
@@ -427,6 +479,7 @@ def _version_payload() -> dict[str, Any]:
         "admission": _admission_payload(),
         "rate_limits": _rate_limits_payload(),
         "history": _history_payload(),
+        "media": _media_payload(),
         "uptime_seconds": round(time.monotonic() - _STARTED_AT, 3),
         "timestamp": _utc_timestamp(),
     }
@@ -520,6 +573,21 @@ def _health_payload() -> dict[str, Any]:
     }
 
 
+class MockAPIError(HTTPException):
+    """HTTP error with an explicit machine-readable code."""
+
+    def __init__(
+        self,
+        status_code: int,
+        detail: str,
+        *,
+        code: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(status_code=status_code, detail=detail, headers=headers)
+        self.code = code
+
+
 def _error_code(status_code: int) -> str:
     return {
         400: "bad_request",
@@ -563,7 +631,7 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
         status_code=exc.status_code,
         content={
             "detail": detail,
-            "code": _error_code(exc.status_code),
+            "code": getattr(exc, "code", None) or _error_code(exc.status_code),
             "request_id": getattr(request.state, "request_id", None),
         },
         headers=headers,
@@ -617,6 +685,63 @@ def _make_wav(seed: str) -> bytes:
     return buffer.getvalue()
 
 
+def _make_png(width: int = 16, height: int = 10) -> bytes:
+    """Build a small deterministic valid RGB PNG using stdlib only."""
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        body = kind + payload
+        return (
+            struct.pack(">I", len(payload))
+            + body
+            + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+        )
+
+    raw = b"".join(
+        b"\x00" + bytes((24, 64, 120)) * width for _ in range(height)
+    )
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _caller_for_request(request: Request) -> str:
+    if request.headers.get("x-tailscale-user"):
+        return "tailscale"
+    if request.headers.get("x-dorf-token"):
+        return "desktop"
+    return "legacy"
+
+
+def _mock_media_expired(entry: dict[str, Any]) -> bool:
+    return float(entry.get("expires_at") or 0) <= time.time()
+
+
+def _delete_mock_media(media_id: str) -> int:
+    removed = 0
+    if media_id in _MEDIA:
+        del _MEDIA[media_id]
+        removed += 1
+    if media_id in _ATTACHMENTS:
+        del _ATTACHMENTS[media_id]
+        removed += 1
+    return removed
+
+
+def _load_mock_media(media_id: str) -> dict[str, Any] | None:
+    for store in (_MEDIA, _ATTACHMENTS):
+        entry = store.get(media_id)
+        if entry is None:
+            continue
+        if _mock_media_expired(entry):
+            store.pop(media_id, None)
+            continue
+        return entry
+    return None
+
+
 def _schedule_tts(req: MockRequest, now: float) -> None:
     if req.tts_status == "tts_ready" and req.tts_bytes:
         return
@@ -663,6 +788,12 @@ def _complete_request(req: MockRequest, now: float) -> None:
         text = f"Mock reply: {req.query}"
         if req.context:
             text += f"\n(Follow-up to: {req.context['question']})"
+        if req.attachments:
+            names = ", ".join(
+                str(item.get("name") or item.get("media_id"))
+                for item in req.attachments
+            )
+            text += f"\n(Attachments: {names})"
         extra: dict[str, Any] = {}
         if (
             "link" in req.query.casefold()
@@ -675,6 +806,47 @@ def _complete_request(req: MockRequest, now: float) -> None:
                 links = ["https://example.invalid/dorf/mock"]
                 text += "\nMock link: https://example.invalid/dorf/mock"
             extra["links"] = links
+        lowered = req.query.casefold()
+        if any(
+            keyword in lowered
+            for keyword in (
+                "draw",
+                "generate image",
+                "image of",
+                "picture of",
+                "create an image",
+                "make an image",
+                "paint",
+            )
+        ):
+            media_id = uuid.uuid4().hex
+            data = _make_png()
+            expires_at = int(now) + MEDIA_OUTPUT_TTL_S
+            _MEDIA[media_id] = {
+                "id": media_id,
+                "media_id": media_id,
+                "kind": "image",
+                "mime": "image/png",
+                "bytes": len(data),
+                "width": 16,
+                "height": 10,
+                "ext": "png",
+                "request_id": req.request_id,
+                "created_at": now,
+                "expires_at": expires_at,
+                "data": data,
+            }
+            descriptor = {
+                "id": media_id,
+                "url": f"/api/media/{media_id}",
+                "kind": "image",
+                "mime": "image/png",
+                "bytes": len(data),
+                "width": 16,
+                "height": 10,
+            }
+            extra["media"] = [descriptor]
+            text += f"\nMock image: /api/media/{media_id}"
         req.result_text = text
         req.result_extra = extra
         req.card = None
@@ -824,6 +996,8 @@ def _fetch_payload(req: MockRequest) -> dict[str, Any] | None:
                 result["card"] = req.card
             if req.result_extra.get("links"):
                 result["links"] = list(req.result_extra["links"])
+            if req.result_extra.get("media"):
+                result["media"] = list(req.result_extra["media"])
             return result
         return {"response": text}
     return {"response": ""}
@@ -920,6 +1094,114 @@ async def tts_voices():
     }
 
 
+@app.post("/api/attachments", status_code=201)
+async def upload_attachment(request: Request):
+    content_type = request.headers.get("content-type")
+    try:
+        mime = media_utils.normalize_mime(content_type)
+    except media_utils.MediaValidationError as exc:
+        raise MockAPIError(exc.status_code, exc.detail, code=exc.code) from exc
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > MEDIA_MAX_BYTES:
+            raise MockAPIError(
+                413, "Image attachment exceeds the size limit", code="media_too_large"
+            )
+        data.extend(chunk)
+    try:
+        mime, ext, width, height = media_utils.parse_image(
+            bytes(data),
+            content_type,
+            max_bytes=MEDIA_MAX_BYTES,
+            max_dimension=MEDIA_MAX_DIMENSION,
+        )
+    except media_utils.MediaValidationError as exc:
+        raise MockAPIError(exc.status_code, exc.detail, code=exc.code) from exc
+    caller = _caller_for_request(request)
+    now = time.time()
+    with _LOCK:
+        owned = sum(
+            1
+            for entry in _ATTACHMENTS.values()
+            if entry.get("owner") == caller and not _mock_media_expired(entry)
+        )
+        if owned >= MEDIA_ATTACHMENT_MAX_PER_CALLER:
+            raise MockAPIError(
+                429,
+                "Attachment limit reached; discard unused attachments or wait for expiry",
+                code="attachment_limit",
+                headers={"Retry-After": "60"},
+            )
+        media_id = uuid.uuid4().hex
+        expires_at = int(now) + MEDIA_ATTACHMENT_TTL_S
+        name = media_utils.sanitize_filename(request.headers.get("x-file-name"), mime)
+        entry = {
+            "attachment_id": media_id,
+            "media_id": media_id,
+            "kind": "image",
+            "mime": mime,
+            "bytes": len(data),
+            "width": width,
+            "height": height,
+            "ext": ext,
+            "name": name,
+            "owner": caller,
+            "created_at": now,
+            "expires_at": expires_at,
+            "data": bytes(data),
+        }
+        _ATTACHMENTS[media_id] = entry
+    return {
+        "attachment_id": media_id,
+        "media_id": media_id,
+        "kind": "image",
+        "mime": mime,
+        "bytes": len(data),
+        "width": width,
+        "height": height,
+        "expires_at": expires_at,
+        "url": f"/api/media/{media_id}",
+    }
+
+
+@app.delete("/api/attachments/{attachment_id}")
+async def delete_attachment(attachment_id: str, request: Request):
+    if not media_utils._MEDIA_ID_RE.fullmatch(attachment_id):
+        raise MockAPIError(422, "Invalid attachment ID", code="unprocessable_entity")
+    caller = _caller_for_request(request)
+    with _LOCK:
+        entry = _ATTACHMENTS.get(attachment_id)
+        if entry is not None and _mock_media_expired(entry):
+            _ATTACHMENTS.pop(attachment_id, None)
+            entry = None
+        if entry is None or entry.get("owner") != caller:
+            raise MockAPIError(404, "Attachment not found or expired", code="not_found")
+        _delete_mock_media(attachment_id)
+    return {"attachment_id": attachment_id, "status": "deleted", "deleted": True}
+
+
+@app.get("/api/media/{media_id}")
+async def get_media(media_id: str):
+    if not media_utils._MEDIA_ID_RE.fullmatch(media_id):
+        raise MockAPIError(422, "Invalid media ID", code="unprocessable_entity")
+    with _LOCK:
+        entry = _load_mock_media(media_id)
+        if entry is None:
+            raise MockAPIError(404, "Media not found or expired", code="not_found")
+        data = entry["data"]
+        mime = entry["mime"]
+        ext = entry["ext"]
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={
+            "Content-Disposition": f'inline; filename="{media_id}.{ext}"',
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @app.post("/api/process_query")
 async def process_query(request: Request):
     body = await _read_json_object(request)
@@ -951,23 +1233,56 @@ async def process_query(request: Request):
     speech = body.get("speech")
     if speech is not None and not isinstance(speech, bool):
         raise HTTPException(status_code=422, detail="Invalid query request")
+    caller = _caller_for_request(request)
+    raw_attachments = body.get("attachments")
+    attachment_ids: list[str] = []
+    if raw_attachments is not None:
+        if not isinstance(raw_attachments, list) or len(raw_attachments) > MEDIA_MAX_REQUEST_ATTACHMENTS:
+            raise MockAPIError(422, "Invalid attachments", code="unprocessable_entity")
+        for item in raw_attachments:
+            if not isinstance(item, str) or not media_utils._MEDIA_ID_RE.fullmatch(item):
+                raise MockAPIError(422, "Invalid attachments", code="unprocessable_entity")
+            if item in attachment_ids:
+                raise MockAPIError(422, "Invalid attachments", code="unprocessable_entity")
+            attachment_ids.append(item)
+    now = time.time()
+    descriptors: list[dict[str, Any]] = []
+    with _LOCK:
+        for attachment_id in attachment_ids:
+            entry = _ATTACHMENTS.get(attachment_id)
+            if entry is not None and _mock_media_expired(entry):
+                _ATTACHMENTS.pop(attachment_id, None)
+                entry = None
+            if entry is None or entry.get("owner") != caller:
+                raise MockAPIError(
+                    422,
+                    "Attachment is missing, expired, or not owned by this caller",
+                    code="invalid_attachment",
+                )
+            descriptors.append(
+                {
+                    "attachment_id": attachment_id,
+                    "media_id": attachment_id,
+                    "kind": "image",
+                    "mime": entry["mime"],
+                    "bytes": entry["bytes"],
+                    "width": entry["width"],
+                    "height": entry["height"],
+                    "name": entry.get("name") or f"image.{entry['ext']}",
+                    "expires_at": entry["expires_at"],
+                }
+            )
     source = "android" if mobile else "godot"
     check = (
         _PET_CHECK_LOOKUP.get(raw_query.strip().casefold())
-        if context is None
+        if context is None and not descriptors
         else None
     )
     queue = QUEUES["pet_check"] if check else QUEUES["response"]
     identity = [source, raw_query, context, session_id, language, speech]
+    if attachment_ids:
+        identity.extend(["attachments", attachment_ids])
     digest = json.dumps(identity, sort_keys=True, default=str)
-    caller = (
-        "tailscale"
-        if request.headers.get("x-tailscale-user")
-        else "desktop"
-        if request.headers.get("x-dorf-token")
-        else "legacy"
-    )
-    now = time.time()
     with _LOCK:
         global _SEQUENCE
         if retry_key is not None and retry_key in _IDEMPOTENCY:
@@ -1005,6 +1320,7 @@ async def process_query(request: Request):
             session_id=session_id,
             speech_deferred=speech is False,
             quick_check=check["id"] if check else None,
+            attachments=descriptors,
             effective_language=effective if language_meta else None,
             language_meta=language_meta,
         )
@@ -1187,6 +1503,13 @@ def _purge_request(request_id: str) -> dict[str, Any]:
         if req is None:
             raise HTTPException(status_code=404, detail="Request expired or unknown")
         removed_files = 1 if req.tts_status == "tts_ready" and req.tts_bytes else 0
+        for media_id in [
+            mid
+            for mid, entry in _MEDIA.items()
+            if entry.get("request_id") == request_id
+        ]:
+            if _delete_mock_media(media_id):
+                removed_files += 1
         del _REQUESTS[request_id]
         _remove_history(request_id)
         return {
