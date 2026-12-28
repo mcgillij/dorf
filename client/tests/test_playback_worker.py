@@ -378,3 +378,164 @@ def test_image_and_playback_keep_remaining_activity_visible(playback, monkeypatc
         assert updates[-1] == AvatarState.IDLE
 
     asyncio.run(scenario())
+
+
+class FakePlaybackRedis:
+    """List-backed Redis subset for playback queue ordering tests."""
+
+    def __init__(self, items):
+        # speech workers LPUSH and consumers BLMOVE from the right end.
+        self.queue = list(items)
+        self.inflight = []
+
+    async def lindex(self, key, index):
+        assert key.endswith(":inflight")
+        if not self.inflight:
+            return None
+        return self.inflight[index]
+
+    async def blmove(self, source, destination, timeout, *, src="RIGHT", dest="LEFT"):
+        if not self.queue:
+            raise asyncio.CancelledError
+        item = self.queue.pop() if src == "RIGHT" else self.queue.pop(0)
+        self.inflight.insert(0, item)
+        return item
+
+    async def eval(self, script, count, *args):
+        keys = args[:count]
+        raw, payload, _limit = args[count:]
+        if raw not in self.inflight:
+            return 0
+        destination = keys[1] if count > 1 else None
+        if destination:
+            if "RPUSH" in script:
+                self.queue.append(payload)
+            else:
+                self.queue.insert(0, payload)
+        self.inflight.remove(raw)
+        return 1
+
+
+def test_playback_orderer_defers_gaps_and_drops_duplicates():
+    from bot.voice_jobs import PlaybackJob, SpeechRequest, VoiceRoom
+    from bot.workers.playback_worker import PlaybackOrderer
+
+    now = [100.0]
+    orderer = PlaybackOrderer(gap_timeout_s=2.0, clock=lambda: now[0])
+    speech = SpeechRequest(VoiceRoom(1, 10), "derf", "trace", 100)
+    first = PlaybackJob("id", "1.opus", speech, 1)
+    second = PlaybackJob("id", "2.opus", speech, 2)
+    third = PlaybackJob("id", "3.opus", speech, 3)
+
+    assert orderer.classify(second) == "defer"
+    assert orderer.classify(first) == "play"
+    orderer.complete(first)
+    assert orderer.classify(first) == "duplicate"
+    assert orderer.classify(second) == "play"
+    orderer.complete(second)
+    assert orderer.classify(third) == "play"
+    orderer.complete(third)
+
+    # A persistent gap (for example a chunk that failed synthesis) waits
+    # boundedly and then skips missing line numbers rather than blocking.
+    assert orderer.classify(second) == "duplicate"
+    gap = PlaybackJob("gap", "gap.opus", speech, 3)
+    assert orderer.classify(gap) == "defer"
+    now[0] += 2.1
+    assert orderer.classify(gap) == "play"
+    orderer.complete(gap)
+    assert orderer.classify(PlaybackJob("gap", "gap.opus", speech, 1)) == "duplicate"
+
+    # When several later chunks are waiting across a permanent gap, the
+    # lowest observed line plays first after the bounded wait.
+    gap2 = PlaybackJob("multi", "2.opus", speech, 2)
+    gap3 = PlaybackJob("multi", "3.opus", speech, 3)
+    now[0] = 200.0
+    assert orderer.classify(gap3) == "defer"
+    now[0] = 201.0
+    assert orderer.classify(gap2) == "defer"
+    now[0] = 202.1
+    assert orderer.classify(gap3) == "defer"
+    assert orderer.classify(gap2) == "play"
+    orderer.complete(gap2)
+    assert orderer.classify(gap3) == "play"
+    orderer.complete(gap3)
+
+
+def test_playback_worker_rotates_out_of_order_chunks_and_skips_duplicates(
+    monkeypatch, tmp_path
+):
+    from bot.voice_jobs import PlaybackJob, SpeechRequest, VoiceRoom
+    from bot.workers import playback_worker
+
+    room = VoiceRoom(1, 10)
+    speech = SpeechRequest(room, "derf", "trace", 100)
+    paths = {
+        name: tmp_path / f"{name}.opus"
+        for name in ("line1", "line2_first", "line2_second", "line3")
+    }
+    for path in paths.values():
+        path.write_bytes(b"opus")
+    line1 = PlaybackJob("id", str(paths["line1"]), speech, 1)
+    line2_first = PlaybackJob("id", str(paths["line2_first"]), speech, 2)
+    line2_second = PlaybackJob("id", str(paths["line2_second"]), speech, 2)
+    line3 = PlaybackJob("id", str(paths["line3"]), speech, 3)
+    # Receive line2 first (before line1), then line1, the other line2, line3,
+    # and finally the deferred duplicate line2 from the queue rotation.
+    redis = FakePlaybackRedis([
+        line3.encode(),
+        line2_second.encode(),
+        line1.encode(),
+        line2_first.encode(),
+    ])
+    played = []
+    metrics = []
+
+    async def play(bot, job):
+        played.append(job.line_number)
+        return True
+
+    monkeypatch.setattr(playback_worker, "async_redis_client", redis)
+    monkeypatch.setattr(playback_worker, "_play_item", play)
+    monkeypatch.setattr(playback_worker, "_record_metric", metrics.append)
+    bot = SimpleNamespace(persona="derf", voice_session=SimpleNamespace(room=room))
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(playback_worker.playback_task(bot, "playback"))
+
+    assert played == [1, 2, 3]
+    assert metrics.count("playback_skipped") == 1
+    assert not any(path.exists() for path in paths.values())
+
+
+def test_playback_worker_skips_missing_chunk_after_bounded_wait(
+    monkeypatch, tmp_path, caplog
+):
+    from bot.voice_jobs import PlaybackJob, SpeechRequest, VoiceRoom
+    from bot.workers import playback_worker
+
+    room = VoiceRoom(1, 10)
+    speech = SpeechRequest(room, "derf", "trace", 100)
+    path = tmp_path / "three.opus"
+    path.write_bytes(b"opus")
+    line3 = PlaybackJob("id", str(path), speech, 3)
+    redis = FakePlaybackRedis([line3.encode()])
+    played = []
+
+    async def play(bot, job):
+        played.append(job.line_number)
+        return True
+
+    monkeypatch.setattr(playback_worker, "async_redis_client", redis)
+    monkeypatch.setattr(playback_worker, "_play_item", play)
+    monkeypatch.setattr(playback_worker, "_ORDER_GAP_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(playback_worker, "_ORDER_DEFER_SLEEP_S", 0.005)
+    bot = SimpleNamespace(persona="derf", voice_session=SimpleNamespace(room=room))
+
+    with caplog.at_level("WARNING"):
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(playback_worker.playback_task(bot, "playback"))
+
+    assert played == [3]
+    assert not path.exists()
+    assert "chunk_gap_skipped" in caplog.text

@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest.mock import Mock
@@ -33,6 +34,24 @@ def api(monkeypatch):
         if stage:
             fake.set(stage, "queued", ex=ttl)
         fake.lpush(queue, payload)
+        task = json.loads(payload)
+        depth = fake.llen(queue)
+        fake.set(
+            f"request_stage:{uid}",
+            json.dumps({
+                "request_id": uid,
+                "stage": "queued",
+                "source": task.get("source"),
+                "client": task.get("source"),
+                "queue": queue,
+                "queued_at": task.get("queued_at", time.time()),
+                "updated_at": task.get("queued_at", time.time()),
+                "queue_position": depth,
+                "queue_depth": depth,
+                "cancelled": False,
+            }),
+            ex=ttl,
+        )
         return uid
 
     monkeypatch.setattr(fake, "eval", enqueue)

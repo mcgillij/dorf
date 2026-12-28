@@ -110,6 +110,7 @@ class TTSJob:
             not isinstance(job.unique_id, str)
             or not job.unique_id
             or type(job.line_number) is not int
+            or job.line_number < 1
             or not isinstance(job.text, str)
             or not job.text.strip()
             or type(job.attempt) is not int
@@ -124,6 +125,7 @@ class PlaybackJob:
     unique_id: str
     opus_path: str
     speech: SpeechRequest
+    line_number: int = 1
 
     def encode(self) -> str:
         return json.dumps(
@@ -131,6 +133,7 @@ class PlaybackJob:
                 **self.speech.payload(),
                 "unique_id": self.unique_id,
                 "opus_path": self.opus_path,
+                "line_number": self.line_number,
             }
         )
 
@@ -138,12 +141,19 @@ class PlaybackJob:
     def decode(cls, raw, *, room, persona):
         if raw.startswith("{"):
             data = json.loads(raw)
-            job = cls(data["unique_id"], data["opus_path"], SpeechRequest.from_payload(data))
+            job = cls(
+                data["unique_id"],
+                data["opus_path"],
+                SpeechRequest.from_payload(data),
+                data.get("line_number", 1),
+            )
         else:
             unique_id, opus_path = raw.split("|", 1)
-            job = cls(unique_id, opus_path, SpeechRequest(room, persona, unique_id, 0))
+            job = cls(unique_id, opus_path, SpeechRequest(room, persona, unique_id, 0), 1)
         if not isinstance(job.unique_id, str) or not job.unique_id:
             raise ValueError("Invalid playback job ID")
         if not isinstance(job.opus_path, str) or not job.opus_path or "\x00" in job.opus_path:
             raise ValueError("Invalid playback path")
+        if type(job.line_number) is not int or job.line_number < 1:
+            raise ValueError("Invalid playback line number")
         return job

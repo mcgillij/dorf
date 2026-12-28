@@ -383,3 +383,41 @@ read-only model/language/provider status comes from persona/TTS configuration.
 Opted-out users' audio is discarded before transcription/relay, paused
 playback gates new speech, and counters cover transcription, responses,
 playback, stops, and failures without logging content.
+
+## Request lifecycle, voice chunks, factions, adventures, and emoji depth
+
+The API now supports server-side cancellation: `POST /api/requests/{id}/cancel`
+and `POST /api/pet/requests/{id}/cancel` (plus `DELETE /api/requests/{id}`),
+removing queued jobs and setting a cancellation marker the worker checks before
+model/TTS work and before publishing. Desktop and mobile requests share rich
+`request_stage:{id}` state (timestamps, elapsed time, queue position/depth,
+TTS states, cancellation), exposed via authenticated `GET /api/requests/{id}`
+while `GET /api/pet/requests/{id}` and plain `pet_stage:{id}` remain
+compatible. `/api/version`, `/api/v1/version`, `/api/capabilities`, and
+`/api/v1/capabilities` expose API/contract versions and feature limits.
+
+Voice answers are split into ordered sentence/chunk TTS jobs, synthesis of the
+next chunk overlaps playback of the current one, retries keep earlier chunks
+ahead of later ones, and playback enforces ascending line order with bounded
+gap handling (`PLAYBACK_ORDER_GAP_TIMEOUT_S`). Interaction/stop/expiry checks
+cancel remaining chunks; old playback payloads decode as line 1.
+
+Faction controls add `extendwar`, `endwar`/`stopwar`, `cancelwar`, paginated
+per-war `war_history`, `joinfaction`/`choosefaction`, `leavefaction`,
+`optoutfaction`, `myfaction`, admin `faction_assign`, `factionscore`, and
+leveling `adminxp` plus `levelrole set/clear/list/reset`
+(`LEVEL_ROLE_MAPPING_JSON` optionally seeds role mappings). War history stores
+per-war snapshots and remains duplicate-safe across rollover/restart.
+
+Adventures persist in `adventure.db` (`ADVENTURE_DB`); `adventure` resumes
+after restart and accepts scenario/difficulty options, while `adventure status`,
+`adventure cancel`, `adventure stats [member]`, and `adventure help` manage
+quests. Choices are invoker-only buttons with reaction fallback; scenarios and
+difficulties alter odds/rewards, and completed/waiting quests record bounded
+history and award XP once.
+
+Emoji stats include server-wide `emojitop`/`et`, per-user daily `emojidaily`/`ed`,
+and date-range `emojirange`/`er` (plus existing `emojistats`/`emojileaderboard`),
+all with pagination and exact share denominators. Per-user daily history starts
+with new events after emoji migration v3; legacy lifetime totals remain
+available.

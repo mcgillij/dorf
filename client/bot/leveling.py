@@ -1,6 +1,9 @@
 from contextlib import closing
 import datetime
+import json
+import os
 import random
+import re
 import asyncio
 
 import logging
@@ -16,12 +19,94 @@ from bot.constants import (
 )
 from bot.guild_scope import GuildCog, configured_channel, in_configured_guild
 from bot.db import EventWriter, open_db
-from bot.migrations import LEVELING_MIGRATIONS, migrate_database
+from bot.migrations import LEVELING_MIGRATIONS, Migration, migrate_database
 from bot.ui import PaginatedView
+from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
 _writer = EventWriter("leveling")
 LEADERBOARD_PAGE_SIZE = 10
+MAX_XP = 1_000_000_000
+MAX_XP_ADJUST = 1_000_000_000
+
+# Local D11 schema extension; version continues after LEVELING_MIGRATIONS (v1).
+LEVEL_ROLE_MIGRATIONS = LEVELING_MIGRATIONS + (
+    Migration(
+        2,
+        "create_level_roles",
+        sql="""
+            CREATE TABLE IF NOT EXISTS level_roles (
+                level INTEGER PRIMARY KEY,
+                role_id INTEGER NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """,
+    ),
+)
+
+
+def xp_level_for(xp):
+    """Return the level for a non-negative XP total using the shared thresholds."""
+    xp = max(0, int(xp))
+    level = 1
+    while xp >= LEVEL_THRESHOLDS(level):
+        level += 1
+    return level
+
+
+def _default_role_mapping():
+    """Return the base level-role mapping (env JSON, else constants)."""
+    raw = os.getenv("LEVEL_ROLE_MAPPING_JSON", "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict) or not parsed:
+                raise ValueError("expected a non-empty object")
+            mapping = {}
+            for level, role_id in parsed.items():
+                lvl = int(level)
+                rid = int(role_id)
+                if lvl < 0 or rid <= 0:
+                    raise ValueError("levels and role IDs must be non-negative")
+                mapping[lvl] = rid
+            return mapping
+        except (TypeError, ValueError) as exc:
+            logger.warning("Ignoring invalid LEVEL_ROLE_MAPPING_JSON: %s", exc)
+    return {int(level): int(role_id) for level, role_id in LEVEL_ROLE_MAPPING.items()}
+
+
+def parse_role_id(value):
+    """Parse a role mention, numeric ID, or role object into an integer ID."""
+    if hasattr(value, "id"):
+        role_id = int(value.id)
+    else:
+        text = str(value or "").strip()
+        match = re.fullmatch(r"<@&(\d+)>", text)
+        if match:
+            text = match.group(1)
+        if not text.isdigit():
+            raise ValueError("Role must be a role ID, mention, or role.")
+        role_id = int(text)
+    if role_id <= 0:
+        raise ValueError("Role ID must be positive.")
+    return role_id
+
+
+def _actor_label(ctx):
+    author = getattr(ctx, "author", None)
+    return (
+        getattr(author, "display_name", None)
+        or getattr(author, "name", None)
+        or str(author)
+    )
+
+
+def _member_label(member):
+    return (
+        getattr(member, "display_name", None)
+        or getattr(member, "name", None)
+        or f"User ID {getattr(member, 'id', '?')}"
+    )
 
 
 async def send_fancy_levelup(destination, user, level, new_title=None, next_title=None):
@@ -78,22 +163,51 @@ class Leveling(GuildCog):
     def __init__(self, bot):
         logger.info("Initializing Leveling Cog")
         self.bot = bot
+        self.level_role_mapping = {}
+        self.level_role_overrides = {}
         self.init_db()
+        self._refresh_role_mapping()
 
     def init_db(self):
         logger.info("Initializing XP database")
-        migrate_database(XP_DB, LEVELING_MIGRATIONS, "xp_users.db")
+        migrate_database(XP_DB, LEVEL_ROLE_MIGRATIONS, "xp_users.db")
+
+    def _refresh_role_mapping(self):
+        """Reload DB overrides on top of env/constants defaults."""
+        overrides = {}
+        try:
+            with closing(open_db(XP_DB)) as conn:
+                rows = conn.execute(
+                    "SELECT level, role_id FROM level_roles ORDER BY level"
+                ).fetchall()
+            overrides = {int(level): int(role_id) for level, role_id in rows}
+        except Exception:
+            logger.exception("Could not load level role overrides; using defaults")
+        mapping = _default_role_mapping()
+        mapping.update(overrides)
+        self.level_role_overrides = overrides
+        self.level_role_mapping = mapping
+        return mapping
+
+    def _role_mapping(self):
+        mapping = getattr(self, "level_role_mapping", None)
+        if mapping is None:
+            return _default_role_mapping()
+        return mapping
 
     async def check_and_assign_roles(self, member, new_level):
         target = None
-        for level_req, role_id in sorted(LEVEL_ROLE_MAPPING.items(), reverse=True):
+        mapping = self._role_mapping()
+        for level_req, role_id in sorted(mapping.items(), reverse=True):
             if new_level >= level_req:
                 target = member.guild.get_role(role_id)
                 if target:
                     break
         if not target:
             return "skipped"
-        levels = set(LEVEL_ROLE_MAPPING.values())
+        # Include default role IDs so overriding a level mapping still cleans
+        # up roles granted under the old mapping.
+        levels = set(mapping.values()) | set(_default_role_mapping().values())
         obsolete = [role for role in member.roles if role.id in levels and role.id != target.id]
         needs_target = all(role.id != target.id for role in member.roles)
         if not obsolete and not needs_target:
@@ -248,6 +362,222 @@ class Leveling(GuildCog):
                 next_title=get_title_for_level(new_level + 1),
             )
         return amount
+
+    @staticmethod
+    def _adjust_user_xp(user_id, mode, amount):
+        with closing(open_db(XP_DB)) as conn, conn:
+            c = conn.cursor()
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute(
+                "SELECT xp, level, prestige FROM user_xp WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if row:
+                old_xp, old_level, prestige = row
+                old_xp = max(0, int(old_xp or 0))
+                old_level = int(old_level or 1)
+                exists = True
+            else:
+                old_xp, old_level, prestige = 0, 1, 0
+                exists = False
+            if mode == "add":
+                new_xp = old_xp + amount
+            elif mode == "remove":
+                new_xp = old_xp - amount
+            else:  # set
+                new_xp = amount
+            new_xp = max(0, min(MAX_XP, int(new_xp)))
+            new_level = xp_level_for(new_xp)
+            if exists:
+                c.execute(
+                    "UPDATE user_xp SET xp = ?, level = ? WHERE user_id = ?",
+                    (new_xp, new_level, user_id),
+                )
+            else:
+                c.execute(
+                    """INSERT INTO user_xp
+                       (user_id, xp, level, prestige, last_message_ts)
+                       VALUES (?, ?, ?, ?, NULL)""",
+                    (user_id, new_xp, new_level, prestige),
+                )
+            return {
+                "old_xp": old_xp,
+                "old_level": old_level,
+                "new_xp": new_xp,
+                "new_level": new_level,
+                "prestige": prestige or 0,
+                "created": not exists,
+            }
+
+    @commands.command(
+        name="adminxp", aliases=["admin_xp", "xp_adjust", "xpadmin", "xp"]
+    )
+    @commands.has_permissions(manage_guild=True)
+    async def adminxp(self, ctx, action: str, member: discord.Member, amount: int):
+        """Adjust a member's XP with add, remove, or set (Manage Server)."""
+        mode = str(action or "").strip().lower()
+        if mode not in ("add", "remove", "set"):
+            await ctx.send("Use `!adminxp add|remove|set <member> <amount>`.")
+            return
+        try:
+            amount = int(amount)
+        except (TypeError, ValueError):
+            await ctx.send("Amount must be a whole number.")
+            return
+        member_guild = getattr(member, "guild", None)
+        ctx_guild = getattr(ctx, "guild", None)
+        if (
+            member_guild is not None
+            and ctx_guild is not None
+            and getattr(member_guild, "id", None) != getattr(ctx_guild, "id", None)
+        ):
+            await ctx.send("That member is not in this server.")
+            return
+        if amount < 0:
+            await ctx.send("Amount cannot be negative.")
+            return
+        amount = min(int(amount), MAX_XP_ADJUST)
+        result = await _writer.run(self._adjust_user_xp, member.id, mode, amount)
+        role_status = "unchanged"
+        if result["old_level"] != result["new_level"]:
+            try:
+                role_status = await self.check_and_assign_roles(
+                    member, result["new_level"]
+                )
+            except Exception:
+                logger.exception("Admin XP role sync failed for %s", member.id)
+                role_status = "failed"
+        delta = result["new_xp"] - result["old_xp"]
+        actor = _actor_label(ctx)
+        logger.info(
+            "adminxp actor=%s action=%s target=%s amount=%s old_xp=%s new_xp=%s "
+            "old_level=%s new_level=%s role=%s",
+            actor,
+            mode,
+            member.id,
+            amount,
+            result["old_xp"],
+            result["new_xp"],
+            result["old_level"],
+            result["new_level"],
+            role_status,
+        )
+        message = (
+            f"⚙️ {actor} used `{mode}` on {_member_label(member)}: "
+            f"XP {result['old_xp']:,} → {result['new_xp']:,} ({delta:+,}), "
+            f"level {result['old_level']} → {result['new_level']}."
+        )
+        if role_status == "updated":
+            message += " Roles updated."
+        elif role_status == "failed":
+            message += " Role update failed."
+        await ctx.send(message)
+
+    @commands.command(name="levelrole", aliases=["levelroles"])
+    @commands.has_permissions(manage_guild=True)
+    async def levelrole(self, ctx, action: str = "list", level: str = None, role: str = None):
+        """View or override level-to-role mappings (Manage Server)."""
+        mode = str(action or "list").strip().lower()
+        if mode in ("list", "show"):
+            mapping = self._role_mapping()
+            overrides = getattr(self, "level_role_overrides", {})
+            if not mapping:
+                await ctx.send("No level roles are configured.")
+                return
+            lines = ["**Level role mapping**"]
+            for lvl in sorted(mapping):
+                rid = mapping[lvl]
+                source = "custom" if lvl in overrides else "default"
+                lines.append(f"Level {lvl}: <@&{rid}> (`{rid}`) — {source}")
+            lines.append(
+                "Override with `!levelrole set <level> <role>`, remove an override "
+                "with `!levelrole clear <level>`, or reset all with `!levelrole reset`."
+            )
+            for chunk in split_message("\n".join(lines)):
+                await ctx.send(chunk)
+            return
+        if mode in ("reset", "clearall"):
+            with closing(open_db(XP_DB)) as conn, conn:
+                conn.execute("DELETE FROM level_roles")
+            self._refresh_role_mapping()
+            logger.info("levelrole reset actor=%s", _actor_label(ctx))
+            await ctx.send(
+                f"⚙️ {_actor_label(ctx)} reset all level role overrides to defaults."
+            )
+            return
+        if mode in ("set", "clear", "remove", "delete"):
+            if level is None:
+                await ctx.send(
+                    "Use `!levelrole set <level> <role>` or `!levelrole clear <level>`."
+                )
+                return
+            try:
+                level_number = int(str(level).strip())
+            except ValueError:
+                await ctx.send("Level must be a whole number.")
+                return
+            if level_number < 0:
+                await ctx.send("Level cannot be negative.")
+                return
+            if mode == "set":
+                if role is None:
+                    await ctx.send("Use `!levelrole set <level> <role>`.")
+                    return
+                try:
+                    role_id = parse_role_id(role)
+                except ValueError as exc:
+                    await ctx.send(str(exc))
+                    return
+                with closing(open_db(XP_DB)) as conn, conn:
+                    conn.execute(
+                        """INSERT INTO level_roles (level, role_id, updated_at)
+                           VALUES (?, ?, CURRENT_TIMESTAMP)
+                           ON CONFLICT(level) DO UPDATE SET
+                               role_id = excluded.role_id,
+                               updated_at = CURRENT_TIMESTAMP""",
+                        (level_number, role_id),
+                    )
+                self._refresh_role_mapping()
+                logger.info(
+                    "levelrole set actor=%s level=%s role=%s",
+                    _actor_label(ctx),
+                    level_number,
+                    role_id,
+                )
+                await ctx.send(
+                    f"⚙️ {_actor_label(ctx)} set level {level_number} role to "
+                    f"<@&{role_id}> (`{role_id}`)."
+                )
+                return
+            with closing(open_db(XP_DB)) as conn, conn:
+                cursor = conn.execute(
+                    "DELETE FROM level_roles WHERE level = ?", (level_number,)
+                )
+                removed = cursor.rowcount
+            self._refresh_role_mapping()
+            default_mapping = _default_role_mapping()
+            if level_number in default_mapping:
+                message = (
+                    f"Cleared custom level {level_number} role; using default "
+                    f"<@&{default_mapping[level_number]}> "
+                    f"(`{default_mapping[level_number]}`)."
+                )
+            elif removed:
+                message = f"Cleared level {level_number} role mapping."
+            else:
+                message = f"No custom mapping was set for level {level_number}."
+            logger.info(
+                "levelrole clear actor=%s level=%s removed=%s",
+                _actor_label(ctx),
+                level_number,
+                removed,
+            )
+            await ctx.send(f"⚙️ {_actor_label(ctx)}: {message}")
+            return
+        await ctx.send(
+            "Use `!levelrole list`, `!levelrole set <level> <role>`, "
+            "`!levelrole clear <level>`, or `!levelrole reset`."
+        )
 
     @commands.Cog.listener()
     async def on_message(self, message):

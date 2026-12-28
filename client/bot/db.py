@@ -7,6 +7,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from bot import adventure_store
 from bot import config
 from bot import notes
 from bot import preferences
@@ -59,6 +60,7 @@ SQLITE_FILES = (
     "insult.db",
     "xp_users.db",
     "quotes.db",
+    adventure_store.resolve_db_path(),
     preferences.resolve_db_path(),
     reminders.resolve_db_path(),
     notes.resolve_db_path(),
@@ -148,6 +150,11 @@ def startup_database_specs() -> tuple[DatabaseSpec, ...]:
             "chat_history.db", config.CHAT_HISTORY_DB, CHAT_HISTORY_MIGRATIONS
         ),
         DatabaseSpec("quotes.db", "quotes.db", QUOTES_MIGRATIONS),
+        DatabaseSpec(
+            "adventure.db",
+            adventure_store.resolve_db_path(),
+            adventure_store.ADVENTURE_MIGRATIONS,
+        ),
         DatabaseSpec("macros.db", MACRO_DB, MACROS_MIGRATIONS),
         DatabaseSpec("news_agent.db", NEWS_DB, NEWS_DB_MIGRATIONS),
         DatabaseSpec("insult.db", INSULT_DB, INSULT_DB_MIGRATIONS),

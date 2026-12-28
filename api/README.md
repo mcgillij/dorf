@@ -18,7 +18,9 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
 - `POST /api/fetch_response` takes `{"unique_id": ...}` and returns `{"response": ...}`
   or HTTP 504 after 125 seconds. Pet answers can be fetched again for one hour.
 - Mobile results include `speech_on_demand: true`. **Service health** and **GPU load** also return a `card` with a Unix timestamp (`checked_at`) and labeled readings. Service health checks the worker’s `SERVICE_URLS`, or Dorf API/Redis and Whisper when the list is empty.
-- `GET /api/pet/requests/{unique_id}` reports the mobile request’s stage. While running, it can be `queued`, `working`, `checking_services`, or `checking_gpu`. The published reply determines `ready` or `failed`. Expired or unknown IDs return HTTP 404.
+- `GET /api/pet/requests/{unique_id}` reports the mobile request’s stage. While running, it can be `queued`, `working`, `checking_services`, `checking_gpu`, or `generating`; the published reply determines `ready`, `failed`, or `cancelled`. Expired or unknown IDs return HTTP 404. Existing mobile stage values stay compatible.
+- `GET /api/requests/{unique_id}` is the authenticated unified request view for desktop and mobile. It returns the stage plus `queued_at`, `started_at`, `updated_at`, `finished_at`, `elapsed_seconds`, `source`/`client`, `queue`, bounded `queue_position` and `queue_depth`, result readiness (`result_status`, `result_ready`, `result_available`), cancellation state, and TTS state (`tts_queued`, `tts_generating`, `tts_ready`, `tts_failed`, `tts_cancelled`). The worker writes rich timing to `request_stage:{id}`; mobile `pet_stage:{id}` keeps its plain string values.
+- `POST /api/pet/requests/{unique_id}/cancel` (aliases `POST /api/requests/{unique_id}/cancel` and `DELETE /api/requests/{unique_id}`) atomically removes a pending or in-flight job from the queue/inflight lists, stores `request_cancel:{id}` with a TTL, marks the stage `cancelled`, and writes a cancellation result (`pet_result` with `cancelled: true` or an empty `pet_response`) without overwriting a ready answer. It returns HTTP 202; repeating it returns HTTP 202 with `already_cancelled`. Ready/finished requests return HTTP 409, and unknown/expired IDs return HTTP 404. The bot worker checks the marker before the model call, before publishing, and before TTS synthesis, then cleans the marker.
 - `POST /api/pet/requests/{unique_id}/speech` schedules audio for a saved mobile reply and returns HTTP 202. Repeated requests share the pending job or cached audio. Unknown or expired replies return HTTP 404.
   A missing file can be regenerated. After synthesis fails, wait 15 seconds
   before retrying. Earlier retries receive HTTP 429 and a `Retry-After` header.
@@ -41,6 +43,7 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   HTTP 200 and `redis: true`. `just check` uses these deep checks and skips
   unconfigured optional components.
 - `GET /api/pet/status` checks access, Redis, and both pet reply workers for Android’s **Test** button. It returns HTTP 503 when authentication is unconfigured or a reply worker is unavailable.
+- `GET /api/version` (alias `GET /api/v1/version`) returns the API version, git SHA, contract schema version, and advertised features. `GET /api/capabilities` (alias `GET /api/v1/capabilities`) returns feature flags (`request_cancel`, `unified_stages`, `streaming: false`, `tts_on_demand`) and limits (prompt/body/follow-up limits, queue limits, TTLs) so clients can feature-gate new behavior without changing `/api/pet/status`. Existing `/api`, `/api/health`, and `/api/status` paths keep working.
 
 ## API contract
 
@@ -65,8 +68,8 @@ The API reads this file relative to `main.py`.
 | `REDIS_DB` | no (default `0`) | Must match the client. |
 | `DORF_API_TOKEN` | recommended | Set the same value for Godot, which sends it as `X-Dorf-Token`. Clients with this token can still use the API directly. |
 | `DORF_TAILSCALE_LOGIN` | for Android | Exact login of the allowed Tailscale user. Serve supplies the identity header. |
-| `DORF_API_VERSION` | no | Overrides the API version reported by `/api/health`. |
-| `GIT_SHA` / `DORF_GIT_SHA` | no | Overrides the git SHA reported by `/api/health`; otherwise read best-effort from `.git`. |
+| `DORF_API_VERSION` | no | Overrides the API version reported by `/api/health`, `/api/version`, and `/api/capabilities`. |
+| `GIT_SHA` / `DORF_GIT_SHA` | no | Overrides the git SHA reported by `/api/health` and `/api/version`; otherwise read best-effort from `.git`. |
 | `WHISPER_URL` | no | Enables the optional Whisper HTTP health component (short timeout). |
 | `LMSTUDIO_URL` / `LM_STUDIO_URL` / `LMSTUDIO_HOST` / `LLM_HOST` | no | Enables the optional model endpoint health component (short timeout). |
 | `TTS_PROVIDER` | no | Adds this provider name to the optional TTS readiness lookup (default `kokoro` from the shared contract). |

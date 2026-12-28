@@ -929,6 +929,23 @@ EMOJI_MIGRATIONS = (
             )
         """,
     ),
+    Migration(
+        3,
+        "create_emoji_daily_user",
+        sql="""
+            CREATE TABLE IF NOT EXISTS emoji_daily_user (
+                user_id INTEGER NOT NULL,
+                emoji TEXT NOT NULL,
+                day TEXT NOT NULL,
+                usage_count INTEGER NOT NULL,
+                PRIMARY KEY(user_id, emoji, day)
+            );
+            CREATE INDEX IF NOT EXISTS emoji_daily_user_user_day
+            ON emoji_daily_user(user_id, day);
+            CREATE INDEX IF NOT EXISTS emoji_daily_user_day_emoji
+            ON emoji_daily_user(day, emoji)
+        """,
+    ),
 )
 
 FACTION_MIGRATIONS = (

@@ -20,6 +20,20 @@ redis.call('LREM', KEYS[1], -1, ARGV[1])
 return 1
 """
 
+# Consumers pop from the right end of the queue, so RPUSH puts a retry at the
+# front where the next claim picks it up before later chunks.
+_SETTLE_PRIORITY = """
+if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
+if KEYS[2] and (not KEYS[3] or redis.call('EXISTS', KEYS[3]) == 0) then
+    redis.call('RPUSH', KEYS[2], ARGV[2])
+    if KEYS[3] then redis.call('SET', KEYS[3], '1', 'EX', 86400) end
+    local limit = tonumber(ARGV[3])
+    if limit > 0 then redis.call('LTRIM', KEYS[2], -limit, -1) end
+end
+redis.call('LREM', KEYS[1], -1, ARGV[1])
+return 1
+"""
+
 
 class SpeechQueue:
     def __init__(self, redis, name: str, stage: str):
@@ -43,11 +57,13 @@ class SpeechQueue:
         *,
         limit: int = 0,
         marker: str | None = None,
+        priority: bool = False,
     ) -> None:
         keys = [self.inflight, destination] if destination is not None else [self.inflight]
         if marker is not None:
             keys.append(marker)
-        await self.redis.eval(_SETTLE, len(keys), *keys, raw, payload, limit)
+        script = _SETTLE_PRIORITY if priority else _SETTLE
+        await self.redis.eval(script, len(keys), *keys, raw, payload, limit)
 
     async def dead_letter(
         self, raw: str, reason: str, job=None, extra: dict | None = None

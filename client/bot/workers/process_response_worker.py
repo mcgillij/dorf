@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -15,6 +16,7 @@ from stat import S_ISREG
 from bot import history, memory, preferences
 from bot.log_context import raw_request_id, request_id_context
 from bot.config import discord_diagnostics_allowed
+from bot.contract import CONTRACT
 from bot.constants import (
     DERF_RESPONSE_KEY,
     DERF_RESPONSE_KEY_PREFIX,
@@ -61,12 +63,25 @@ _PET_AUDIO_SWEEP_INTERVAL_S = 60
 _PET_AUDIO_GRACE_S = 60
 _RESPONSE_TTL_S = RESPONSE_TTL_S
 _WORKER_READY_TTL_S = WORKER_READY_TTL_S
+REQUEST_STAGE_KEY_PREFIX = CONTRACT["key_prefixes"]["request_stage"]
+REQUEST_CANCEL_KEY_PREFIX = CONTRACT["key_prefixes"]["request_cancel"]
+REQUEST_STAGE_TTL_S = CONTRACT["limits"]["request_stage_ttl_s"]
+REQUEST_CANCEL_TTL_S = CONTRACT["limits"]["request_cancel_ttl_s"]
+_REQUEST_STAGE_TTL_S = REQUEST_STAGE_TTL_S
+_REQUEST_CANCEL_TTL_S = REQUEST_CANCEL_TTL_S
 _CLEAR_READINESS = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end
 """
 _JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
-_PUBLISH_RESULT = """
+_PUBLISH_RESULT = f"""
 if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
+local ok, task = pcall(cjson.decode, ARGV[1])
+if ok and type(task) == 'table' and task.unique_id then
+    if redis.call('EXISTS', '{REQUEST_CANCEL_KEY_PREFIX}:' .. tostring(task.unique_id)) == 1 then
+        redis.call('LREM', KEYS[1], -1, ARGV[1])
+        return 0
+    end
+end
 if redis.call('EXISTS', KEYS[3]) == 0 then
     if KEYS[4] then redis.call('LPUSH', KEYS[4], ARGV[4]) end
     redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
@@ -79,6 +94,170 @@ return 1
 """
 
 
+async def _maybe_await(value):
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+def _decode_stage(value) -> dict:
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    if not isinstance(value, str) or not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+async def _read_request_stage(redis, unique_id: str) -> dict:
+    getter = getattr(redis, "get", None)
+    if getter is None:
+        return {}
+    try:
+        value = await _maybe_await(getter(f"{REQUEST_STAGE_KEY_PREFIX}:{unique_id}"))
+    except Exception:
+        return {}
+    return _decode_stage(value)
+
+
+async def _write_request_stage(redis, unique_id: str, stage: dict) -> bool:
+    setter = getattr(redis, "set", None)
+    if setter is None:
+        return False
+    try:
+        await _maybe_await(
+            setter(
+                f"{REQUEST_STAGE_KEY_PREFIX}:{unique_id}",
+                json.dumps(stage),
+                ex=REQUEST_STAGE_TTL_S,
+            )
+        )
+        return True
+    except Exception:
+        logger.warning(
+            "response_worker.stage_write_failed unique_id=%s", unique_id, exc_info=True
+        )
+        return False
+
+
+async def _record_stage(
+    redis,
+    unique_id: str,
+    *,
+    stage: str | None = None,
+    source: str | None = None,
+    queue: str | None = None,
+    queued_at: float | None = None,
+    started_at: float | None = None,
+    finished_at: float | None = None,
+    cancelled: bool | None = None,
+    cancel_reason: str | None = None,
+    error: str | None = None,
+    tts_status: str | None = None,
+    create: bool = False,
+    allow_terminal: bool = False,
+) -> bool:
+    existing = await _read_request_stage(redis, unique_id)
+    if not existing:
+        if not create:
+            return False
+        existing = {}
+    existing_stage = existing.get("stage")
+    already_cancelled = existing.get("cancelled") is True or existing_stage == "cancelled"
+    if already_cancelled and not allow_terminal:
+        if stage is not None and stage != "cancelled":
+            return False
+        if tts_status is not None and tts_status != "tts_cancelled":
+            return False
+    if existing_stage in ("ready", "failed") and not allow_terminal:
+        if stage is not None and stage != existing_stage:
+            return False
+    now = time.time()
+    existing.setdefault("request_id", unique_id)
+    if stage is not None:
+        existing["stage"] = stage
+        if stage != "queued":
+            existing.pop("queue_position", None)
+            existing.pop("queue_depth", None)
+    if source is not None:
+        existing["source"] = source
+        existing["client"] = source
+    elif existing.get("source") is not None and existing.get("client") is None:
+        existing["client"] = existing["source"]
+    if queue is not None:
+        existing["queue"] = queue
+    if queued_at is not None and existing.get("queued_at") is None:
+        existing["queued_at"] = queued_at
+    if started_at is not None and existing.get("started_at") is None:
+        existing["started_at"] = started_at
+    if finished_at is not None:
+        existing["finished_at"] = finished_at
+    if cancelled is not None:
+        existing["cancelled"] = bool(cancelled)
+    if cancel_reason is not None:
+        existing["cancel_reason"] = cancel_reason
+    if error is not None:
+        existing["error"] = error
+    elif stage == "ready":
+        existing.pop("error", None)
+    if tts_status is not None:
+        existing["tts_status"] = tts_status
+        existing["tts_stage"] = tts_status
+        existing["tts_updated_at"] = now
+    existing["updated_at"] = now
+    return await _write_request_stage(redis, unique_id, existing)
+
+
+async def _cancel_requested(redis, unique_id: str) -> bool:
+    exists = getattr(redis, "exists", None)
+    if exists is None:
+        return False
+    return bool(await _maybe_await(exists(f"{REQUEST_CANCEL_KEY_PREFIX}:{unique_id}")))
+
+
+async def _clear_cancel_marker(redis, unique_id: str) -> None:
+    deleter = getattr(redis, "delete", None)
+    if deleter is None:
+        return
+    try:
+        await _maybe_await(deleter(f"{REQUEST_CANCEL_KEY_PREFIX}:{unique_id}"))
+    except Exception:
+        logger.warning(
+            "response_worker.cancel_marker_cleanup_failed unique_id=%s",
+            unique_id,
+            exc_info=True,
+        )
+
+
+async def _settle_cancelled(queue, raw: str, unique_id: str, source: str | None, *, tts: bool = False) -> None:
+    try:
+        await queue.settle(raw)
+    except Exception:
+        logger.warning(
+            "response_worker.cancel_settle_failed unique_id=%s", unique_id, exc_info=True
+        )
+    if tts:
+        await _record_stage(
+            queue.redis, unique_id, tts_status="tts_cancelled", create=False
+        )
+    else:
+        await _record_stage(
+            queue.redis,
+            unique_id,
+            stage="cancelled",
+            source=source,
+            cancelled=True,
+            cancel_reason="client_cancelled",
+            finished_at=time.time(),
+            create=True,
+            allow_terminal=True,
+        )
+    await _clear_cancel_marker(queue.redis, unique_id)
+
+
 async def _record_invalid_job(queue, raw):
     record = {"raw": raw, "queue": queue.name, "stage": queue.stage, "dead_reason": "invalid_job"}
     await queue.settle(raw, VOICE_RESPONSE_DEAD_QUEUE, json.dumps(record), limit=200)
@@ -89,7 +268,9 @@ async def _publish_result(queue, raw, key, value, ttl, *, marker=None, pet_audio
     keys = [queue.inflight, key, marker or key]
     if pet_audio is not None:
         keys.append(PET_TTS_QUEUE)
-    await queue.redis.eval(_PUBLISH_RESULT, len(keys), *keys, raw, value, ttl, pet_audio or "")
+    return await queue.redis.eval(
+        _PUBLISH_RESULT, len(keys), *keys, raw, value, ttl, pet_audio or ""
+    )
 
 
 async def _answer_request(queue, raw, response_key_prefix, bot):
@@ -127,6 +308,9 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
                 json.dumps({"response": "", "speech_on_demand": True}),
                 nx=True, ex=_RESPONSE_TTL_S,
             )
+            await _record_stage(
+                queue.redis, mobile_id, stage="failed", error="invalid_job", create=False
+            )
         await _record_invalid_job(queue, raw)
         return
 
@@ -137,11 +321,40 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         return
 
     started = time.time()
+    source = task.get("source")
+    pet_source = source in ("godot", "android")
+    if await _cancel_requested(queue.redis, unique_id):
+        logger.info(
+            "response_worker.cancelled queue=%s unique_id=%s stage=before_start",
+            queue.name, unique_id,
+        )
+        await _settle_cancelled(queue, raw, unique_id, source)
+        return
+
     persona = getattr(bot, "persona", None) or (
         "nic" if response_key_prefix == NIC_RESPONSE_KEY else "derf"
     )
-    source = task.get("source")
-    pet_source = source in ("godot", "android")
+    # Only the trusted Discord/API producers set this flag. Older jobs and
+    # requests from the unauthenticated desktop mode get public tools only.
+    allow_diagnostics = task.get("allow_diagnostics") is True
+    if "source" not in task:
+        allow_diagnostics = allow_diagnostics and discord_diagnostics_allowed(task.get("discord_author_id"))
+    check = CHECKS.get(message.strip().casefold()) if mobile and allow_diagnostics and not context else None
+    start_stage = check[0] if check else "working"
+    if pet_source:
+        await _record_stage(
+            queue.redis,
+            unique_id,
+            stage=start_stage,
+            source=source,
+            queue=queue.name,
+            queued_at=queued_at,
+            started_at=started,
+            create=True,
+        )
+        if mobile:
+            await queue.redis.set(f"{PET_STAGE_KEY_PREFIX}:{unique_id}", start_stage, ex=_RESPONSE_TTL_S)
+
     scope = None
     has_prior = False
     try:
@@ -188,14 +401,6 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
             user_preferences = None
     tool_context = build_tool_context(task, persona, user_preferences)
 
-    # Only the trusted Discord/API producers set this flag. Older jobs and
-    # requests from the unauthenticated desktop mode get public tools only.
-    allow_diagnostics = task.get("allow_diagnostics") is True
-    if "source" not in task:
-        allow_diagnostics = allow_diagnostics and discord_diagnostics_allowed(task.get("discord_author_id"))
-    check = CHECKS.get(message.strip().casefold()) if mobile and allow_diagnostics and not context else None
-    if mobile:
-        await queue.redis.set(f"{PET_STAGE_KEY_PREFIX}:{unique_id}", check[0] if check else "working", ex=_RESPONSE_TTL_S)
     question = message
     if context and not has_prior:
         message = (
@@ -270,6 +475,15 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
     remaining = min(120, deadline - started)
     card = None
     collected_tool_links: list[str] = []
+    if await _cancel_requested(queue.redis, unique_id):
+        logger.info(
+            "response_worker.cancelled queue=%s unique_id=%s stage=before_model",
+            queue.name, unique_id,
+        )
+        await _settle_cancelled(queue, raw, unique_id, source)
+        return
+    if pet_source and check is None:
+        await _record_stage(queue.redis, unique_id, stage="generating", create=False)
     try:
         if remaining <= 0:
             raise TimeoutError
@@ -286,10 +500,19 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
             queue.name, unique_id, type(e).__name__,
         )
         response, card = "", None
+    answer_ok = isinstance(response, str) and bool(response.strip())
     logger.info(
         "response_worker.finished queue=%s unique_id=%s wait_s=%.3f execution_s=%.3f",
         queue.name, unique_id, max(0, started - queued_at), time.time() - started,
     )
+
+    if await _cancel_requested(queue.redis, unique_id):
+        logger.info(
+            "response_worker.cancelled queue=%s unique_id=%s stage=before_publish",
+            queue.name, unique_id,
+        )
+        await _settle_cancelled(queue, raw, unique_id, source)
+        return
 
     pet_audio = None
     if task.get("source") == "godot":
@@ -309,7 +532,26 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
         response = json.dumps(result)
         response_key_prefix = "pet_result"
     key = f"{response_key_prefix}:{unique_id}"
-    await _publish_result(queue, raw, key, response, _RESPONSE_TTL_S, marker=marker, pet_audio=pet_audio)
+    published = await _publish_result(queue, raw, key, response, _RESPONSE_TTL_S, marker=marker, pet_audio=pet_audio)
+    if isinstance(published, int) and published == 0:
+        if await _cancel_requested(queue.redis, unique_id):
+            logger.info(
+                "response_worker.cancelled queue=%s unique_id=%s stage=publish_rejected",
+                queue.name, unique_id,
+            )
+            await _settle_cancelled(queue, raw, unique_id, source)
+            return
+    if pet_source:
+        await _record_stage(
+            queue.redis,
+            unique_id,
+            stage="ready" if answer_ok else "failed",
+            finished_at=time.time(),
+            error=None if answer_ok else "empty_response",
+            create=False,
+        )
+        if pet_audio is not None:
+            await _record_stage(queue.redis, unique_id, tts_status="tts_queued", create=False)
 
 
 async def process_response_queue(queue_name, response_key_prefix, bot):
@@ -417,8 +659,15 @@ async def _sweep_pet_audio(redis) -> None:
 # A stale retry and a new attempt use the same filename. Only the holder
 # of the current request marker may publish. Desktop jobs have no marker,
 # and old mobile jobs used the literal "1" instead of an attempt ID.
-_PUBLISH_SPEECH = """
+_PUBLISH_SPEECH = f"""
 if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
+local ok, task = pcall(cjson.decode, ARGV[1])
+if ok and type(task) == 'table' and task.unique_id then
+    if redis.call('EXISTS', '{REQUEST_CANCEL_KEY_PREFIX}:' .. tostring(task.unique_id)) == 1 then
+        redis.call('LREM', KEYS[1], -1, ARGV[1])
+        return 0
+    end
+end
 local current = redis.call('GET', KEYS[3]) or ''
 local matches = current == ARGV[4] or (current == '1' and ARGV[4] == '')
 local published = 0
@@ -445,12 +694,22 @@ async def _serve_pet_tts(queue, raw):
         await _record_invalid_job(queue, raw)
         return
 
+    if await _cancel_requested(queue.redis, unique_id):
+        logger.info("response_worker.pet_tts_cancelled unique_id=%s stage=before_start", unique_id)
+        await _settle_cancelled(queue, raw, unique_id, None, tts=True)
+        return
+
     key = f"{PET_TTS_KEY_PREFIX}:{unique_id}"
     if await queue.redis.exists(key):
         await queue.settle(raw)
         return
     status = "failed"
     if response.strip() and time.time() < expires_at:
+        if await _cancel_requested(queue.redis, unique_id):
+            logger.info("response_worker.pet_tts_cancelled unique_id=%s stage=before_synthesis", unique_id)
+            await _settle_cancelled(queue, raw, unique_id, None, tts=True)
+            return
+        await _record_stage(queue.redis, unique_id, tts_status="tts_generating", create=False)
         path = _pet_audio_directory() / f"pet_{unique_id}.wav"
         try:
             if not await asyncio.to_thread(_valid_wav, path):
@@ -486,10 +745,25 @@ async def _serve_pet_tts(queue, raw):
                 ttl=PET_TTS_ERROR_TTL_S,
                 extra={"unique_id": unique_id},
             )
+    if await _cancel_requested(queue.redis, unique_id):
+        logger.info("response_worker.pet_tts_cancelled unique_id=%s stage=before_publish", unique_id)
+        await _settle_cancelled(queue, raw, unique_id, None, tts=True)
+        return
     published = await queue.redis.eval(
         _PUBLISH_SPEECH, 3, queue.inflight, key, f"pet_tts_requested:{unique_id}",
         raw, status, PET_TTS_TTL_S, attempt,
     )
+    if not published and await _cancel_requested(queue.redis, unique_id):
+        logger.info("response_worker.pet_tts_cancelled unique_id=%s stage=publish_rejected", unique_id)
+        await _settle_cancelled(queue, raw, unique_id, None, tts=True)
+        return
+    if published:
+        await _record_stage(
+            queue.redis,
+            unique_id,
+            tts_status="tts_failed" if status == "failed" else "tts_ready",
+            create=False,
+        )
     if published and status != "failed":
         logger.info("response_worker.pet_tts_ready unique_id=%s", unique_id)
 

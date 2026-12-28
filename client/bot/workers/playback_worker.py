@@ -3,6 +3,7 @@ import os
 import time
 import discord
 import logging
+from dataclasses import dataclass, field
 from bot import voice_ops
 from bot.config import AvatarState
 from bot.log_context import raw_request_id, request_id_context
@@ -15,6 +16,112 @@ from bot.workers.stop_flags import stop_requested
 
 logger = logging.getLogger(__name__)
 _RECONNECT_TIMEOUT_S = 15.0
+_ORDER_GAP_TIMEOUT_S = float(os.getenv("PLAYBACK_ORDER_GAP_TIMEOUT_S", "2.0"))
+_ORDER_DEFER_SLEEP_S = 0.05
+_ORDER_STATE_MAX = 256
+_ORDER_STATE_IDLE_S = 300.0
+
+
+@dataclass
+class _PlaybackOrderState:
+    expected: int = 1
+    gap_since: float | None = None
+    last_seen: float = 0.0
+    ahead: set[int] = field(default_factory=set)
+
+
+class PlaybackOrderer:
+    """Enforce ascending chunk playback per (trace_id, unique_id).
+
+    Out-of-order chunks are rotated back onto the queue until the missing
+    earlier chunk arrives. If a gap persists for ``gap_timeout_s`` (for
+    example because a chunk failed synthesis and was dead-lettered), the
+    missing line numbers are skipped and later chunks continue in order.
+    Duplicate/stale chunks are dropped without replaying audio.
+    """
+
+    def __init__(self, *, gap_timeout_s: float | None = None, clock=time.monotonic):
+        self.gap_timeout_s = (
+            _ORDER_GAP_TIMEOUT_S if gap_timeout_s is None else float(gap_timeout_s)
+        )
+        self._clock = clock
+        self._states: dict[tuple[str, str], _PlaybackOrderState] = {}
+
+    @staticmethod
+    def _key(job: PlaybackJob) -> tuple[str, str]:
+        return (job.speech.trace_id, job.unique_id)
+
+    def _prune(self, now: float) -> None:
+        if len(self._states) < _ORDER_STATE_MAX:
+            return
+        stale = [
+            key
+            for key, state in self._states.items()
+            if now - state.last_seen > _ORDER_STATE_IDLE_S
+        ]
+        for key in stale:
+            self._states.pop(key, None)
+        if len(self._states) >= _ORDER_STATE_MAX:
+            oldest = min(self._states, key=lambda key: self._states[key].last_seen)
+            self._states.pop(oldest, None)
+
+    def _state(self, key: tuple[str, str], now: float) -> _PlaybackOrderState:
+        state = self._states.get(key)
+        if state is None:
+            state = _PlaybackOrderState(last_seen=now)
+            self._states[key] = state
+        state.last_seen = now
+        return state
+
+    def classify(self, job: PlaybackJob) -> str:
+        now = self._clock()
+        self._prune(now)
+        state = self._state(self._key(job), now)
+        line = job.line_number
+        if line < state.expected:
+            return "duplicate"
+        if line == state.expected:
+            state.gap_since = None
+            return "play"
+        state.ahead.add(line)
+        if state.gap_since is None:
+            state.gap_since = now
+            logger.info(
+                "playback_worker.chunk_wait trace_id=%s unique_id=%s expected_line=%s received_line=%s",
+                job.speech.trace_id,
+                job.unique_id,
+                state.expected,
+                line,
+            )
+        if now - state.gap_since >= self.gap_timeout_s:
+            # After a bounded wait, skip the permanently missing lines but
+            # still play observed later chunks from the lowest line up.
+            if line > min(state.ahead):
+                return "defer"
+            logger.warning(
+                "playback_worker.chunk_gap_skipped trace_id=%s unique_id=%s missing_lines=%s-%s received_line=%s",
+                job.speech.trace_id,
+                job.unique_id,
+                state.expected,
+                line - 1,
+                line,
+            )
+            state.ahead.discard(line)
+            state.expected = line
+            state.gap_since = None
+            return "play"
+        return "defer"
+
+    def complete(self, job: PlaybackJob) -> None:
+        now = self._clock()
+        state = self._state(self._key(job), now)
+        if job.line_number >= state.expected:
+            state.expected = job.line_number + 1
+            state.ahead = {
+                line for line in state.ahead if line >= state.expected
+            }
+        state.gap_since = None
+        state.last_seen = now
 
 
 class PlaybackError(RuntimeError):
@@ -235,22 +342,38 @@ async def _play_connected(session, voice_client, channel, job: PlaybackJob) -> b
     return played
 
 
+def _remove_opus_file(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.warning(
+            "playback_worker.opus_cleanup_failed opus_path=%s",
+            path,
+            exc_info=True,
+        )
+
+
 async def playback_task(bot_instance, queue_name):
     """Play each claimed request once and record interrupted or failed playback."""
     queue = SpeechQueue(async_redis_client, queue_name, "playback")
+    orderer = PlaybackOrderer()
     while True:
         try:
             raw, interrupted = await queue.receive()
             if raw is None:
                 continue
             with request_id_context(raw_request_id(raw)):
-                await _process_playback_job(queue, raw, interrupted, bot_instance)
+                await _process_playback_job(
+                    queue, raw, interrupted, bot_instance, orderer=orderer
+                )
         except Exception:
             logger.exception("playback_worker.loop_error queue=%s", queue_name)
             await asyncio.sleep(1)  # Avoid spamming on continuous errors
 
 
-async def _process_playback_job(queue, raw, interrupted, bot_instance):
+async def _process_playback_job(queue, raw, interrupted, bot_instance, *, orderer=None):
     try:
         job = PlaybackJob.decode(
             raw, room=bot_instance.voice_session.room, persona=bot_instance.persona
@@ -258,6 +381,26 @@ async def _process_playback_job(queue, raw, interrupted, bot_instance):
     except (ValueError, KeyError, TypeError):
         await queue.dead_letter(raw, "invalid_job")
         return
+
+    if orderer is not None:
+        decision = orderer.classify(job)
+        if decision == "duplicate":
+            logger.info(
+                "playback_worker.duplicate_chunk trace_id=%s unique_id=%s line_number=%s",
+                job.speech.trace_id,
+                job.unique_id,
+                job.line_number,
+            )
+            _record_metric("playback_skipped")
+            _remove_opus_file(job.opus_path)
+            await queue.settle(raw)
+            return
+        if decision == "defer":
+            # Rotate the out-of-order chunk to the back of the queue so the
+            # missing earlier chunks can be claimed and played first.
+            await queue.settle(raw, queue.name, raw)
+            await asyncio.sleep(_ORDER_DEFER_SLEEP_S)
+            return
 
     reason = None
     try:
@@ -276,20 +419,13 @@ async def _process_playback_job(queue, raw, interrupted, bot_instance):
         reason = "playback_failed"
         _record_metric("playback_failed")
     finally:
-        try:
-            os.remove(job.opus_path)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            logger.warning(
-                "playback_worker.opus_cleanup_failed opus_path=%s",
-                job.opus_path,
-                exc_info=True,
-            )
+        _remove_opus_file(job.opus_path)
     if reason is None:
         await queue.settle(raw)
     else:
         await queue.dead_letter(raw, reason, job)
+    if orderer is not None:
+        orderer.complete(job)
 
 
 async def playback_derf_task(bot):

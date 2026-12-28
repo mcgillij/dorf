@@ -22,6 +22,49 @@ def test_structured_jobs_keep_destination_persona_and_timestamp(job):
     assert type(job).decode(job.encode(), room=VoiceRoom(1, 99), persona="nic") == job
 
 
+def test_playback_job_preserves_chunk_line_and_defaults_old_payloads():
+    job = PlaybackJob("id", "/tmp/chunk.opus", SPEECH, 3)
+    decoded = PlaybackJob.decode(job.encode(), room=VoiceRoom(1, 99), persona="nic")
+    assert decoded == job
+    assert decoded.line_number == 3
+
+    old_json = json.dumps({
+        **SPEECH.payload(),
+        "unique_id": "id",
+        "opus_path": "/tmp/chunk.opus",
+    })
+    assert PlaybackJob.decode(old_json, room=ROOM, persona="derf").line_number == 1
+    assert PlaybackJob.decode("id|/tmp/chunk.opus", room=ROOM, persona="derf").line_number == 1
+
+    invalid = json.loads(job.encode())
+    invalid["line_number"] = 0
+    with pytest.raises(ValueError, match="line number"):
+        PlaybackJob.decode(json.dumps(invalid), room=ROOM, persona="derf")
+
+
+def test_invalid_tts_line_number_is_rejected():
+    invalid = json.loads(TTSJob("id", 1, "hello", SPEECH).encode())
+    invalid["line_number"] = 0
+    with pytest.raises(ValueError, match="Invalid TTS job"):
+        TTSJob.decode(json.dumps(invalid), room=ROOM, persona="derf")
+
+
+def test_priority_settle_requeues_retry_at_consumption_front():
+    from bot.workers import speech_queue
+
+    redis = SimpleNamespace(eval=AsyncMock(return_value=1))
+    queue = speech_queue.SpeechQueue(redis, "audio", "synthesis")
+
+    async def scenario():
+        await queue.settle("raw", "audio", "payload", priority=True)
+
+    asyncio.run(scenario())
+    script, count, *args = redis.eval.await_args.args
+    assert script == speech_queue._SETTLE_PRIORITY
+    assert "RPUSH" in script and "LPUSH" not in script
+    assert count == 2 and args == ["audio:inflight", "audio", "raw", "payload", 0]
+
+
 def test_preupgrade_text_relay_without_source_is_expired():
     payload = SPEECH.payload()
     del payload["text_channel_id"]

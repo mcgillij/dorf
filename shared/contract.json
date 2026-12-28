@@ -39,7 +39,9 @@
     "tts_ready": "tts_ready",
     "tts_error": "tts_error",
     "discord_heartbeat": "discord_heartbeat",
-    "voice_stop_before": "voice_stop_before"
+    "voice_stop_before": "voice_stop_before",
+    "request_stage": "request_stage",
+    "request_cancel": "request_cancel"
   },
   "keys": {
     "avatar_state": "avatar_state"
@@ -68,11 +70,40 @@
     "tts_ready_ttl_s": 15,
     "tts_error_ttl_s": 300,
     "pet_tts_error_ttl_s": 600,
-    "dead_letter_limit": 200
+    "dead_letter_limit": 200,
+    "request_stage_ttl_s": 3600,
+    "request_cancel_ttl_s": 600
   },
   "queue_limits": {
     "response_queue": 8,
     "pet_check_queue": 8
+  },
+  "api": {
+    "version": "0.1.0",
+    "capabilities": {
+      "request_cancel": true,
+      "unified_stages": true,
+      "stage_timestamps": true,
+      "streaming": false,
+      "tts_on_demand": true
+    },
+    "request_stages": [
+      "queued",
+      "working",
+      "checking_services",
+      "checking_gpu",
+      "generating",
+      "ready",
+      "failed",
+      "cancelled"
+    ],
+    "tts_stages": [
+      "tts_queued",
+      "tts_generating",
+      "tts_ready",
+      "tts_failed",
+      "tts_cancelled"
+    ]
   },
   "pet_checks": [
     {

@@ -1,6 +1,6 @@
 from collections import Counter, defaultdict
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import re
 import logging
 
@@ -22,11 +22,82 @@ _writer = EventWriter("emoji")
 CUSTOM_EMOJI_REGEX = re.compile(r"<a?:\w+:\d+>")
 EMOJI_PAGE_SIZE = 10
 MAX_EMOJI_LEADERS = 25
+MAX_EMOJI_RANGE_DAYS = 365
+DEFAULT_EMOJI_DAYS = 7
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_MENTION = re.compile(r"@(?:everyone|here)|<@[!&]?\d+>|<#\d+>")
+
+
+def _defang_mention(match):
+    token = match.group(0)
+    if token.startswith("<@"):
+        return "<@\u200b" + token[2:]
+    if token.startswith("<#"):
+        return "<#\u200b" + token[2:]
+    return "@\u200b" + token[1:]
+
+
+def _safe_text(value, limit=80):
+    """Escape mentions, collapse whitespace, and bound text for display."""
+    text = discord.utils.escape_mentions(str(value if value is not None else ""))
+    text = _MENTION.sub(_defang_mention, text)
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[: max(1, limit - 1)] + "…"
+    return text
+
+
+def _clamp_page(page, total_pages):
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 1
+    return max(1, min(page, total_pages))
+
+
+def _parse_iso_date(value):
+    if not isinstance(value, str) or not _ISO_DATE.match(value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _lifetime_total(conn, user_id):
+    row = conn.execute(
+        "SELECT COALESCE(SUM(usage_count), 0) FROM emoji_usage WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()
+    return int(row[0] or 0)
+
+
+def _no_daily_message(conn, user_id, display_name, start_day, end_day):
+    """Explain missing per-user daily rows without inventing legacy history."""
+    has_any = conn.execute(
+        "SELECT 1 FROM emoji_daily_user WHERE user_id = ? LIMIT 1",
+        (user_id,),
+    ).fetchone()
+    if has_any:
+        return (
+            f"No emoji usage for {display_name} between "
+            f"{start_day} and {end_day}."
+        )
+    lifetime = _lifetime_total(conn, user_id)
+    return (
+        f"No per-user daily emoji history for {display_name} yet. "
+        "Daily stats start with new emoji events; "
+        f"lifetime total is {lifetime} uses — try `emojistats`."
+    )
 
 
 def record_usage(user_id, emojis):
     day = datetime.now(timezone.utc).date().isoformat()
     counts = Counter(emojis)
+    if not counts:
+        return
+    # All three tables are updated in the same transaction so a failure cannot
+    # leave the server-wide and per-user daily counters out of sync.
     with closing(open_db(EMOJI_DB)) as db, db:
         db.executemany("""
             INSERT INTO emoji_usage (user_id, emoji, usage_count) VALUES (?, ?, ?)
@@ -37,6 +108,11 @@ def record_usage(user_id, emojis):
             INSERT INTO emoji_daily (emoji, day, usage_count) VALUES (?, ?, ?)
             ON CONFLICT(emoji, day) DO UPDATE SET usage_count = usage_count + excluded.usage_count
         """, [(key, day, count) for key, count in counts.items()])
+        db.executemany("""
+            INSERT INTO emoji_daily_user (user_id, emoji, day, usage_count) VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id, emoji, day) DO UPDATE SET
+                usage_count = usage_count + excluded.usage_count
+        """, [(user_id, key, day, count) for key, count in counts.items()])
 
 
 class EmojiUsageCog(GuildCog):
@@ -61,9 +137,10 @@ class EmojiUsageCog(GuildCog):
 
     @commands.command(name="emojistats", aliases=["es"])
     async def emojistats(self, ctx, user: discord.User = None, page: int = 1):
-        """Show a paginated emoji usage breakdown for a user (or yourself)."""
+        """Show a paginated lifetime emoji breakdown for a user (or yourself)."""
         user = user or ctx.author
-        with open_db(EMOJI_DB) as conn:
+        display_name = _safe_text(getattr(user, "display_name", "Unknown user"))
+        with closing(open_db(EMOJI_DB)) as conn:
             results = conn.execute(
                 """
                 SELECT emoji, usage_count FROM emoji_usage
@@ -74,14 +151,14 @@ class EmojiUsageCog(GuildCog):
             ).fetchall()
 
         if not results:
-            await ctx.send(f"{user.display_name} hasn't used any emojis yet!")
+            await ctx.send(f"{display_name} hasn't used any emojis yet!")
             return
 
         total_usage = sum(count for _, count in results)
         total_pages = max(
             1, (len(results) + EMOJI_PAGE_SIZE - 1) // EMOJI_PAGE_SIZE
         )
-        page = max(1, min(int(page), total_pages))
+        page = _clamp_page(page, total_pages)
 
         def render(index):
             current = index + 1
@@ -94,12 +171,251 @@ class EmojiUsageCog(GuildCog):
                     (count / total_usage * 100) if total_usage else 0.0
                 )
                 lines.append(
-                    f"{emoji_used} — {count} times "
+                    f"{_safe_text(emoji_used, 64)} — {count} times "
                     f"({percentage:.1f}% of your usage)"
                 )
             header = (
-                f"**Top emojis for {user.display_name}:** "
+                f"**Top emojis for {display_name}:** "
                 f"(Page {current}/{total_pages}) - {total_usage} total uses"
+            )
+            return header + "\n" + "\n".join(lines)
+
+        view = PaginatedView(
+            ctx,
+            render_page=render,
+            total_pages=total_pages,
+            initial_page=page - 1,
+            timeout=120,
+        )
+        await view.send(ctx)
+
+    @commands.command(name="emojitop", aliases=["et"])
+    async def emojitop(self, ctx, page: int = 1):
+        """Show the most-used emojis server-wide with pagination."""
+        with closing(open_db(EMOJI_DB)) as conn:
+            results = conn.execute(
+                """
+                SELECT emoji, SUM(usage_count) AS total
+                FROM emoji_usage
+                GROUP BY emoji
+                ORDER BY total DESC, emoji ASC
+                """
+            ).fetchall()
+            server_total = conn.execute(
+                "SELECT COALESCE(SUM(usage_count), 0) FROM emoji_usage"
+            ).fetchone()[0]
+
+        if not results:
+            await ctx.send("No emoji data yet! 😢")
+            return
+
+        total_pages = max(
+            1, (len(results) + EMOJI_PAGE_SIZE - 1) // EMOJI_PAGE_SIZE
+        )
+        page = _clamp_page(page, total_pages)
+
+        def render(index):
+            current = index + 1
+            start = index * EMOJI_PAGE_SIZE
+            entries = results[start : start + EMOJI_PAGE_SIZE]
+            lines = []
+            for offset, (emoji_used, count) in enumerate(entries):
+                rank = start + offset + 1
+                percentage = (
+                    (count / server_total * 100) if server_total else 0.0
+                )
+                lines.append(
+                    f"{rank}. {_safe_text(emoji_used, 64)} — {count} times "
+                    f"({percentage:.1f}% of server total)"
+                )
+            header = (
+                f"**Server-wide top emojis** (Page {current}/{total_pages}) - "
+                f"{server_total} total uses across all users"
+            )
+            return header + "\n" + "\n".join(lines)
+
+        view = PaginatedView(
+            ctx,
+            render_page=render,
+            total_pages=total_pages,
+            initial_page=page - 1,
+            timeout=120,
+        )
+        await view.send(ctx)
+
+    @commands.command(name="emojidaily", aliases=["ed"])
+    async def emojidaily(
+        self,
+        ctx,
+        user: discord.User = None,
+        days: int = DEFAULT_EMOJI_DAYS,
+        page: int = 1,
+    ):
+        """Show per-user daily emoji totals for the last N UTC days."""
+        user = user or ctx.author
+        display_name = _safe_text(getattr(user, "display_name", "Unknown user"))
+        try:
+            days = int(days)
+        except (TypeError, ValueError):
+            days = DEFAULT_EMOJI_DAYS
+        if days < 1 or days > MAX_EMOJI_RANGE_DAYS:
+            await ctx.send(
+                f"Days must be between 1 and {MAX_EMOJI_RANGE_DAYS}."
+            )
+            return
+
+        today = datetime.now(timezone.utc).date()
+        start_day = today - timedelta(days=days - 1)
+        start_text = start_day.isoformat()
+        end_text = today.isoformat()
+
+        with closing(open_db(EMOJI_DB)) as conn:
+            results = conn.execute(
+                """
+                SELECT day, emoji, usage_count FROM emoji_daily_user
+                WHERE user_id = ? AND day >= ? AND day <= ?
+                ORDER BY day DESC, usage_count DESC, emoji ASC
+                """,
+                (user.id, start_text, end_text),
+            ).fetchall()
+            period_total = conn.execute(
+                """
+                SELECT COALESCE(SUM(usage_count), 0) FROM emoji_daily_user
+                WHERE user_id = ? AND day >= ? AND day <= ?
+                """,
+                (user.id, start_text, end_text),
+            ).fetchone()[0]
+            if not results:
+                await ctx.send(
+                    _no_daily_message(
+                        conn, user.id, display_name, start_text, end_text
+                    )
+                )
+                return
+
+        total_pages = max(
+            1, (len(results) + EMOJI_PAGE_SIZE - 1) // EMOJI_PAGE_SIZE
+        )
+        page = _clamp_page(page, total_pages)
+
+        def render(index):
+            current = index + 1
+            entries = results[
+                index * EMOJI_PAGE_SIZE : (index + 1) * EMOJI_PAGE_SIZE
+            ]
+            lines = []
+            for day, emoji_used, count in entries:
+                percentage = (
+                    (count / period_total * 100) if period_total else 0.0
+                )
+                lines.append(
+                    f"{day} {_safe_text(emoji_used, 64)} — {count} times "
+                    f"({percentage:.1f}% of period)"
+                )
+            header = (
+                f"**Daily emojis for {display_name}** "
+                f"({start_text} to {end_text}, last {days} days) "
+                f"(Page {current}/{total_pages}) - "
+                f"{period_total} total uses in period"
+            )
+            return header + "\n" + "\n".join(lines)
+
+        view = PaginatedView(
+            ctx,
+            render_page=render,
+            total_pages=total_pages,
+            initial_page=page - 1,
+            timeout=120,
+        )
+        await view.send(ctx)
+
+    @commands.command(name="emojirange", aliases=["er"])
+    async def emojirange(
+        self,
+        ctx,
+        user: discord.User = None,
+        start: str = None,
+        end: str = None,
+        page: int = 1,
+    ):
+        """Show per-user emoji totals for an inclusive ISO date range."""
+        user = user or ctx.author
+        display_name = _safe_text(getattr(user, "display_name", "Unknown user"))
+        if start is None or end is None:
+            await ctx.send(
+                "Usage: `emojirange [user] <start YYYY-MM-DD> "
+                "<end YYYY-MM-DD> [page]`"
+            )
+            return
+
+        start_date = _parse_iso_date(start)
+        end_date = _parse_iso_date(end)
+        if start_date is None or end_date is None:
+            await ctx.send(
+                "Dates must be valid ISO dates in YYYY-MM-DD format."
+            )
+            return
+        if start_date > end_date:
+            await ctx.send("Start date must be on or before the end date.")
+            return
+        if (end_date - start_date).days + 1 > MAX_EMOJI_RANGE_DAYS:
+            await ctx.send(
+                f"Date range must be {MAX_EMOJI_RANGE_DAYS} days or fewer."
+            )
+            return
+
+        start_text = start_date.isoformat()
+        end_text = end_date.isoformat()
+        with closing(open_db(EMOJI_DB)) as conn:
+            results = conn.execute(
+                """
+                SELECT emoji, SUM(usage_count) AS total
+                FROM emoji_daily_user
+                WHERE user_id = ? AND day >= ? AND day <= ?
+                GROUP BY emoji
+                ORDER BY total DESC, emoji ASC
+                """,
+                (user.id, start_text, end_text),
+            ).fetchall()
+            period_total = conn.execute(
+                """
+                SELECT COALESCE(SUM(usage_count), 0) FROM emoji_daily_user
+                WHERE user_id = ? AND day >= ? AND day <= ?
+                """,
+                (user.id, start_text, end_text),
+            ).fetchone()[0]
+            if not results:
+                await ctx.send(
+                    _no_daily_message(
+                        conn, user.id, display_name, start_text, end_text
+                    )
+                )
+                return
+
+        total_pages = max(
+            1, (len(results) + EMOJI_PAGE_SIZE - 1) // EMOJI_PAGE_SIZE
+        )
+        page = _clamp_page(page, total_pages)
+
+        def render(index):
+            current = index + 1
+            entries = results[
+                index * EMOJI_PAGE_SIZE : (index + 1) * EMOJI_PAGE_SIZE
+            ]
+            lines = []
+            for emoji_used, count in entries:
+                percentage = (
+                    (count / period_total * 100) if period_total else 0.0
+                )
+                lines.append(
+                    f"{_safe_text(emoji_used, 64)} — {count} times "
+                    f"({percentage:.1f}% of range)"
+                )
+            header = (
+                f"**Emojis for {display_name}** "
+                f"({start_text} to {end_text}) "
+                f"(Page {current}/{total_pages}) - "
+                f"{period_total} total uses in range"
             )
             return header + "\n" + "\n".join(lines)
 
@@ -154,18 +470,20 @@ class EmojiUsageCog(GuildCog):
         for (user_id, total_user_usage), top_emojis in user_emoji_stats.items():
             member = ctx.guild.get_member(user_id) if ctx.guild else None
             if member is not None:
-                username = member.display_name
+                username = _safe_text(member.display_name)
             else:
                 username = "Unknown user"
                 fetch_user = getattr(getattr(ctx, "bot", None), "fetch_user", None)
                 if callable(fetch_user):
                     try:
                         user = await fetch_user(user_id)
-                        username = user.display_name
+                        username = _safe_text(user.display_name)
                     except (discord.NotFound, discord.HTTPException):
                         username = "Unknown user"
 
-            emojis_display = " ".join(f"{emj}({cnt})" for emj, cnt in top_emojis)
+            emojis_display = " ".join(
+                f"{_safe_text(emj, 64)}({cnt})" for emj, cnt in top_emojis
+            )
             leaderboard_entries.append(
                 (username, total_user_usage, emojis_display)
             )

@@ -67,6 +67,8 @@ PET_STAGE_KEY_PREFIX = _KEY_PREFIXES["pet_stage"]
 PET_TTS_KEY_PREFIX = _KEY_PREFIXES["pet_tts"]
 PET_SUBMISSION_KEY_PREFIX = _KEY_PREFIXES["pet_submission"]
 PET_TTS_REQUESTED_KEY_PREFIX = _KEY_PREFIXES["pet_tts_requested"]
+REQUEST_STAGE_KEY_PREFIX = _KEY_PREFIXES["request_stage"]
+REQUEST_CANCEL_KEY_PREFIX = _KEY_PREFIXES["request_cancel"]
 WORKER_READY_KEY_PREFIX = _KEY_PREFIXES["worker_ready"]
 _SUBMISSION_TTL_S = _LIMITS["submission_ttl_s"]
 _QUEUE_LIMIT = _LIMITS["queue_limit"]
@@ -75,7 +77,12 @@ _MAX_QUERY_BODY_BYTES = _LIMITS["query_body_max_bytes"]
 _PET_TTS_TTL_S = _LIMITS["pet_tts_ttl_s"]
 _PET_TTS_RETRY_COOLDOWN_S = _LIMITS["pet_tts_retry_cooldown_s"]
 _RESPONSE_JOB_DEADLINE_S = _LIMITS["response_job_deadline_s"]
+_RESPONSE_TTL_S = _LIMITS["response_ttl_s"]
+_REQUEST_STAGE_TTL_S = _LIMITS["request_stage_ttl_s"]
+_REQUEST_CANCEL_TTL_S = _LIMITS["request_cancel_ttl_s"]
 _WORKER_READY_TTL_S = _LIMITS["worker_ready_ttl_s"]
+_API_CONFIG = CONTRACT.get("api") or {}
+_QUEUE_SCAN_LIMIT = 128
 _IDEMPOTENCY_KEY = re.compile(_PATTERNS["idempotency_key"])
 _QUEUE_IDEMPOTENT_QUERY = f"""
 local previous = ARGV[1] ~= '' and redis.call('GET', KEYS[1])
@@ -95,6 +102,23 @@ if redis.call('EXISTS', KEYS[4]) == 0 then return 'offline' end
 if redis.call('LLEN', KEYS[2]) >= tonumber(ARGV[6]) then return 'busy' end
 if KEYS[3] ~= '' then redis.call('SET', KEYS[3], 'queued', 'EX', ARGV[4]) end
 redis.call('LPUSH', KEYS[2], ARGV[2])
+local ok, task = pcall(cjson.decode, ARGV[2])
+if ok and type(task) == 'table' and task.unique_id then
+    local depth = redis.call('LLEN', KEYS[2])
+    local stage = {{
+        request_id = tostring(task.unique_id),
+        stage = 'queued',
+        source = task.source,
+        client = task.source,
+        queue = KEYS[2],
+        queued_at = task.queued_at,
+        updated_at = task.queued_at,
+        queue_position = depth,
+        queue_depth = depth,
+        cancelled = false,
+    }}
+    redis.call('SET', '{REQUEST_STAGE_KEY_PREFIX}:' .. tostring(task.unique_id), cjson.encode(stage), 'EX', ARGV[4])
+end
 if ARGV[1] ~= '' then redis.call('SET', KEYS[1], ARGV[1] .. ARGV[3], 'EX', ARGV[4]) end
 return ARGV[3]
 """
@@ -289,6 +313,88 @@ class RequestStatusResponse(BaseModel):
     stage: str
 
 
+class RequestStateResponse(BaseModel):
+    """Unified request stage, timestamps, queue position, result, and TTS state."""
+
+    model_config = ConfigDict(extra="allow")
+
+    request_id: str
+    stage: str
+    source: str | None = None
+    client: str | None = None
+    queue: str | None = None
+    queue_position: int | None = None
+    queue_depth: int | None = None
+    in_flight: bool = False
+    queued_at: float | None = None
+    started_at: float | None = None
+    updated_at: float | None = None
+    finished_at: float | None = None
+    elapsed_seconds: float | None = None
+    result_available: bool = False
+    result_ready: bool = False
+    result_status: str = "pending"
+    tts_status: str | None = None
+    tts_stage: str | None = None
+    tts_updated_at: float | None = None
+    tts: dict[str, object] | None = None
+    cancelled: bool = False
+    error: str | None = None
+
+
+class CancelRequestResponse(BaseModel):
+    """Result of server-side request cancellation."""
+
+    request_id: str
+    status: str
+    stage: str = "cancelled"
+    already_cancelled: bool = False
+    removed: bool = False
+    removed_queues: list[str] = Field(default_factory=list)
+    removed_inflight: list[str] = Field(default_factory=list)
+
+
+class VersionResponse(BaseModel):
+    """API version and discovery metadata."""
+
+    model_config = ConfigDict(extra="allow")
+
+    name: str = "DORF API"
+    api_version: str
+    version: str
+    git_sha: str | None = None
+    contract_schema_version: int
+    schema_version: int | None = None
+    capabilities: dict[str, object] = Field(default_factory=dict)
+    features: dict[str, object] = Field(default_factory=dict)
+    uptime_seconds: float
+    timestamp: str
+
+
+class CapabilitiesResponse(BaseModel):
+    """Feature flags and limits clients use to gate optional behavior."""
+
+    model_config = ConfigDict(extra="allow")
+
+    api_version: str
+    version: str
+    contract_schema_version: int
+    schema_version: int | None = None
+    capabilities: dict[str, object] = Field(default_factory=dict)
+    features: dict[str, object] = Field(default_factory=dict)
+    limits: dict[str, object] = Field(default_factory=dict)
+    request_cancel: bool = True
+    unified_stages: bool = True
+    streaming: bool = False
+    tts_on_demand: bool = True
+    max_prompt_chars: int
+    queue_limit: int
+    queue_limits: dict[str, int] = Field(default_factory=dict)
+    models: dict[str, object] = Field(default_factory=dict)
+    stages: dict[str, list[str]] = Field(default_factory=dict)
+    cancel_status_codes: dict[str, int] = Field(default_factory=dict)
+
+
 class SpeechRequestResponse(BaseModel):
     """Speech scheduling acknowledgement."""
 
@@ -472,7 +578,7 @@ _ERROR_DESCRIPTIONS = {
     401: "Missing or invalid credentials.",
     403: "Credentials are not allowed to access this route.",
     404: "Resource not found or expired.",
-    409: "Idempotency key was already used for a different query.",
+    409: "Conflict: idempotency key reuse or a request that cannot be cancelled.",
     413: "Request body exceeds the 128 KiB limit.",
     422: "Request validation failed.",
     429: "Speech retry is cooling down; see Retry-After.",
@@ -519,9 +625,11 @@ app = FastAPI(
     ),
     openapi_tags=[
         {"name": "queries", "description": "Submit prompts and fetch replies."},
+        {"name": "requests", "description": "Unified request stage, queue position, and cancellation."},
         {"name": "mobile", "description": "Mobile request status and speech scheduling."},
         {"name": "tts", "description": "Synthesized speech download, providers, and voices."},
         {"name": "avatar", "description": "Godot avatar state."},
+        {"name": "system", "description": "API version and capability discovery."},
         {"name": "health", "description": "Service, worker, queue, and dependency health."},
     ],
 )
@@ -1223,6 +1331,485 @@ async def get_result(
     return await poll_redis_for_key(body.unique_id, request=request)
 
 
+_REQUEST_STAGES = _API_CONFIG.get("request_stages") or [
+    "queued", "working", "checking_services", "checking_gpu",
+    "generating", "ready", "failed", "cancelled",
+]
+_TTS_STAGES = _API_CONFIG.get("tts_stages") or [
+    "tts_queued", "tts_generating", "tts_ready", "tts_failed", "tts_cancelled",
+]
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _normalize_tts_status(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    if value in ("queued", "generating", "ready", "failed", "cancelled"):
+        return f"tts_{value}"
+    return value
+
+
+def _bounded_list_scan(list_key: str, request_id: str) -> tuple[int, int | None, bool]:
+    """Return (depth, zero-based index, found) without unbounded LRANGE reads."""
+    depth = int(redis_client.llen(list_key))
+    items = redis_client.lrange(list_key, 0, _QUEUE_SCAN_LIMIT - 1)
+    for index, item in enumerate(items):
+        try:
+            job = json.loads(item)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(job, dict) and str(job.get("unique_id")) == request_id:
+            return depth, index, True
+    return depth, None, False
+
+
+def _read_request_state(request_id: str) -> dict | None:
+    values = redis_client.mget([
+        f"{REQUEST_STAGE_KEY_PREFIX}:{request_id}",
+        f"{PET_STAGE_KEY_PREFIX}:{request_id}",
+        f"{PET_RESULT_KEY_PREFIX}:{request_id}",
+        f"{PET_RESPONSE_KEY_PREFIX}:{request_id}",
+        f"{RESPONSE_KEY_PREFIX}:{request_id}",
+        f"{PET_TTS_KEY_PREFIX}:{request_id}",
+        f"{PET_TTS_REQUESTED_KEY_PREFIX}:{request_id}",
+        f"{REQUEST_CANCEL_KEY_PREFIX}:{request_id}",
+    ])
+    (
+        request_stage_raw, pet_stage, pet_result, pet_response, legacy_response,
+        pet_tts, tts_requested, cancel_marker,
+    ) = values
+    stage_data = _decode_marker(request_stage_raw) if request_stage_raw else {}
+    if not isinstance(stage_data, dict):
+        stage_data = {}
+    cancel_marker_present = cancel_marker is not None
+    stage = stage_data.get("stage") if isinstance(stage_data.get("stage"), str) else None
+    if not stage and isinstance(pet_stage, str) and pet_stage:
+        stage = pet_stage
+    if not stage and cancel_marker_present:
+        stage = "cancelled"
+
+    stage_cancelled = stage == "cancelled" or stage_data.get("cancelled") is True or cancel_marker_present
+    result_available = any(value is not None for value in (pet_result, pet_response, legacy_response))
+    result_status = "pending"
+    if pet_result is not None:
+        parsed = _decode_marker(pet_result)
+        if parsed:
+            if parsed.get("cancelled") is True:
+                result_status = "cancelled"
+            else:
+                response_text = parsed.get("response")
+                result_status = "ready" if isinstance(response_text, str) and response_text.strip() else "failed"
+        else:
+            result_status = "ready" if str(pet_result).strip() else "failed"
+    elif pet_response is not None:
+        text = pet_response if isinstance(pet_response, str) else str(pet_response)
+        if text.strip():
+            result_status = "ready"
+        elif stage_cancelled:
+            result_status = "cancelled"
+        else:
+            result_status = "failed"
+    elif legacy_response is not None:
+        text = legacy_response if isinstance(legacy_response, str) else str(legacy_response)
+        result_status = "ready" if text.strip() else "failed"
+
+    if result_status == "cancelled":
+        stage = "cancelled"
+        stage_cancelled = True
+    elif stage_cancelled:
+        stage = "cancelled"
+    elif result_status == "ready":
+        stage = "ready"
+    elif result_status == "failed":
+        stage = "failed"
+    if not stage:
+        if result_status != "pending":
+            stage = result_status
+        else:
+            return None
+
+    source = stage_data.get("source") or stage_data.get("client")
+    if not isinstance(source, str) or not source:
+        if pet_stage is not None or pet_result is not None:
+            source = "android"
+        elif pet_response is not None or legacy_response is not None:
+            source = "godot"
+        else:
+            source = None
+    queue_name = stage_data.get("queue") if isinstance(stage_data.get("queue"), str) else None
+    queued_at = _number(stage_data.get("queued_at"))
+    started_at = _number(stage_data.get("started_at"))
+    updated_at = _number(stage_data.get("updated_at"))
+    finished_at = _number(stage_data.get("finished_at"))
+    elapsed_seconds = None
+    start = queued_at if queued_at is not None else started_at
+    if start is not None:
+        end = finished_at if finished_at is not None else time.time()
+        elapsed_seconds = round(max(0.0, end - start), 3)
+
+    queue_position = None
+    queue_depth = None
+    in_flight = False
+    if stage == "queued" and result_status != "ready":
+        candidates = [queue_name] if queue_name else [RESPONSE_QUEUE, PET_CHECK_QUEUE]
+        for candidate in candidates:
+            if not candidate:
+                continue
+            depth, index, found = _bounded_list_scan(candidate, request_id)
+            if found:
+                queue_name = candidate
+                queue_depth = depth
+                queue_position = depth - index
+                break
+            if candidate == queue_name:
+                queue_depth = depth
+    if queue_name and stage not in ("ready", "failed", "cancelled"):
+        if queue_depth is None:
+            queue_depth = int(redis_client.llen(queue_name))
+        if stage == "queued":
+            in_flight = bool(_bounded_list_scan(f"{queue_name}:inflight", request_id)[2])
+        else:
+            in_flight = bool(_bounded_list_scan(f"{queue_name}:inflight", request_id)[2])
+    elif stage not in ("queued", "ready", "failed", "cancelled"):
+        for candidate in (RESPONSE_QUEUE, PET_CHECK_QUEUE):
+            if _bounded_list_scan(f"{candidate}:inflight", request_id)[2]:
+                queue_name = candidate
+                in_flight = True
+                break
+
+    tts_status = _normalize_tts_status(stage_data.get("tts_status") or stage_data.get("tts_stage"))
+    if pet_tts is not None:
+        if pet_tts == "failed":
+            tts_status = "tts_failed"
+        else:
+            tts_status = "tts_ready"
+    elif tts_status is None:
+        if tts_requested is not None:
+            tts_status = "tts_queued"
+        elif _bounded_list_scan(PET_TTS_QUEUE, request_id)[2] or _bounded_list_scan(
+            f"{PET_TTS_QUEUE}:inflight", request_id
+        )[2]:
+            tts_status = "tts_queued"
+    tts_updated_at = _number(stage_data.get("tts_updated_at"))
+    cancelled = stage_cancelled or stage == "cancelled" or result_status == "cancelled"
+    error = stage_data.get("error")
+    if not isinstance(error, str) or not error:
+        error = None
+    payload = {
+        "request_id": request_id,
+        "stage": stage,
+        "source": source,
+        "client": source,
+        "queue": queue_name,
+        "queue_position": queue_position,
+        "queue_depth": queue_depth,
+        "in_flight": in_flight,
+        "queued_at": queued_at,
+        "started_at": started_at,
+        "updated_at": updated_at,
+        "finished_at": finished_at,
+        "elapsed_seconds": elapsed_seconds,
+        "result_available": result_available,
+        "result_ready": result_status == "ready",
+        "result_status": result_status,
+        "tts_status": tts_status,
+        "tts_stage": tts_status,
+        "tts_updated_at": tts_updated_at,
+        "tts": (
+            {"status": tts_status, "updated_at": tts_updated_at}
+            if tts_status is not None else None
+        ),
+        "cancelled": cancelled,
+        "error": error,
+    }
+    return payload
+
+
+def _capabilities_values() -> tuple[dict, dict]:
+    configured = _API_CONFIG.get("capabilities")
+    caps: dict[str, object] = {
+        "request_cancel": True,
+        "unified_stages": True,
+        "stage_timestamps": True,
+        "queue_position": True,
+        "tts_states": True,
+        "tts_on_demand": True,
+        "streaming": False,
+    }
+    if isinstance(configured, dict):
+        caps.update(configured)
+    limits = {
+        "max_prompt_chars": _MAX_PROMPT_CHARS,
+        "queue_limit": _QUEUE_LIMIT,
+        "queue_limits": dict(_QUEUE_LIMITS),
+        "query_body_max_bytes": _MAX_QUERY_BODY_BYTES,
+        "followup_question_max_chars": _MAX_FOLLOWUP_QUESTION_CHARS,
+        "followup_answer_max_chars": _MAX_FOLLOWUP_ANSWER_CHARS,
+        "response_job_deadline_s": _RESPONSE_JOB_DEADLINE_S,
+        "response_ttl_s": _RESPONSE_TTL_S,
+        "request_stage_ttl_s": _REQUEST_STAGE_TTL_S,
+        "request_cancel_ttl_s": _REQUEST_CANCEL_TTL_S,
+        "pet_tts_ttl_s": _PET_TTS_TTL_S,
+        "pet_tts_retry_cooldown_s": _PET_TTS_RETRY_COOLDOWN_S,
+        "client_response_wait_max_s": _LIMITS["client_response_wait_max_s"],
+        "api_response_max_wait_s": _LIMITS["api_response_max_wait_s"],
+    }
+    return caps, limits
+
+
+def _capabilities_payload() -> dict:
+    caps, limits = _capabilities_values()
+    version = _runtime_version()
+    providers = sorted((_TTS_CONFIG.get("providers") or {}).keys())
+    return {
+        "api_version": version,
+        "version": version,
+        "contract_schema_version": CONTRACT["schema_version"],
+        "schema_version": CONTRACT["schema_version"],
+        "capabilities": caps,
+        "features": caps,
+        "limits": limits,
+        "request_cancel": bool(caps.get("request_cancel", True)),
+        "unified_stages": bool(caps.get("unified_stages", True)),
+        "streaming": bool(caps.get("streaming", False)),
+        "tts_on_demand": bool(caps.get("tts_on_demand", True)),
+        "max_prompt_chars": _MAX_PROMPT_CHARS,
+        "queue_limit": _QUEUE_LIMIT,
+        "queue_limits": dict(_QUEUE_LIMITS),
+        "models": {
+            "tts": providers,
+            "default_tts_provider": str(_TTS_CONFIG.get("default_provider") or "kokoro"),
+        },
+        "stages": {"request": list(_REQUEST_STAGES), "tts": list(_TTS_STAGES)},
+        "cancel_status_codes": {
+            "accepted": 202,
+            "already_cancelled": 202,
+            "invalid": 422,
+            "unknown": 404,
+            "finished": 409,
+        },
+    }
+
+
+def _decode_lua_text(value: object) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return "" if value is None else str(value)
+
+
+@app.get(
+    "/api/version",
+    tags=["system"],
+    summary="Get API version and build metadata",
+    response_model=VersionResponse,
+)
+@app.get(
+    "/api/v1/version",
+    tags=["system"],
+    summary="Get API version and build metadata (v1 alias)",
+    response_model=VersionResponse,
+)
+async def version() -> VersionResponse:
+    """Return version, git SHA, contract schema, and advertised features."""
+    caps, _ = _capabilities_values()
+    version_value = _runtime_version()
+    return {
+        "name": "DORF API",
+        "api_version": version_value,
+        "version": version_value,
+        "git_sha": _runtime_git_sha(),
+        "contract_schema_version": CONTRACT["schema_version"],
+        "schema_version": CONTRACT["schema_version"],
+        "capabilities": caps,
+        "features": caps,
+        "uptime_seconds": round(time.monotonic() - _PROCESS_START_MONOTONIC, 3),
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+
+@app.get(
+    "/api/capabilities",
+    tags=["system"],
+    summary="List API capabilities and limits",
+    response_model=CapabilitiesResponse,
+)
+@app.get(
+    "/api/v1/capabilities",
+    tags=["system"],
+    summary="List API capabilities and limits (v1 alias)",
+    response_model=CapabilitiesResponse,
+)
+async def capabilities() -> CapabilitiesResponse:
+    """Advertise feature flags and limits so clients can gate new behavior."""
+    return _capabilities_payload()
+
+
+@app.get(
+    "/api/requests/{request_id}",
+    tags=["requests"],
+    summary="Get unified request stage, timing, queue position, and TTS state",
+    response_model=RequestStateResponse,
+    responses=error_responses(401, 403, 404, 422, 503),
+)
+async def unified_request_status(
+    request_id: str = PathParam(
+        ...,
+        pattern=_ID_PATTERN,
+        description="Request identifier returned by POST /api/process_query.",
+    ),
+    _: bool = Depends(require_pet_access),
+) -> RequestStateResponse:
+    if not _IDEMPOTENCY_KEY.fullmatch(request_id):
+        raise HTTPException(status_code=422, detail="Invalid request ID")
+    try:
+        state = await asyncio.to_thread(_read_request_state, request_id)
+    except redis.exceptions.RedisError as exc:
+        raise HTTPException(status_code=503, detail="Response store unavailable") from exc
+    if state is None:
+        raise HTTPException(status_code=404, detail="Request expired or unknown")
+    return state
+
+
+async def _cancel_request_impl(request_id: str) -> CancelRequestResponse:
+    if not _IDEMPOTENCY_KEY.fullmatch(request_id):
+        raise HTTPException(status_code=422, detail="Invalid request ID")
+    now = time.time()
+    marker_payload = json.dumps({
+        "request_id": request_id,
+        "cancelled_at": now,
+        "reason": "user_cancelled",
+    })
+    mobile_result = json.dumps({"response": "", "cancelled": True, "speech_on_demand": True})
+    keys = [
+        f"{REQUEST_STAGE_KEY_PREFIX}:{request_id}",
+        f"{PET_STAGE_KEY_PREFIX}:{request_id}",
+        f"{PET_RESULT_KEY_PREFIX}:{request_id}",
+        f"{PET_RESPONSE_KEY_PREFIX}:{request_id}",
+        f"{RESPONSE_KEY_PREFIX}:{request_id}",
+        RESPONSE_QUEUE,
+        PET_CHECK_QUEUE,
+        PET_TTS_QUEUE,
+        f"{RESPONSE_QUEUE}:inflight",
+        f"{PET_CHECK_QUEUE}:inflight",
+        f"{PET_TTS_QUEUE}:inflight",
+        f"{REQUEST_CANCEL_KEY_PREFIX}:{request_id}",
+        f"{PET_TTS_REQUESTED_KEY_PREFIX}:{request_id}",
+    ]
+    arguments = [
+        request_id,
+        str(now),
+        str(_REQUEST_CANCEL_TTL_S),
+        str(_REQUEST_STAGE_TTL_S),
+        str(_RESPONSE_TTL_S),
+        marker_payload,
+        mobile_result,
+        "",
+        str(_QUEUE_SCAN_LIMIT),
+        RESPONSE_QUEUE,
+        PET_CHECK_QUEUE,
+        PET_TTS_QUEUE,
+    ]
+    try:
+        outcome = await asyncio.to_thread(
+            redis_client.eval, _CANCEL_REQUEST, len(keys), *keys, *arguments
+        )
+    except redis.exceptions.RedisError as exc:
+        raise HTTPException(status_code=503, detail="Request queue is unavailable") from exc
+    if isinstance(outcome, (list, tuple)):
+        status = _decode_lua_text(outcome[0]) if outcome else ""
+        removed_queues_text = _decode_lua_text(outcome[1]) if len(outcome) > 1 else ""
+        removed_inflight_text = _decode_lua_text(outcome[2]) if len(outcome) > 2 else ""
+    else:
+        status = _decode_lua_text(outcome)
+        removed_queues_text = ""
+        removed_inflight_text = ""
+    if status == "unknown":
+        raise HTTPException(status_code=404, detail="Request expired or unknown")
+    if status in ("ready", "finished"):
+        raise HTTPException(status_code=409, detail="Request already completed or not cancellable")
+    if status == "already_cancelled":
+        return {
+            "request_id": request_id,
+            "status": "already_cancelled",
+            "stage": "cancelled",
+            "already_cancelled": True,
+            "removed": False,
+            "removed_queues": [],
+            "removed_inflight": [],
+        }
+    if status != "cancelled":
+        raise HTTPException(status_code=503, detail="Request cancellation unavailable")
+    removed_queues = [item for item in removed_queues_text.split(",") if item]
+    removed_inflight = [item for item in removed_inflight_text.split(",") if item]
+    return {
+        "request_id": request_id,
+        "status": "accepted",
+        "stage": "cancelled",
+        "already_cancelled": False,
+        "removed": bool(removed_queues or removed_inflight),
+        "removed_queues": removed_queues,
+        "removed_inflight": removed_inflight,
+    }
+
+
+@app.post(
+    "/api/requests/{request_id}/cancel",
+    status_code=202,
+    tags=["requests"],
+    summary="Cancel a pending request",
+    response_model=CancelRequestResponse,
+    responses=error_responses(401, 403, 404, 409, 422, 503),
+)
+@app.delete(
+    "/api/requests/{request_id}",
+    status_code=202,
+    tags=["requests"],
+    summary="Cancel a pending request",
+    response_model=CancelRequestResponse,
+    responses=error_responses(401, 403, 404, 409, 422, 503),
+)
+async def cancel_request(
+    request_id: str = PathParam(
+        ...,
+        pattern=_ID_PATTERN,
+        description="Request identifier returned by POST /api/process_query.",
+    ),
+    _: bool = Depends(require_pet_access),
+) -> CancelRequestResponse:
+    """Atomically cancel queued/in-flight work without overwriting a ready result.
+
+    The first cancellation returns HTTP 202. Repeating it returns HTTP 202 with
+    ``status='already_cancelled'``. A ready or finished request returns HTTP 409;
+    an unknown or expired ID returns HTTP 404.
+    """
+    return await _cancel_request_impl(request_id)
+
+
+@app.post(
+    "/api/pet/requests/{request_id}/cancel",
+    status_code=202,
+    tags=["requests", "mobile"],
+    summary="Cancel a pending mobile request",
+    response_model=CancelRequestResponse,
+    responses=error_responses(401, 403, 404, 409, 422, 503),
+)
+async def cancel_pet_request(
+    request_id: str = PathParam(
+        ...,
+        pattern=_ID_PATTERN,
+        description="Request identifier returned by POST /api/process_query.",
+    ),
+    _: None = Depends(require_mobile_access),
+) -> CancelRequestResponse:
+    """Mobile-path alias with the same auth rules as mobile request status/speech."""
+    return await _cancel_request_impl(request_id)
+
+
 @app.get(
     "/api/pet/requests/{request_id}",
     tags=["mobile"],
@@ -1241,17 +1828,33 @@ async def request_status(
     if not _IDEMPOTENCY_KEY.fullmatch(request_id):
         raise HTTPException(status_code=422, detail="Invalid request ID")
     try:
-        result, stage = await asyncio.to_thread(
+        result, stage, rich_stage = await asyncio.to_thread(
             redis_client.mget,
-            [f"{PET_RESULT_KEY_PREFIX}:{request_id}", f"{PET_STAGE_KEY_PREFIX}:{request_id}"],
+            [
+                f"{PET_RESULT_KEY_PREFIX}:{request_id}",
+                f"{PET_STAGE_KEY_PREFIX}:{request_id}",
+                f"{REQUEST_STAGE_KEY_PREFIX}:{request_id}",
+            ],
         )
     except redis.exceptions.RedisError as exc:
         raise HTTPException(status_code=503, detail="Response store unavailable") from exc
     if result is not None:
-        return {"stage": "ready" if json.loads(result)["response"].strip() else "failed"}
-    if stage is None:
-        raise HTTPException(status_code=404, detail="Request expired or unknown")
-    return {"stage": stage}
+        try:
+            data = json.loads(result)
+        except (TypeError, ValueError):
+            data = {}
+        if isinstance(data, dict) and data.get("cancelled") is True:
+            return {"stage": "cancelled"}
+        response_text = data.get("response", "") if isinstance(data, dict) else ""
+        return {"stage": "ready" if isinstance(response_text, str) and response_text.strip() else "failed"}
+    if stage is not None:
+        return {"stage": stage}
+    if rich_stage is not None:
+        parsed = _decode_marker(rich_stage)
+        rich_value = parsed.get("stage") if isinstance(parsed, dict) else None
+        if isinstance(rich_value, str) and rich_value:
+            return {"stage": rich_value}
+    raise HTTPException(status_code=404, detail="Request expired or unknown")
 
 
 _REQUEST_SPEECH = f"""
@@ -1270,8 +1873,156 @@ if cached then
 end
 if redis.call('SET', KEYS[3], ARGV[5], 'EX', {_PET_TTS_TTL_S}, 'NX') then
     redis.call('LPUSH', KEYS[4], cjson.encode({{unique_id=ARGV[1], response=text, expires_at=tonumber(ARGV[2]), attempt=ARGV[5]}}))
+    local stage_key = '{REQUEST_STAGE_KEY_PREFIX}:' .. ARGV[1]
+    local stage_raw = redis.call('GET', stage_key)
+    if stage_raw then
+        local ok, stage = pcall(cjson.decode, stage_raw)
+        if ok and type(stage) == 'table' then
+            local now = redis.call('TIME')
+            local stamp = tonumber(now[1]) + tonumber(now[2]) / 1000000
+            stage['tts_status'] = 'tts_queued'
+            stage['tts_stage'] = 'tts_queued'
+            stage['tts_updated_at'] = stamp
+            stage['updated_at'] = stamp
+            redis.call('SET', stage_key, cjson.encode(stage), 'EX', {_RESPONSE_TTL_S})
+        end
+    end
 end
 return 1
+"""
+
+_CANCEL_REQUEST = """
+local uid = ARGV[1]
+local now = tonumber(ARGV[2])
+local cancel_ttl = tonumber(ARGV[3])
+local stage_ttl = tonumber(ARGV[4])
+local result_ttl = tonumber(ARGV[5])
+local marker = ARGV[6]
+local mobile_result = ARGV[7]
+local desktop_result = ARGV[8]
+local scan_limit = tonumber(ARGV[9])
+local response_queue_name = ARGV[10]
+local check_queue_name = ARGV[11]
+local tts_queue_name = ARGV[12]
+
+local function decode(value)
+    if not value or value == false then return nil end
+    local ok, parsed = pcall(cjson.decode, value)
+    if ok and type(parsed) == 'table' then return parsed end
+    return nil
+end
+
+local raw_stage = redis.call('GET', KEYS[1])
+local stage = decode(raw_stage)
+local pet_stage = redis.call('GET', KEYS[2])
+if pet_stage == false then pet_stage = nil end
+local marker_exists = redis.call('EXISTS', KEYS[12]) == 1
+if (stage and (stage.stage == 'cancelled' or stage.cancelled == true))
+    or pet_stage == 'cancelled' or marker_exists then
+    return {'already_cancelled', '', ''}
+end
+
+local ready_key = ''
+for i = 3, 5 do
+    if redis.call('EXISTS', KEYS[i]) == 1 then
+        ready_key = KEYS[i]
+        break
+    end
+end
+if ready_key ~= '' then
+    local decoded = decode(redis.call('GET', ready_key))
+    if ready_key == KEYS[3] and decoded and decoded.cancelled == true then
+        return {'already_cancelled', '', ''}
+    end
+    if stage and (stage.stage == 'ready' or stage.stage == 'failed') then
+        return {'finished', stage.stage, ''}
+    end
+    return {'ready', ready_key, ''}
+end
+if stage and (stage.stage == 'ready' or stage.stage == 'failed') then
+    return {'finished', stage.stage, ''}
+end
+if pet_stage == 'ready' or pet_stage == 'failed' then
+    return {'finished', pet_stage, ''}
+end
+
+local removed_queued = {}
+local removed_inflight = {}
+local found_source = nil
+local function scan_remove(list_key, label, destination)
+    if not list_key or list_key == '' then return false end
+    local items = redis.call('LRANGE', list_key, 0, scan_limit - 1)
+    for _, item in ipairs(items) do
+        local job = decode(item)
+        if job and tostring(job.unique_id) == uid then
+            if not found_source and job.source then found_source = tostring(job.source) end
+            if redis.call('LREM', list_key, 0, item) > 0 then
+                table.insert(destination, label)
+                return true
+            end
+        end
+    end
+    return false
+end
+
+scan_remove(KEYS[6], response_queue_name, removed_queued)
+scan_remove(KEYS[7], check_queue_name, removed_queued)
+scan_remove(KEYS[8], tts_queue_name, removed_queued)
+scan_remove(KEYS[9], response_queue_name .. ':inflight', removed_inflight)
+scan_remove(KEYS[10], check_queue_name .. ':inflight', removed_inflight)
+scan_remove(KEYS[11], tts_queue_name .. ':inflight', removed_inflight)
+
+local any_removed = #removed_queued > 0 or #removed_inflight > 0
+if not stage and not pet_stage and not any_removed then
+    return {'unknown', '', ''}
+end
+
+local source = (stage and stage.source) or found_source
+local mobile = source == 'android' or (not source and pet_stage ~= nil)
+if not stage then
+    stage = { request_id = uid, queued_at = now }
+end
+local removed_tts = false
+for _, label in ipairs(removed_queued) do
+    if label == tts_queue_name then removed_tts = true end
+end
+for _, label in ipairs(removed_inflight) do
+    if label == tts_queue_name .. ':inflight' then removed_tts = true end
+end
+stage.request_id = uid
+stage.stage = 'cancelled'
+stage.cancelled = true
+if not stage.source then
+    stage.source = source or (mobile and 'android' or 'godot')
+end
+stage.client = stage.source
+if not stage.queued_at then stage.queued_at = now end
+stage.updated_at = now
+stage.finished_at = now
+stage.cancelled_at = now
+stage.cancel_reason = 'user_cancelled'
+stage.queue_position = nil
+stage.queue_depth = nil
+if stage.error ~= nil and stage.error ~= cjson.null and stage.error ~= '' then stage.error = nil end
+if removed_tts or (stage.tts_status and stage.tts_status ~= 'tts_ready') then
+    stage.tts_status = 'tts_cancelled'
+    stage.tts_stage = 'tts_cancelled'
+    stage.tts_updated_at = now
+end
+redis.call('SET', KEYS[1], cjson.encode(stage), 'EX', stage_ttl)
+redis.call('SET', KEYS[2], 'cancelled', 'EX', stage_ttl)
+redis.call('SET', KEYS[12], marker, 'EX', cancel_ttl)
+if removed_tts then redis.call('DEL', KEYS[13]) end
+if mobile then
+    redis.call('SET', KEYS[3], mobile_result, 'EX', result_ttl)
+else
+    redis.call('SET', KEYS[4], desktop_result, 'EX', result_ttl)
+end
+return {
+    'cancelled',
+    table.concat(removed_queued, ','),
+    table.concat(removed_inflight, ','),
+}
 """
 
 
@@ -1443,8 +2194,12 @@ _OPENAPI_MODELS = (
     ProcessQueryResponse,
     FetchResponse,
     RequestStatusResponse,
+    RequestStateResponse,
+    CancelRequestResponse,
     SpeechRequestResponse,
     PetStatusResponse,
+    VersionResponse,
+    CapabilitiesResponse,
     TtsSpeeds,
     TtsVoice,
     TtsProviderInfo,

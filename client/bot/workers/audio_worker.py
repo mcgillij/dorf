@@ -197,7 +197,7 @@ async def _process_audio_job(
         )
         if job.attempt == 1 and not job.speech.is_expired():
             retry = replace(job, attempt=2)
-            await queue.settle(raw, queue_name, retry.encode())
+            await queue.settle(raw, queue_name, retry.encode(), priority=True)
         else:
             await queue.dead_letter(
                 raw, "synthesis_failed", job, extra=metadata
@@ -208,12 +208,13 @@ async def _process_audio_job(
         _remove_opus(opus_path)
         await queue.settle(raw)
         return
-    playback = PlaybackJob(job.unique_id, opus_path, job.speech)
+    playback = PlaybackJob(job.unique_id, opus_path, job.speech, job.line_number)
     await queue.settle(raw, playback_queue_name, playback.encode(), marker=marker)
     logger.info(
-        "audio_worker.enqueued_playback trace_id=%s unique_id=%s",
+        "audio_worker.enqueued_playback trace_id=%s unique_id=%s line_number=%s",
         job.speech.trace_id,
         job.unique_id,
+        job.line_number,
     )
 
 
