@@ -22,6 +22,29 @@
             android:inputType="textUri"
             android:singleLine="true" />
         <TextView
+            android:id="@+id/url_preview"
+            style="@style/Detail"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp" />
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+            <Button
+                android:id="@+id/paste_url"
+                style="@style/Action"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/paste" />
+            <Button
+                android:id="@+id/saved_servers"
+                style="@style/Action"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/saved_servers" />
+        </LinearLayout>
+        <TextView
             style="@style/Detail"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

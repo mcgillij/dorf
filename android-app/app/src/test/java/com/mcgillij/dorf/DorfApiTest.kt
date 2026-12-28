@@ -287,6 +287,144 @@ class DorfApiTest {
         }
     }
 
+    @Test
+    fun `capabilities advertise feature gates and limits with conservative fallback`() {
+        val body = """{
+            "api_version":"2.0","git_sha":"abc123",
+            "capabilities":{
+                "request_cancel":true,"unified_stages":true,"tts_on_demand":true,
+                "links":true,"desktop_followup":true,"desktop_quick_checks":true
+            },
+            "limits":{"max_prompt_chars":250,"followup_question_max_chars":200,
+                "followup_answer_max_chars":500},
+            "pet_checks":[{"id":"Service Health","label":"Service health"},{"id":"gpu load","label":"GPU load"}]
+        }""".trimIndent()
+        withServer({ Reply(200, body) }) { api, requests ->
+            val caps = api.capabilities(ApiCall())
+            assertTrue(caps.requestCancel)
+            assertTrue(caps.unifiedStages)
+            assertTrue(caps.ttsOnDemand)
+            assertTrue(caps.links)
+            assertTrue(caps.desktopFollowup)
+            assertTrue(caps.desktopQuickChecks)
+            assertEquals(250, caps.maxPromptChars)
+            assertEquals(200, caps.maxFollowupQuestionChars)
+            assertEquals(500, caps.maxFollowupAnswerChars)
+            assertEquals(listOf("service health", "gpu load"), caps.checkIds)
+            assertEquals("2.0", caps.apiVersion)
+            assertEquals(listOf("/api/capabilities"), requests.map { it.path })
+        }
+        withServer({ Reply(404) }) { api, _ ->
+            val fallback = api.capabilities(ApiCall())
+            assertFalse(fallback.requestCancel)
+            assertFalse(fallback.unifiedStages)
+            assertFalse(fallback.desktopFollowup)
+            assertEquals(4000, fallback.maxPromptChars)
+            assertEquals(listOf("service health", "gpu load"), fallback.checkIds)
+        }
+        withServer({ request ->
+            if (request.path == "/api/capabilities") Reply(404)
+            else Reply(200, """{"version":"1.5","capabilities":{"request_cancel":true,"unified_stages":true},"limits":{"max_prompt_chars":123}}""")
+        }) { api, requests ->
+            val caps = api.capabilities(ApiCall())
+            assertTrue(caps.requestCancel)
+            assertTrue(caps.unifiedStages)
+            assertEquals(123, caps.maxPromptChars)
+            assertEquals("1.5", caps.apiVersion)
+            assertEquals(listOf("/api/capabilities", "/api/version"), requests.map { it.path })
+        }
+    }
+
+    @Test
+    fun `unified request state carries stage queue timing result and tts status`() {
+        val body = """{
+            "request_id":"req-1","stage":"queued","source":"android",
+            "queue_position":2,"queue_depth":3,"elapsed_seconds":1.5,
+            "queued_at":100.0,"updated_at":101.5,"result_available":false,
+            "result_ready":false,"result_status":"pending","tts_status":"tts_queued",
+            "cancelled":false
+        }""".trimIndent()
+        withServer({ Reply(200, body) }) { api, requests ->
+            val state = api.requestState(ApiCall(), "req-1")
+            assertEquals("req-1", state.id)
+            assertEquals("queued", state.stage)
+            assertEquals(2, state.queuePosition)
+            assertEquals(3, state.queueDepth)
+            assertEquals(1.5, state.elapsedSeconds)
+            assertEquals("pending", state.resultStatus)
+            assertEquals("tts_queued", state.ttsStatus)
+            assertEquals(listOf("/api/requests/req-1"), requests.map { it.path })
+        }
+    }
+
+    @Test
+    fun `cancel request distinguishes accepted repeated unknown and finished outcomes`() {
+        withServer({ request ->
+            when (request.path) {
+                "/api/pet/requests/cancel-1/cancel" -> Reply(202, """{"request_id":"cancel-1","status":"accepted","stage":"cancelled"}""")
+                "/api/pet/requests/repeat/cancel" -> Reply(202, """{"request_id":"repeat","status":"already_cancelled","already_cancelled":true}""")
+                "/api/pet/requests/gone/cancel" -> Reply(404, """{"detail":"Request expired or unknown"}""")
+                "/api/pet/requests/done/cancel" -> Reply(409, """{"detail":"Request already completed","stage":"ready"}""")
+                else -> Reply(500)
+            }
+        }) { api, requests ->
+            assertEquals(CancelOutcome.Cancelled(false), api.cancelRequest(ApiCall(), "cancel-1"))
+            assertEquals(CancelOutcome.Cancelled(true), api.cancelRequest(ApiCall(), "repeat"))
+            assertTrue(api.cancelRequest(ApiCall(), "gone") is CancelOutcome.Unknown)
+            assertEquals(CancelOutcome.AlreadyFinished("ready"), api.cancelRequest(ApiCall(), "done"))
+            assertTrue(requests.all { it.method == "POST" })
+            assertEquals(
+                listOf(
+                    "/api/pet/requests/cancel-1/cancel", "/api/pet/requests/repeat/cancel",
+                    "/api/pet/requests/gone/cancel", "/api/pet/requests/done/cancel",
+                ),
+                requests.map { it.path },
+            )
+        }
+    }
+
+    @Test
+    fun `fetch answer keeps card compatibility and filters result links`() {
+        val body = """{
+            "response":"Answer","speech_on_demand":true,
+            "links":["https://a.example/path","ftp://bad",42,"http://b.example", "https://a.example/path"],
+            "card":{"kind":"gpu","checked_at":10,"rows":[{"label":"Host","detail":"43 C","attention":false}]}
+        }""".trimIndent()
+        withServer({ Reply(200, body) }) { api, _ ->
+            val answer = api.fetchAnswer(ApiCall(), "dorf-123")
+            assertEquals(listOf("https://a.example/path", "http://b.example"), answer.links)
+            assertEquals("gpu", answer.card?.kind)
+            assertTrue(answer.speechOnDemand)
+        }
+    }
+
+    @Test
+    fun `structured failures expose category code retry-after and details`() {
+        withServer({
+            Reply(
+                503,
+                """{"detail":"Request queue is full","code":"queue_full","request_id":"req-x"}""",
+                headers = mapOf("Retry-After" to "7"),
+            )
+        }) { api, _ ->
+            val error = assertThrows(ApiFailure::class.java) { api.checkConnection(ApiCall()) }
+            assertEquals(FailureCategory.QUEUE_FULL, error.category)
+            assertEquals("queue_full", error.code)
+            assertEquals(503, error.status)
+            assertEquals(7, error.retryAfterSeconds)
+            assertTrue(error.retryable)
+            assertTrue(error.details!!.contains("queue_full"))
+        }
+        withServer({
+            Reply(429, """{"detail":"Too many","code":"rate_limited"}""", headers = mapOf("Retry-After" to "4"))
+        }) { api, _ ->
+            val error = assertThrows(ApiFailure::class.java) { api.checkConnection(ApiCall()) }
+            assertEquals(FailureCategory.RATE_LIMITED, error.category)
+            assertEquals(4, error.retryAfterSeconds)
+            assertTrue(error.message!!.contains("4 seconds"))
+        }
+    }
+
     private data class Request(
         val method: String,
         val path: String,

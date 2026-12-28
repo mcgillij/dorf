@@ -34,7 +34,13 @@ class ReplyHistoryDialog : DialogFragment() {
         val selected = entries.find { it.id == arguments?.getString(REPLY_ID) }
         if (selected != null) {
             val readings = selected.card?.rows.orEmpty().map { "${it.label}: ${it.detail}" }
-            val message = (listOfNotNull(selected.prompt, selected.text, selected.card?.let { getString(R.string.measured_at, it.checkedTime()) }) + readings).joinToString("\n\n")
+            val saved = selected.savedAt.takeIf { it > 0 }?.let { stamp ->
+                val time = java.text.DateFormat.getDateTimeInstance(
+                    java.text.DateFormat.SHORT, java.text.DateFormat.SHORT
+                ).format(java.util.Date(stamp))
+                getString(R.string.saved_at, time)
+            }
+            val message = (listOfNotNull(saved, selected.prompt, selected.text, selected.card?.let { getString(R.string.measured_at, it.checkedTime()) }) + readings).joinToString("\n\n")
             builder.setTitle(R.string.reply).setMessage(message)
                 .setNeutralButton(R.string.follow_up) { _, _ ->
                     (fragmentManager.findFragmentByTag(LIST) as? DialogFragment)?.dismiss()
@@ -75,6 +81,21 @@ class ReplyHistoryDialog : DialogFragment() {
                 arguments = Bundle().apply { putString(REPLY_ID, replyId) }
             }
             detail.show(fragmentManager, DETAIL)
+        }
+        list.listView.setOnItemLongClickListener { _, _, position, _ ->
+            val reply = adapter.getItem(position) ?: return@setOnItemLongClickListener false
+            AlertDialog.Builder(activity as MainActivity)
+                .setTitle(R.string.delete_reply_title)
+                .setMessage(R.string.delete_reply_message)
+                .setPositiveButton(R.string.delete_server) { _, _ ->
+                    if ((activity as MainActivity).deleteReply(reply.id)) {
+                        adapter.remove(reply)
+                        adapter.notifyDataSetChanged()
+                    }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+            true
         }
         list.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
             ReplyHistoryDialog().show(fragmentManager, CONFIRM)

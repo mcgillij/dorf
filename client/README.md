@@ -85,7 +85,14 @@ settings with Manage Messages permission where noted:
   `!memory pet clear` deletes stored pet turns (both `godot` and `android`).
   API clients must send a valid `session_id` (`^[A-Za-z0-9_-]{1,128}$`). The
   desktop pet persists its ID in `user://dorf_memory.cfg` (`DORF_MEMORY_FILE`
-  overrides); `!memory pet clear` clears stored pet history server-side.
+  overrides); `!memory pet clear` clears stored pet history server-side. The
+  pet also keeps per-server connection settings/tokens in
+  `user://dorf_settings.cfg`, recent transcript entries in
+  `user://dorf_history.cfg`, recoverable accepted requests in
+  `user://dorf_request.cfg` and window positions in `user://dorf_window.cfg`
+  (`DORF_SETTINGS_FILE`, `DORF_HISTORY_FILE`, `DORF_REQUEST_FILE` and
+  `DORF_WINDOW_FILE` override those paths). Clear transcript history from the
+  pet's History window; it is local to each server URL.
 
 Mode changes, shared channel/room clears, and pet controls require Manage
 Messages in a server (room/pet controls must come from the configured server,

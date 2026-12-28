@@ -9,6 +9,7 @@ import java.net.URI
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import org.json.JSONArray
 import org.json.JSONObject
 
 internal data class Server(val url: String) {
@@ -26,7 +27,14 @@ internal data class Server(val url: String) {
 }
 
 internal class ApiFailure(
-    message: String, val retryable: Boolean = true, val needsAccess: Boolean = false,
+    message: String,
+    val retryable: Boolean = true,
+    val needsAccess: Boolean = false,
+    val category: FailureCategory = FailureCategory.UNKNOWN,
+    val code: String? = null,
+    val status: Int? = null,
+    val retryAfterSeconds: Int? = null,
+    val details: String? = null,
 ) : IOException(message)
 
 /** Disconnect the current request when its screen or request is no longer active. */
@@ -79,11 +87,75 @@ internal class DorfApi(
 ) {
     fun checkConnection(call: ApiCall) {
         if (json(call, "/api/pet/status").optString("status") != "ok") {
-            throw ApiFailure("Unexpected readiness response. Check the server URL.", false)
+            throw ApiFailure(
+                "Unexpected readiness response. Check the server URL.", false,
+                category = FailureCategory.SERVER,
+            )
         }
     }
 
-    fun requestStage(call: ApiCall, id: String): String = json(call, "/api/pet/requests/$id").optString("stage")
+    /** Fetch advertised capabilities with a conservative fallback for older servers. */
+    fun capabilities(call: ApiCall): ServerCapabilities {
+        call.checkActive()
+        val first = try {
+            mapOf("capabilities" to json(call, "/api/capabilities"))
+        } catch (error: ApiFailure) {
+            if (error.status == 404 || error.status == 405) {
+                try {
+                    mapOf("capabilities" to json(call, "/api/version"))
+                } catch (versionError: ApiFailure) {
+                    if (versionError.status == 404 || versionError.status == 405) {
+                        return ServerCapabilities.FALLBACK
+                    }
+                    if (versionError.needsAccess) throw versionError
+                    return ServerCapabilities.FALLBACK
+                }
+            } else {
+                if (error.needsAccess) throw error
+                return ServerCapabilities.FALLBACK
+            }
+        }
+        return runCatching { ServerCapabilities.parse(first.getValue("capabilities")) }
+            .getOrDefault(ServerCapabilities.FALLBACK)
+    }
+
+    /** Legacy plain stage endpoint used when unified stages are not advertised. */
+    fun requestStage(call: ApiCall, id: String): String =
+        json(call, "/api/pet/requests/$id").optString("stage")
+
+    /** Unified request status for authenticated desktop and mobile clients. */
+    fun requestState(call: ApiCall, id: String): RequestState {
+        require(id.matches(REQUEST_ID))
+        return RequestState.parse(id, json(call, "/api/requests/$id"))
+    }
+
+    fun cancelRequest(call: ApiCall, id: String): CancelOutcome {
+        require(id.matches(REQUEST_ID))
+        return request(call, "/api/pet/requests/$id/cancel", 10_000) { connection ->
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            val bytes = "{}".toByteArray(Charsets.UTF_8)
+            connection.setFixedLengthStreamingMode(bytes.size)
+            connection.outputStream.use { it.write(bytes) }
+            when (val status = connection.responseCode) {
+                in 200..299 -> {
+                    val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val value = runCatching { JSONObject(text) }.getOrNull()
+                    CancelOutcome.Cancelled(
+                        alreadyCancelled = value?.optString("status") == "already_cancelled" ||
+                            value?.optBoolean("already_cancelled") == true,
+                    )
+                }
+                404 -> CancelOutcome.Unknown()
+                409 -> {
+                    val body = readJson(connection.errorStream)
+                    CancelOutcome.AlreadyFinished(body?.optString("stage")?.ifEmpty { null })
+                }
+                else -> throw failure(status, connection)
+            }
+        }
+    }
 
     fun advanceRequest(call: ApiCall, request: PendingRequest): RequestProgress {
         if (request.serverUrl != server.url) throw ApiFailure("Confirm the server before retrying.", false)
@@ -121,8 +193,24 @@ internal class DorfApi(
         val text = result.opt("response") as? String
             ?: throw ApiFailure("The server returned an incomplete reply.")
         if (text.isBlank()) throw ApiFailure("Dorf couldn’t generate an answer.", retryable = false)
-        return Answer(id, text, card = ResultCard.read(result.optJSONObject("card")),
-            speechOnDemand = result.optBoolean("speech_on_demand"))
+        return Answer(
+            id, text, card = ResultCard.read(result.optJSONObject("card")),
+            speechOnDemand = result.optBoolean("speech_on_demand"),
+            links = parseLinks(result.optJSONArray("links")),
+        )
+    }
+
+    private fun parseLinks(array: JSONArray?): List<String> {
+        if (array == null) return emptyList()
+        val links = buildList {
+            for (i in 0 until array.length()) {
+                val url = (array.opt(i) as? String)?.trim().orEmpty()
+                if (url.startsWith("https://", ignoreCase = true) ||
+                    url.startsWith("http://", ignoreCase = true)
+                ) add(url)
+            }
+        }
+        return links.distinctBy { it.lowercase() }.take(5)
     }
 
     /** Poll until the WAV is ready, then stream it into the private cache. */
@@ -170,7 +258,7 @@ internal class DorfApi(
                         null, "pending" -> PENDING
                         else -> UNAVAILABLE
                     }
-                    else -> throw failure(status)
+                    else -> throw failure(status, connection)
                 }
             }
             if (outcome != PENDING) return outcome == DONE
@@ -216,12 +304,15 @@ internal class DorfApi(
             connection.outputStream.use { it.write(bytes) }
         }
         val status = connection.responseCode
-        if (status !in 200..299) throw failure(status)
+        if (status !in 200..299) throw failure(status, connection)
         val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         try {
             JSONObject(text)
         } catch (_: org.json.JSONException) {
-            throw ApiFailure("The server returned an unreadable response.")
+            throw ApiFailure(
+                "The server returned an unreadable response.", true,
+                category = FailureCategory.SERVER, details = text.take(200),
+            )
         }
     }
 
@@ -240,20 +331,189 @@ internal class DorfApi(
             connection.instanceFollowRedirects = false
             connection.useCaches = false
             return run(connection)
+        } catch (error: ApiFailure) {
+            throw error
+        } catch (error: java.net.SocketTimeoutException) {
+            throw ApiFailure(
+                "The request timed out. Check the connection and try again.", true,
+                category = FailureCategory.TIMEOUT,
+                details = error.toString(),
+            )
+        } catch (error: InterruptedIOException) {
+            if (call.cancelled || Thread.currentThread().isInterrupted) throw InterruptedIOException()
+            throw error
+        } catch (error: javax.net.ssl.SSLException) {
+            if (call.cancelled) throw InterruptedIOException()
+            throw ApiFailure(
+                "Couldn’t verify the server’s HTTPS certificate.", false,
+                category = FailureCategory.TLS, details = error.toString(),
+            )
+        } catch (error: java.net.UnknownHostException) {
+            if (call.cancelled) throw InterruptedIOException()
+            throw ApiFailure(
+                "The server hostname could not be resolved. Check the server URL and Tailscale DNS.", true,
+                category = FailureCategory.DNS, details = error.toString(),
+            )
+        } catch (error: IOException) {
+            if (call.cancelled || Thread.currentThread().isInterrupted) throw InterruptedIOException()
+            throw ApiFailure(
+                "Couldn’t reach the server. Check that Tailscale is connected.", true,
+                category = FailureCategory.NETWORK, details = error.toString(),
+            )
         } finally {
             call.finish(connection)
         }
     }
 
+    private fun readErrorBody(connection: HttpURLConnection): String? {
+        val stream = connection.errorStream ?: return null
+        return runCatching {
+            stream.bufferedReader(Charsets.UTF_8).use { reader ->
+                val text = StringBuilder()
+                val buffer = CharArray(1024)
+                while (text.length < 4096) {
+                    val count = reader.read(buffer, 0, minOf(buffer.size, 4096 - text.length))
+                    if (count < 0) break
+                    text.append(buffer, 0, count)
+                }
+                text.toString()
+            }
+        }.getOrNull()
+    }
+
+    private fun readJson(stream: java.io.InputStream?): JSONObject? {
+        if (stream == null) return null
+        return runCatching {
+            val text = stream.bufferedReader(Charsets.UTF_8).use { it.readText().take(4096) }
+            JSONObject(text)
+        }.getOrNull()
+    }
+
+    private fun failure(status: Int, connection: HttpURLConnection): ApiFailure {
+        val raw = readErrorBody(connection)
+        val parsed = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val detail = (parsed?.opt("detail") as? String)?.takeIf { it.isNotBlank() }
+            ?: (parsed?.opt("message") as? String)?.takeIf { it.isNotBlank() }
+        val code = parsed?.opt("code") as? String
+        val retryAfter = connection.getHeaderField("Retry-After")?.trim()?.toIntOrNull()
+            ?: connection.getHeaderField("retry-after")?.trim()?.toIntOrNull()
+        val diagnostics = raw?.takeIf { it.isNotBlank() }
+        return when (status) {
+            401 -> ApiFailure(
+                "Sign in to Tailscale and check the full Dorf server URL in Connection (HTTP 401).", false,
+                needsAccess = true, category = FailureCategory.AUTH, code = code, status = status,
+                details = diagnostics ?: detail,
+            )
+            403 -> ApiFailure(
+                "Access denied (HTTP 403). Check that the server allows your Tailscale account.", false,
+                needsAccess = true, category = FailureCategory.AUTH, code = code, status = status,
+                details = diagnostics ?: detail,
+            )
+            409 -> ApiFailure(
+                "The server rejected the request key. Choose Ask again.", false,
+                category = FailureCategory.CLIENT, code = code, status = status,
+                details = diagnostics ?: detail,
+            )
+            429 -> {
+                val seconds = retryAfter ?: 15
+                val message = if (code == "rate_limited") {
+                    "Too many requests. Try again in $seconds seconds."
+                } else {
+                    "Audio is cooling down. Try Replay in $seconds seconds."
+                }
+                ApiFailure(
+                    message, true, category = FailureCategory.RATE_LIMITED, code = code, status = status,
+                    retryAfterSeconds = seconds, details = diagnostics ?: detail,
+                )
+            }
+            503 -> when (code) {
+                "worker_offline" -> ApiFailure(
+                    "The reply worker is offline. Try again shortly.", true,
+                    category = FailureCategory.WORKER_OFFLINE, code = code, status = status,
+                    retryAfterSeconds = retryAfter, details = diagnostics ?: detail,
+                )
+                "queue_full" -> ApiFailure(
+                    "The request queue is full. Try again shortly.", true,
+                    category = FailureCategory.QUEUE_FULL, code = code, status = status,
+                    retryAfterSeconds = retryAfter, details = diagnostics ?: detail,
+                )
+                else -> ApiFailure(
+                    detail ?: "The pet API or its queue is unavailable. Check the server.", true,
+                    category = FailureCategory.SERVER, code = code, status = status,
+                    retryAfterSeconds = retryAfter, details = diagnostics ?: detail,
+                )
+            }
+            504 -> ApiFailure(
+                "The server timed out. Retry to recover this request.", true,
+                category = FailureCategory.TIMEOUT, code = code, status = status,
+                details = diagnostics ?: detail,
+            )
+            404 -> ApiFailure(
+                "The server endpoint is missing (HTTP 404). Check the server URL and update the app.", false,
+                category = FailureCategory.CLIENT, code = code, status = status,
+                details = diagnostics ?: detail,
+            )
+            in 300..499 -> ApiFailure(
+                detail ?: "The server rejected the request (HTTP $status).", false,
+                category = FailureCategory.CLIENT, code = code, status = status,
+                details = diagnostics ?: detail,
+            )
+            else -> ApiFailure(
+                detail ?: "The server returned HTTP $status. Try again in a moment.", true,
+                category = FailureCategory.SERVER, code = code, status = status,
+                retryAfterSeconds = retryAfter, details = diagnostics ?: detail,
+            )
+        }
+    }
+
     private fun failure(status: Int): ApiFailure = when (status) {
-        401 -> ApiFailure("Sign in to Tailscale and check the full Dorf server URL in Connection (HTTP 401).", false, needsAccess = true)
-        403 -> ApiFailure("Access denied (HTTP 403). Check that the server allows your Tailscale account.", false, needsAccess = true)
-        409 -> ApiFailure("The server rejected the request key. Choose Ask again.", false)
-        429 -> ApiFailure("Audio is cooling down. Try Replay in 15 seconds.")
-        503 -> ApiFailure("The pet API or its queue is unavailable. Check the server.")
-        504 -> ApiFailure("The server timed out. Retry to recover this request.")
-        in 300..499 -> ApiFailure("The server rejected the request (HTTP $status).", false)
-        else -> ApiFailure("The server returned HTTP $status. Try again in a moment.")
+        401 -> failureFor(401)
+        403 -> failureFor(403)
+        409 -> failureFor(409)
+        429 -> failureFor(429)
+        503 -> failureFor(503)
+        504 -> failureFor(504)
+        404 -> failureFor(404)
+        else -> failureFor(status)
+    }
+
+    private fun failureFor(status: Int): ApiFailure = when (status) {
+        401 -> ApiFailure(
+            "Sign in to Tailscale and check the full Dorf server URL in Connection (HTTP 401).", false,
+            needsAccess = true, category = FailureCategory.AUTH, status = 401,
+        )
+        403 -> ApiFailure(
+            "Access denied (HTTP 403). Check that the server allows your Tailscale account.", false,
+            needsAccess = true, category = FailureCategory.AUTH, status = 403,
+        )
+        409 -> ApiFailure(
+            "The server rejected the request key. Choose Ask again.", false,
+            category = FailureCategory.CLIENT, status = 409,
+        )
+        429 -> ApiFailure(
+            "Audio is cooling down. Try Replay in 15 seconds.", true,
+            category = FailureCategory.RATE_LIMITED, status = 429, retryAfterSeconds = 15,
+        )
+        503 -> ApiFailure(
+            "The pet API or its queue is unavailable. Check the server.", true,
+            category = FailureCategory.SERVER, status = 503,
+        )
+        504 -> ApiFailure(
+            "The server timed out. Retry to recover this request.", true,
+            category = FailureCategory.TIMEOUT, status = 504,
+        )
+        404 -> ApiFailure(
+            "The server endpoint is missing (HTTP 404). Check the server URL and update the app.", false,
+            category = FailureCategory.CLIENT, status = 404,
+        )
+        in 300..499 -> ApiFailure(
+            "The server rejected the request (HTTP $status).", false,
+            category = FailureCategory.CLIENT, status = status,
+        )
+        else -> ApiFailure(
+            "The server returned HTTP $status. Try again in a moment.", true,
+            category = FailureCategory.SERVER, status = status,
+        )
     }
 
     companion object {
