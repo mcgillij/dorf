@@ -36,22 +36,49 @@ async def _handle_stop(bot, data: dict) -> tuple[str, str, str] | None:
     if type(stopped_at_us) is not int or stopped_at_us <= 0:
         return
 
+    trace_id = data.get("trace_id")
+    user_id = data.get("user_id")
+
     # Set the in-process cutoff before yielding, so a stale Redis lookup
     # cannot start speech while the stop is being recorded.
     try:
         session.stop_speech(room, stopped_at_us)
     except Exception:
-        logger.exception("voice_control.stop_player_failed trace_id=%s", data.get("trace_id"))
-    await record_stop(room, target, stopped_at_us)
-    voice_ops.increment_metric("voice_stops")
+        logger.exception("voice_control.stop_player_failed trace_id=%s", trace_id)
+    try:
+        await record_stop(room, target, stopped_at_us)
+    except Exception as exc:
+        logger.warning(
+            "voice_control.record_stop_failed trace_id=%s error=%s",
+            trace_id,
+            type(exc).__name__,
+        )
+        raise
+    try:
+        voice_ops.increment_metric("voice_stops")
+    except Exception as exc:
+        logger.warning(
+            "voice_control.metric_failed metric=voice_stops error=%s",
+            type(exc).__name__,
+        )
 
     logger.info(
-        "voice_control.stop trace_id=%s target=%s guild_id=%s channel_id=%s",
-        data.get("trace_id"),
+        "voice_control.stop trace_id=%s target=%s user_id=%s guild_id=%s channel_id=%s stopped_at_us=%s",
+        trace_id,
         target,
+        user_id,
         room.guild_id,
         room.channel_id,
+        stopped_at_us,
     )
+    if data.get("barge_in"):
+        logger.info(
+            "voice.barge_in_stopped trace_id=%s user_id=%s persona=%s stopped_at_us=%s",
+            trace_id,
+            user_id,
+            target,
+            stopped_at_us,
+        )
     if target == "all" and not data.get("forwarded"):
         peer = "nic" if persona == "derf" else "derf"
         forwarded = {**data, "stopped_at_us": stopped_at_us, "forwarded": True}

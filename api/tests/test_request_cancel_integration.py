@@ -100,3 +100,111 @@ def test_cancel_inflight_desktop_and_tts_stage(live):
     assert stage["tts_status"] == "tts_queued"
     assert db.llen(main.PET_TTS_QUEUE) == 1
     assert client.get(f"/api/requests/{speech_id}").json()["tts_status"] == "tts_queued"
+
+
+def test_real_per_client_queue_cap_and_stage_caller(live, monkeypatch):
+    client, db = live
+    monkeypatch.setattr(
+        main, "CLIENT_TOKENS", {"phone": "phone-token", "tablet": "tablet-token"}
+    )
+    monkeypatch.setattr(main, "_CLIENT_QUEUE_LIMIT", 1)
+    monkeypatch.setattr(main, "_QUEUE_LIMIT", 4)
+    monkeypatch.setattr(main, "_CLIENT_RATE_LIMIT_PER_MINUTE", 100)
+
+    first = client.post(
+        "/api/process_query",
+        json={"query": "phone one"},
+        headers={"X-Dorf-Token": "phone-token"},
+    )
+    assert first.status_code == 200
+    assert json.loads(db.get(f"request_stage:{first.json()['unique_id']}"))["caller"] == "phone"
+    capped = client.post(
+        "/api/process_query",
+        json={"query": "phone two"},
+        headers={"X-Dorf-Token": "phone-token"},
+    )
+    assert capped.status_code == 503
+    assert capped.json()["code"] == "queue_full"
+    assert capped.headers["X-Queue-Depth"] == "1"
+    assert capped.headers["X-Queue-Limit"] == "1"
+    tablet = client.post(
+        "/api/process_query",
+        json={"query": "tablet one"},
+        headers={"X-Dorf-Token": "tablet-token"},
+    )
+    assert tablet.status_code == 200
+    history = client.get(
+        "/api/requests?limit=5", headers={"X-Dorf-Token": "tablet-token"}
+    ).json()["requests"]
+    assert {entry["caller"] for entry in history} == {"phone", "tablet"}
+
+
+def test_real_stage_and_history_ttls_use_effective_config(live, monkeypatch):
+    client, db = live
+    monkeypatch.setattr(main, "_REQUEST_STAGE_TTL_S", 88)
+    monkeypatch.setattr(main, "_REQUEST_HISTORY_TTL_S", 77)
+    uid = client.post(
+        "/api/process_query",
+        json={"query": "ttl", "client": "android"},
+    ).json()["unique_id"]
+    assert 0 < db.ttl(f"request_stage:{uid}") <= 88
+    assert 0 < db.ttl(f"pet_stage:{uid}") <= 88
+    assert 0 < db.ttl(f"request_caller:{uid}") <= 88
+    assert 0 < db.ttl(f"request_history:{uid}") <= 77
+    assert 0 < db.ttl(main.REQUEST_HISTORY_INDEX_KEY) <= 77
+
+
+def test_real_request_history_purge_and_terminal_delete(live, tmp_path, monkeypatch):
+    client, db = live
+    monkeypatch.setenv("AUDIO_OUTPUT_DIR", str(tmp_path))
+    audio_dir = tmp_path / "pet-speech"
+    audio_dir.mkdir()
+    first = client.post("/api/process_query", json={"query": "history secret one"}).json()["unique_id"]
+    second = client.post("/api/process_query", json={"query": "history secret two"}).json()["unique_id"]
+    history = client.get("/api/requests?limit=10")
+    assert history.status_code == 200
+    body = history.json()
+    assert [entry["request_id"] for entry in body["requests"]] == [second, first]
+    assert "history secret" not in history.text
+    assert 0 < db.ttl(f"request_history:{first}") <= main._REQUEST_HISTORY_TTL_S
+
+    # Cancel updates history metadata.
+    assert client.post(f"/api/requests/{first}/cancel").status_code == 202
+    entries = {entry["request_id"]: entry for entry in client.get("/api/requests").json()["requests"]}
+    assert entries[first]["cancelled"] is True
+    assert entries[first]["stage"] == "cancelled"
+
+    wav = audio_dir / f"pet_{second}.wav"
+    wav.write_bytes(b"RIFF")
+    db.set(f"pet_tts:{second}", str(wav), ex=600)
+    db.set(f"pet_tts_error:{second}", "failed", ex=600)
+    db.set(f"request_caller:{second}", "desktop", ex=600)
+    purged = client.delete(f"/api/requests/{second}/purge")
+    assert purged.status_code == 200
+    assert purged.json()["removed_files"] == 1
+    assert not wav.exists()
+    for prefix in (
+        main.REQUEST_STAGE_KEY_PREFIX,
+        main.PET_STAGE_KEY_PREFIX,
+        main.PET_RESULT_KEY_PREFIX,
+        main.PET_RESPONSE_KEY_PREFIX,
+        main.RESPONSE_KEY_PREFIX,
+        main.PET_TTS_KEY_PREFIX,
+        main.PET_TTS_REQUESTED_KEY_PREFIX,
+        main.PET_TTS_ERROR_KEY_PREFIX,
+        main.REQUEST_CANCEL_KEY_PREFIX,
+        main.REQUEST_HISTORY_KEY_PREFIX,
+        main.REQUEST_CALLER_KEY_PREFIX,
+    ):
+        assert db.get(f"{prefix}:{second}") is None, prefix
+    assert db.zscore(main.REQUEST_HISTORY_INDEX_KEY, second) is None
+    assert db.get(f"request_history:{first}") is not None
+
+    # DELETE purges a completed request but cancels a pending one.
+    ready_id = client.post("/api/process_query", json={"query": "ready"}).json()["unique_id"]
+    db.set(f"pet_result:{ready_id}", json.dumps({"response": "done"}), ex=600)
+    terminal = client.delete(f"/api/requests/{ready_id}")
+    assert terminal.status_code == 200
+    assert terminal.json()["status"] == "purged"
+    assert db.get(f"pet_result:{ready_id}") is None
+    assert db.get(f"request_history:{ready_id}") is None

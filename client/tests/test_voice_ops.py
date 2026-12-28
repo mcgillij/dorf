@@ -31,6 +31,7 @@ def voice_env(tmp_path, monkeypatch):
         "VOICE_MUTED",
         "VOICE_SESSION_TTL_S",
         "VOICE_SPEECH_MAX_AGE_S",
+        "VOICE_BARGE_IN_MODE",
         "VOICE_WAKE_ALIASES_DERF",
         "VOICE_WAKE_ALIASES_NIC",
     ):
@@ -122,6 +123,7 @@ def test_settings_env_fallback_validation_and_overrides(voice_env, monkeypatch):
     monkeypatch.setenv("VOICE_RELAY_ENABLED", "off")
     monkeypatch.setenv("VOICE_SESSION_TTL_S", "45")
     monkeypatch.setenv("VOICE_SPEECH_MAX_AGE_S", "120")
+    monkeypatch.setenv("VOICE_BARGE_IN_MODE", "barge_in")
     monkeypatch.setenv("VOICE_WAKE_ALIASES_DERF", "captain, Skipper")
     monkeypatch.setenv("VOICE_WAKE_ALIASES_NIC", "nurse")
 
@@ -129,6 +131,8 @@ def test_settings_env_fallback_validation_and_overrides(voice_env, monkeypatch):
     assert voice_ops.get_muted() is False
     assert voice_ops.get_session_ttl_s() == 45
     assert voice_ops.get_speech_max_age_us() == 120_000_000
+    assert voice_ops.get_barge_in_mode() == "barge_in"
+    assert voice_ops.get_barge_in_enabled() is True
     assert voice_ops.get_wake_aliases("derf") == ("captain", "Skipper")
     assert "captain" in voice_ops.effective_wake_names("derf")
     assert "nurse" in voice_ops.effective_wake_names("nic")
@@ -148,6 +152,9 @@ def test_settings_env_fallback_validation_and_overrides(voice_env, monkeypatch):
     assert voice_ops.get_setting_with_source("session_ttl_s")[1] == "override"
     assert voice_ops.set_setting("derf_wake_aliases", "boss, chief") == "boss,chief"
     assert voice_ops.get_wake_aliases("derf") == ("boss", "chief")
+    assert voice_ops.set_setting("barge_in_mode", "stop_phrase_only") == "stop_phrase_only"
+    assert voice_ops.get_barge_in_mode() == "stop_phrase_only"
+    assert voice_ops.get_barge_in_enabled() is False
 
     assert voice_ops.reset_setting("relay_enabled") == "false"
     assert voice_ops.get_relay_enabled() is False
@@ -160,6 +167,7 @@ def test_settings_env_fallback_validation_and_overrides(voice_env, monkeypatch):
         ("session_ttl_s", "3601"),
         ("session_ttl_s", "abc"),
         ("speech_max_age_s", "86401"),
+        ("barge_in_mode", "maybe"),
         ("derf_wake_aliases", "bad name"),
         ("nic_wake_aliases", ",".join(f"a{i}" for i in range(9))),
     ):

@@ -222,7 +222,18 @@ def _is_stop_command(text: str) -> bool:
     return match is not None and not (match["leading"] and match["trailing"])
 
 
-def _prepare_dispatch(room, trace_id, user_id, persona, text, captured_at_us, *, is_stop):
+def _prepare_dispatch(
+    room,
+    trace_id,
+    user_id,
+    persona,
+    text,
+    captured_at_us,
+    *,
+    is_stop,
+    response_started_at_us=None,
+    barge_in_capture_us=None,
+):
     payload = {
         "message": text,
         "trace_id": trace_id,
@@ -235,9 +246,25 @@ def _prepare_dispatch(room, trace_id, user_id, persona, text, captured_at_us, *,
         queue = VOICE_CONTROL_DERF_QUEUE if persona == "derf" else VOICE_CONTROL_NIC_QUEUE
     else:
         unique_id = uuid.uuid5(uuid.NAMESPACE_URL, f"dorf:voice-response:{trace_id}").hex
-        payload.update(unique_id=unique_id, started_at_us=captured_at_us)
+        started_at_us = (
+            response_started_at_us if response_started_at_us is not None else captured_at_us
+        )
+        payload.update(unique_id=unique_id, started_at_us=started_at_us)
+        if barge_in_capture_us is not None:
+            # Keep the barge-in turn's original capture ordering for follow-up
+            # session updates while starting its speech after the stop cutoff.
+            payload["captured_at_us"] = barge_in_capture_us
         queue = VOICE_RESPONSE_QUEUE if persona == "derf" else VOICE_NIC_RESPONSE_QUEUE
     return queue, payload, persona
+
+
+def _increment_metric(metric: str) -> None:
+    try:
+        voice_ops.increment_metric(metric)
+    except Exception as exc:
+        logger.warning(
+            "voice.metric_failed metric=%s error=%s", metric, type(exc).__name__
+        )
 
 
 # Initialize the database
@@ -716,6 +743,68 @@ class WhisperWorker:
                 reason,
             )
 
+    async def _barge_in_mode(self) -> str:
+        try:
+            return await asyncio.to_thread(voice_ops.get_barge_in_mode)
+        except Exception as exc:
+            logger.warning(
+                "voice.barge_in_error reason=config error=%s", type(exc).__name__
+            )
+            return voice_ops.BARGE_IN_MODE_DEFAULT
+
+    async def _publish_barge_in_stop(
+        self,
+        room,
+        *,
+        trace_id,
+        user_id,
+        playing_persona,
+        stopped_at_us,
+    ) -> bool:
+        queue = (
+            VOICE_CONTROL_DERF_QUEUE
+            if playing_persona == "derf"
+            else VOICE_CONTROL_NIC_QUEUE
+        )
+        payload = {
+            "trace_id": trace_id,
+            "user_id": user_id,
+            "guild_id": room.guild_id,
+            "channel_id": room.channel_id,
+            "action": "stop",
+            "target": playing_persona,
+            "stopped_at_us": stopped_at_us,
+            "barge_in": True,
+        }
+        marker_key = f"voice_barge_in_stop:{trace_id}"
+        try:
+            if await asyncio.to_thread(redis_client.get, _WORKER_LOCK_KEY) != self._lock_token:
+                raise WorkerLeaseLost
+            if await asyncio.to_thread(redis_client.get, marker_key) is not None:
+                return False
+            await asyncio.to_thread(redis_client.lpush, queue, json.dumps(payload))
+            setter = getattr(redis_client, "set", None)
+            if callable(setter):
+                try:
+                    await asyncio.to_thread(
+                        setter, marker_key, "1", ex=_DISPATCH_TTL_S
+                    )
+                except TypeError:
+                    await asyncio.to_thread(setter, marker_key, "1")
+        except WorkerLeaseLost:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "voice.barge_in_error trace_id=%s user_id=%s persona=%s error=%s",
+                trace_id,
+                user_id,
+                playing_persona,
+                type(exc).__name__,
+            )
+            _increment_metric("barge_in_errors")
+            return False
+        return True
+
     async def _process_job(self, whisper_client, raw_value, path_info):
         audio_path = path_info.get("audio_path")
         user_id = path_info.get("user_id")
@@ -753,7 +842,7 @@ class WhisperWorker:
                 trace_id,
                 user_id,
             )
-            voice_ops.increment_metric("transcription_optout")
+            _increment_metric("transcription_optout")
             await self._discard_audio(raw_value, audio_path)
             return
 
@@ -778,28 +867,60 @@ class WhisperWorker:
             try:
                 text = (await whisper_client.get_text(audio_path, trace_id=trace_id)).strip()
             except WhisperRequestError as error:
-                voice_ops.increment_metric("transcriptions_failed")
+                _increment_metric("transcriptions_failed")
                 await self._retry_job(raw_value, path_info, str(error))
                 await asyncio.sleep(self._retry_backoff_s)
                 return
             if not text:
                 logger.info("whisper.no_speech trace_id=%s", trace_id)
-                voice_ops.increment_metric("transcriptions_empty")
+                _increment_metric("transcriptions_empty")
                 await self._discard_audio(raw_value, audio_path)
                 return
-            voice_ops.increment_metric("transcriptions_ok")
-
-            is_stop = _is_stop_command(text)
-            playing_persona = path_info.get("playing_persona")
-            if playing_persona in ("derf", "nic") and not is_stop:
-                logger.info("whisper.playback_audio_ignored trace_id=%s", trace_id)
-                await self._discard_audio(raw_value, audio_path)
-                return
+            _increment_metric("transcriptions_ok")
 
             # Old payloads use WAV mtime, preserving their cutoff across retries.
             captured_at_us = path_info.get("captured_at_us") or audio_stat.st_mtime_ns // 1_000
+            is_stop = _is_stop_command(text)
+            playing_persona = path_info.get("playing_persona")
+            if playing_persona not in ("derf", "nic"):
+                playing_persona = None
+            barge_in = False
+            if playing_persona and not is_stop:
+                mode = await self._barge_in_mode()
+                if mode != voice_ops.BARGE_IN_MODE_BARGE_IN:
+                    logger.info("whisper.playback_audio_ignored trace_id=%s", trace_id)
+                    await self._discard_audio(raw_value, audio_path)
+                    return
+                barge_in = True
+                _increment_metric("barge_in_detected")
+                logger.info(
+                    "voice.barge_in_detected trace_id=%s user_id=%s persona=%s",
+                    trace_id,
+                    user_id,
+                    playing_persona,
+                )
+                # Stop the old playback before routing/dispatching the new
+                # turn. The cutoff is at captured_at_us; the new response
+                # starts one microsecond later so the stop cannot cancel it.
+                published = await self._publish_barge_in_stop(
+                    room,
+                    trace_id=trace_id,
+                    user_id=user_id,
+                    playing_persona=playing_persona,
+                    stopped_at_us=captured_at_us,
+                )
+                if published:
+                    _increment_metric("barge_in_stopped")
+                    logger.info(
+                        "voice.barge_in_stopped trace_id=%s user_id=%s persona=%s stopped_at_us=%s",
+                        trace_id,
+                        user_id,
+                        playing_persona,
+                        captured_at_us,
+                    )
+
             persona = _addressed_persona(text)
-            if persona is None and playing_persona in ("derf", "nic"):
+            if persona is None and playing_persona:
                 persona = playing_persona
             if persona is None:
                 persona, last_capture = await asyncio.to_thread(
@@ -808,12 +929,34 @@ class WhisperWorker:
                 if last_capture is not None and captured_at_us < int(last_capture):
                     persona = None
             if persona not in ("derf", "nic"):
+                if barge_in:
+                    _increment_metric("barge_in_unrouted")
+                    logger.info(
+                        "voice.barge_in_unrouted trace_id=%s user_id=%s persona=%s reason=no_persona",
+                        trace_id,
+                        user_id,
+                        playing_persona,
+                    )
                 logger.info("whisper.unrouted trace_id=%s reason=no_bot_name", trace_id)
                 await self._discard_audio(raw_value, audio_path)
                 return
 
+            response_started_at_us = None
+            barge_in_capture_us = None
+            if barge_in:
+                response_started_at_us = captured_at_us + 1
+                barge_in_capture_us = captured_at_us
+
             dispatch = _prepare_dispatch(
-                room, trace_id, user_id, persona, text, captured_at_us, is_stop=is_stop
+                room,
+                trace_id,
+                user_id,
+                persona,
+                text,
+                captured_at_us,
+                is_stop=is_stop,
+                response_started_at_us=response_started_at_us,
+                barge_in_capture_us=barge_in_capture_us,
             )
             pending = await asyncio.to_thread(
                 redis_client.eval,
@@ -835,6 +978,12 @@ class WhisperWorker:
         session_ttl_s = await asyncio.to_thread(
             voice_ops.get_session_ttl_s, default=self._session_ttl_s
         )
+        if queue in (VOICE_CONTROL_DERF_QUEUE, VOICE_CONTROL_NIC_QUEUE):
+            dispatch_time_us = payload["stopped_at_us"]
+        else:
+            dispatch_time_us = payload.get("captured_at_us")
+            if dispatch_time_us is None:
+                dispatch_time_us = payload["started_at_us"]
         result = await asyncio.to_thread(
             redis_client.eval,
             _DISPATCH_LUA,
@@ -852,8 +1001,7 @@ class WhisperWorker:
             session_ttl_s,
             _DISPATCH_TTL_S,
             self._lock_token,
-            payload["stopped_at_us"] if queue in (VOICE_CONTROL_DERF_QUEUE, VOICE_CONTROL_NIC_QUEUE)
-            else payload["started_at_us"],
+            dispatch_time_us,
         )
         if result == -1:
             raise WorkerLeaseLost

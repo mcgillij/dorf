@@ -306,6 +306,9 @@ class VoiceAdminCog(commands.Cog):
         )
         ttl_value = setting_map.get("session_ttl_s", {}).get("value", "60")
         speech_age = setting_map.get("speech_max_age_s", {}).get("value", "300")
+        barge_info = setting_map.get("barge_in_mode", {})
+        barge_mode = barge_info.get("value", voice_ops.BARGE_IN_MODE_DEFAULT)
+        barge_source = barge_info.get("source", "default")
 
         lines = [
             f"**Voice status — {_safe_text(getattr(self.bot, 'name', 'bot'), 64)}**",
@@ -325,7 +328,8 @@ class VoiceAdminCog(commands.Cog):
             ),
             (
                 f"Controls: muted={'on' if muted else 'off'} | "
-                f"relay={'on' if relay_enabled == 'true' else 'off'} ({relay_source})"
+                f"relay={'on' if relay_enabled == 'true' else 'off'} ({relay_source}) | "
+                f"barge_in={_clip(barge_mode, 32)} ({barge_source})"
             ),
             (
                 f"TTS: provider `{_safe_text(audio_info['provider'], 48)}` | "
@@ -336,6 +340,7 @@ class VoiceAdminCog(commands.Cog):
             (
                 f"Settings: session_ttl={_clip(ttl_value, 16)}s | "
                 f"speech_max_age={_clip(speech_age, 16)}s | "
+                f"barge_in_mode={_clip(barge_mode, 32)} | "
                 f"wake_derf={_clip(wake_derf, 100)} | "
                 f"wake_nic={_clip(wake_nic, 100)}"
             ),

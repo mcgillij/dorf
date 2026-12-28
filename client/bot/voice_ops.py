@@ -8,7 +8,8 @@ backups. It holds:
 - ``voice_user_controls``: per-user voice opt-out / mute flags.
 - ``voice_settings``: bounded runtime overrides for voice behaviour. Environment
   variables remain the defaults (``VOICE_RELAY_ENABLED``, ``VOICE_MUTED``,
-  ``VOICE_SESSION_TTL_S``, ``VOICE_SPEECH_MAX_AGE_S`` and the optional
+  ``VOICE_SESSION_TTL_S``, ``VOICE_SPEECH_MAX_AGE_S``,
+  ``VOICE_BARGE_IN_MODE`` and the optional
   ``VOICE_WAKE_ALIASES_DERF`` / ``VOICE_WAKE_ALIASES_NIC``).
 - ``voice_metrics``: lifetime counters incremented by the voice workers.
 
@@ -51,6 +52,23 @@ MAX_METRIC_INCREMENT = 1000
 DEFAULT_TRANSCRIPT_PAGE_SIZE = 10
 MAX_TRANSCRIPT_PAGE_SIZE = 25
 TRANSCRIPT_PREVIEW_LENGTH = 120
+
+BARGE_IN_MODE_STOP_PHRASE_ONLY = "stop_phrase_only"
+BARGE_IN_MODE_BARGE_IN = "barge_in"
+BARGE_IN_MODE_DEFAULT = BARGE_IN_MODE_STOP_PHRASE_ONLY
+BARGE_IN_MODES = (BARGE_IN_MODE_STOP_PHRASE_ONLY, BARGE_IN_MODE_BARGE_IN)
+_BARGE_IN_MODE_ALIASES = {
+    "stop_phrase": BARGE_IN_MODE_STOP_PHRASE_ONLY,
+    "stop_only": BARGE_IN_MODE_STOP_PHRASE_ONLY,
+    "off": BARGE_IN_MODE_STOP_PHRASE_ONLY,
+    "false": BARGE_IN_MODE_STOP_PHRASE_ONLY,
+    "0": BARGE_IN_MODE_STOP_PHRASE_ONLY,
+    "bargein": BARGE_IN_MODE_BARGE_IN,
+    "barge": BARGE_IN_MODE_BARGE_IN,
+    "on": BARGE_IN_MODE_BARGE_IN,
+    "true": BARGE_IN_MODE_BARGE_IN,
+    "1": BARGE_IN_MODE_BARGE_IN,
+}
 
 BASE_WAKE_NAMES = {
     "derf": ("derf", "derfbot", "dorf", "dwarf"),
@@ -114,6 +132,7 @@ class SettingSpec:
     description: str
     min_value: int | None = None
     max_value: int | None = None
+    choices: tuple[str, ...] | None = None
 
 
 SETTING_SPECS: tuple[SettingSpec, ...] = (
@@ -148,6 +167,14 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         "Maximum age in seconds before queued speech expires",
         min_value=1,
         max_value=86400,
+    ),
+    SettingSpec(
+        "barge_in_mode",
+        "choice",
+        "VOICE_BARGE_IN_MODE",
+        BARGE_IN_MODE_DEFAULT,
+        "Playback interruption mode: stop_phrase_only or barge_in",
+        choices=BARGE_IN_MODES,
     ),
     SettingSpec(
         "derf_wake_aliases",
@@ -470,6 +497,19 @@ def validate_setting(key: str, value: Any) -> str:
         if spec.max_value is not None and parsed > spec.max_value:
             raise ValueError(f"{spec.key} must be <= {spec.max_value}.")
         return str(parsed)
+    if spec.kind == "choice":
+        if isinstance(value, bool):
+            if spec.key == "barge_in_mode":
+                return BARGE_IN_MODE_BARGE_IN if value else BARGE_IN_MODE_STOP_PHRASE_ONLY
+            raise ValueError(f"{spec.key} must be one of: {', '.join(spec.choices or ())}.")
+        if not isinstance(value, str):
+            raise ValueError(f"{spec.key} must be one of: {', '.join(spec.choices or ())}.")
+        normalized = value.strip().lower().replace("-", "_").replace(" ", "_")
+        normalized = _BARGE_IN_MODE_ALIASES.get(normalized, normalized)
+        choices = spec.choices or ()
+        if normalized not in choices:
+            raise ValueError(f"{spec.key} must be one of: {', '.join(choices)}.")
+        return normalized
     if spec.kind == "aliases":
         return _normalize_aliases(value, key=spec.key)
     raise ValueError(f"Unsupported setting type for '{spec.key}'.")
@@ -574,6 +614,7 @@ def describe_settings(*, db_path=None) -> list[dict[str, Any]]:
                 "description": spec.description,
                 "min": spec.min_value,
                 "max": spec.max_value,
+                "choices": list(spec.choices) if spec.choices else None,
             }
         )
     return described
@@ -632,6 +673,25 @@ def get_speech_max_age_us(*, default=None, db_path=None) -> int:
         except (TypeError, ValueError):
             pass
     return get_speech_max_age_s(db_path=db_path) * 1_000_000
+
+
+def get_barge_in_mode(*, db_path=None) -> str:
+    """Effective playback interruption mode (``stop_phrase_only`` or ``barge_in``)."""
+    try:
+        return get_setting("barge_in_mode", db_path=db_path)
+    except Exception as exc:
+        logger.warning("voice_ops.barge_in_mode_failed error=%s", type(exc).__name__)
+        return BARGE_IN_MODE_DEFAULT
+
+
+def get_barge_in_enabled(*, db_path=None) -> bool:
+    """Boolean alias for ``get_barge_in_mode(...) == 'barge_in'``."""
+    return get_barge_in_mode(db_path=db_path) == BARGE_IN_MODE_BARGE_IN
+
+
+def barge_in_enabled(*, db_path=None) -> bool:
+    """Short boolean alias used by callers and tests."""
+    return get_barge_in_enabled(db_path=db_path)
 
 
 def get_wake_aliases(persona: str, *, db_path=None) -> tuple[str, ...]:

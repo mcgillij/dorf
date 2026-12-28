@@ -24,33 +24,54 @@ def api(monkeypatch):
     for queue in (main.RESPONSE_QUEUE, main.PET_CHECK_QUEUE):
         fake.set(f"worker_ready:{queue}", "1")
 
-    def enqueue(script, count, retry, queue, stage, ready, digest, payload, uid, ttl, previous, limit):
+    def enqueue(
+        script, count, retry, queue, stage, ready, digest, payload, uid, ttl,
+        previous, limit, *extra,
+    ):
         # Contract tests observe the Redis handoff. The actual Lua runs in the integration suite.
         assert script == main._QUEUE_IDEMPOTENT_QUERY and count == 4
+        caller = extra[0] if len(extra) > 0 else ""
+        client_limit = int(extra[1]) if len(extra) > 1 else 0
+        stage_ttl = int(extra[2]) if len(extra) > 2 else int(ttl)
         if not fake.exists(ready):
             return "offline"
         if fake.llen(queue) >= int(limit):
             return "busy"
+        if client_limit > 0 and caller:
+            owners = 0
+            for item in fake.lrange(queue, 0, main._QUEUE_SCAN_LIMIT - 1):
+                try:
+                    job_id = json.loads(item).get("unique_id")
+                except (TypeError, ValueError):
+                    continue
+                if job_id and fake.get(f"request_caller:{job_id}") == caller:
+                    owners += 1
+            if owners >= client_limit:
+                return "busy_client"
         if stage:
-            fake.set(stage, "queued", ex=ttl)
+            fake.set(stage, "queued", ex=stage_ttl)
         fake.lpush(queue, payload)
         task = json.loads(payload)
         depth = fake.llen(queue)
+        stage_data = {
+            "request_id": uid,
+            "stage": "queued",
+            "source": task.get("source"),
+            "client": task.get("source"),
+            "queue": queue,
+            "queued_at": task.get("queued_at", time.time()),
+            "updated_at": task.get("queued_at", time.time()),
+            "queue_position": depth,
+            "queue_depth": depth,
+            "cancelled": False,
+        }
+        if caller:
+            stage_data["caller"] = caller
+            fake.set(f"request_caller:{uid}", caller, ex=stage_ttl)
         fake.set(
             f"request_stage:{uid}",
-            json.dumps({
-                "request_id": uid,
-                "stage": "queued",
-                "source": task.get("source"),
-                "client": task.get("source"),
-                "queue": queue,
-                "queued_at": task.get("queued_at", time.time()),
-                "updated_at": task.get("queued_at", time.time()),
-                "queue_position": depth,
-                "queue_depth": depth,
-                "cancelled": False,
-            }),
-            ex=ttl,
+            json.dumps(stage_data),
+            ex=stage_ttl,
         )
         return uid
 

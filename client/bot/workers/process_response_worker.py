@@ -16,7 +16,6 @@ from stat import S_ISREG
 from bot import history, memory, preferences
 from bot.log_context import raw_request_id, request_id_context
 from bot.config import discord_diagnostics_allowed
-from bot.contract import CONTRACT
 from bot.constants import (
     DERF_RESPONSE_KEY,
     DERF_RESPONSE_KEY_PREFIX,
@@ -29,6 +28,10 @@ from bot.constants import (
     PET_TTS_KEY_PREFIX,
     PET_TTS_QUEUE,
     PET_TTS_TTL_S,
+    REQUEST_CANCEL_KEY_PREFIX,
+    REQUEST_CANCEL_TTL_S,
+    REQUEST_STAGE_KEY_PREFIX,
+    REQUEST_STAGE_TTL_S,
     RESPONSE_TTL_S,
     TTS_PROVIDER,
     TTS_VOICE,
@@ -63,10 +66,6 @@ _PET_AUDIO_SWEEP_INTERVAL_S = 60
 _PET_AUDIO_GRACE_S = 60
 _RESPONSE_TTL_S = RESPONSE_TTL_S
 _WORKER_READY_TTL_S = WORKER_READY_TTL_S
-REQUEST_STAGE_KEY_PREFIX = CONTRACT["key_prefixes"]["request_stage"]
-REQUEST_CANCEL_KEY_PREFIX = CONTRACT["key_prefixes"]["request_cancel"]
-REQUEST_STAGE_TTL_S = CONTRACT["limits"]["request_stage_ttl_s"]
-REQUEST_CANCEL_TTL_S = CONTRACT["limits"]["request_cancel_ttl_s"]
 _REQUEST_STAGE_TTL_S = REQUEST_STAGE_TTL_S
 _REQUEST_CANCEL_TTL_S = REQUEST_CANCEL_TTL_S
 _CLEAR_READINESS = """
@@ -353,7 +352,9 @@ async def _answer_request(queue, raw, response_key_prefix, bot):
             create=True,
         )
         if mobile:
-            await queue.redis.set(f"{PET_STAGE_KEY_PREFIX}:{unique_id}", start_stage, ex=_RESPONSE_TTL_S)
+            await queue.redis.set(
+                f"{PET_STAGE_KEY_PREFIX}:{unique_id}", start_stage, ex=REQUEST_STAGE_TTL_S
+            )
 
     scope = None
     has_prior = False

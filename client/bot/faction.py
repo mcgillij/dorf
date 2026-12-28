@@ -8,10 +8,16 @@ from datetime import datetime, timedelta, timezone
 
 import discord
 from discord.ext import commands, tasks
+from bot import server_config
 from bot.constants import FACTION_DB, DEFAULT_FACTIONS
 from bot.db import EventWriter, open_db
 from bot.migrations import FACTION_MIGRATIONS, Migration, migrate_database
-from bot.guild_scope import GuildCog, configured_channel, in_configured_guild
+from bot.guild_scope import (
+    GuildCog,
+    configured_channel,
+    configured_guild_id,
+    in_configured_guild,
+)
 from bot.emoji import extract_emojis
 from bot.redis_client import redis_client
 from bot.ui import PaginatedView
@@ -128,6 +134,13 @@ def parse_war_extension(value):
     if seconds > MAX_WAR_EXTENSION_DAYS * 86400:
         raise ValueError(f"Extension cannot exceed {MAX_WAR_EXTENSION_DAYS} days.")
     return seconds
+
+
+def _hidden_user_ids(ctx):
+    guild_id = getattr(getattr(ctx, "guild", None), "id", None)
+    if guild_id is None:
+        return frozenset()
+    return server_config.hidden_user_ids(guild_id)
 
 
 def _actor_label(ctx):
@@ -299,13 +312,18 @@ class FactionCog(GuildCog):
                 conn.commit()
 
     @staticmethod
-    def _score(user_id, emojis, event_time=None):
+    def _score(user_id, emojis, event_time=None, guild_id=None):
         # Assignment, validation after a reset and all increments must
         # observe the same war, even when a rollover starts concurrently.
+        effective_guild = guild_id if guild_id is not None else configured_guild_id()
+        generic_opted_out = (
+            effective_guild is not None
+            and server_config.is_user_opted_out(user_id, effective_guild, "faction")
+        )
         with closing(open_db(FACTION_DB)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             c = conn.cursor()
-            opted_out = c.execute(
+            opted_out = generic_opted_out or c.execute(
                 "SELECT 1 FROM faction_optouts WHERE user_id = ?", (user_id,)
             ).fetchone()
             if opted_out:
@@ -377,6 +395,12 @@ class FactionCog(GuildCog):
     async def on_reaction_add(self, reaction, user):
         if user.bot or not in_configured_guild(reaction.message.guild):
             return
+        guild_id = reaction.message.guild.id
+        channel = getattr(reaction.message, "channel", None)
+        if server_config.is_feature_ignored(guild_id, channel, "faction"):
+            return
+        if server_config.is_user_opted_out(user.id, guild_id, "faction"):
+            return
 
         # Get the emoji as a string
         event_time = datetime.now(timezone.utc)
@@ -401,11 +425,17 @@ class FactionCog(GuildCog):
             )
             return
 
-        await _writer.run(self._score, user_id, [emoji], event_time)
+        await _writer.run(self._score, user_id, [emoji], event_time, guild_id)
 
     @commands.Cog.listener()
     async def on_message(self, message):
         if message.author.bot or not in_configured_guild(message.guild):
+            return
+        guild_id = message.guild.id
+        channel = getattr(message, "channel", None)
+        if server_config.is_feature_ignored(guild_id, channel, "faction"):
+            return
+        if server_config.is_user_opted_out(message.author.id, guild_id, "faction"):
             return
 
         user_id = message.author.id
@@ -413,7 +443,7 @@ class FactionCog(GuildCog):
         if not emojis:
             return
 
-        await _writer.run(self._score, user_id, emojis, message.created_at)
+        await _writer.run(self._score, user_id, emojis, message.created_at, guild_id)
 
     def _faction_status(self, user_id):
         with open_db(FACTION_DB) as conn:
@@ -615,7 +645,8 @@ class FactionCog(GuildCog):
                 "ORDER BY user_id",
                 (faction_id,),
             )
-            user_ids = [row[0] for row in c.fetchall()]
+            hidden = _hidden_user_ids(ctx)
+            user_ids = [row[0] for row in c.fetchall() if row[0] not in hidden]
 
             # Faction score and full-table total for the share denominator
             score = c.execute(
@@ -715,6 +746,7 @@ class FactionCog(GuildCog):
     async def factionleaderboard(self, ctx, page: int = 1):
         """Show standings and a page of up to 20 members per faction."""
         page_size = FACTION_MEMBER_PAGE_SIZE
+        hidden = _hidden_user_ids(ctx)
         with open_db(FACTION_DB) as conn:
             c = conn.cursor()
 
@@ -738,9 +770,17 @@ class FactionCog(GuildCog):
             """)
             rows = c.fetchall()
 
-            member_counts = dict(c.execute(
-                "SELECT faction_id, COUNT(*) FROM user_factions GROUP BY faction_id"
-            ))
+            member_ids_by_faction = {}
+            for faction_id, member_id in c.execute(
+                "SELECT faction_id, user_id FROM user_factions ORDER BY user_id"
+            ):
+                if member_id in hidden:
+                    continue
+                member_ids_by_faction.setdefault(faction_id, []).append(member_id)
+            member_counts = {
+                faction_id: len(member_ids)
+                for faction_id, member_ids in member_ids_by_faction.items()
+            }
 
         if not rows:
             await ctx.send("No faction scores yet!")
@@ -773,16 +813,9 @@ class FactionCog(GuildCog):
                 member_ids = []
                 if current <= pages:
                     offset = (faction_page - 1) * page_size
-                    with open_db(FACTION_DB) as conn:
-                        member_ids = [
-                            row[0]
-                            for row in conn.execute(
-                                """SELECT user_id FROM user_factions
-                                   WHERE faction_id = ?
-                                   ORDER BY user_id LIMIT ? OFFSET ?""",
-                                (fid, page_size, offset),
-                            )
-                        ]
+                    member_ids = member_ids_by_faction.get(fid, [])[
+                        offset : offset + page_size
+                    ]
 
                 members = []
                 for member_id in member_ids:

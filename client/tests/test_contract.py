@@ -67,11 +67,36 @@ def test_client_constants_come_from_the_contract():
     assert constants.PET_TTS_KEY_PREFIX == prefixes["pet_tts"]
     assert constants.PET_SUBMISSION_KEY_PREFIX == prefixes["pet_submission"]
     assert constants.PET_TTS_REQUESTED_KEY_PREFIX == prefixes["pet_tts_requested"]
+    assert constants.PET_TTS_ERROR_KEY_PREFIX == prefixes["pet_tts_error"]
+    assert constants.REQUEST_STAGE_KEY_PREFIX == prefixes["request_stage"]
+    assert constants.REQUEST_CANCEL_KEY_PREFIX == prefixes["request_cancel"]
+    assert constants.REQUEST_HISTORY_KEY_PREFIX == prefixes["request_history"]
+    assert constants.REQUEST_HISTORY_INDEX_KEY_PREFIX == prefixes["request_history_index"]
+    assert constants.REQUEST_CALLER_KEY_PREFIX == prefixes["request_caller"]
+    assert constants.CLIENT_RATE_KEY_PREFIX == prefixes["client_rate"]
     assert constants.MENTION_MAP_KEY_PREFIX == prefixes["mention_map"]
     assert constants.WORKER_READY_KEY_PREFIX == prefixes["worker_ready"]
     assert constants.AVATAR_STATE_KEY == data["keys"]["avatar_state"]
-    assert constants.RESPONSE_TTL_S == data["limits"]["response_ttl_s"]
-    assert constants.PET_TTS_TTL_S == data["limits"]["pet_tts_ttl_s"]
+    assert constants.RESPONSE_TTL_S == int(
+        os.getenv("RESPONSE_TTL_S", str(data["limits"]["response_ttl_s"]))
+    )
+    assert constants.PET_TTS_TTL_S == int(
+        os.getenv("PET_TTS_TTL_S", str(data["limits"]["pet_tts_ttl_s"]))
+    )
+    assert constants.REQUEST_STAGE_TTL_S == int(
+        os.getenv("REQUEST_STAGE_TTL_S", str(data["limits"]["request_stage_ttl_s"]))
+    )
+    assert constants.REQUEST_CANCEL_TTL_S == int(
+        os.getenv("REQUEST_CANCEL_TTL_S", str(data["limits"]["request_cancel_ttl_s"]))
+    )
+    assert constants.REQUEST_HISTORY_TTL_S == int(
+        os.getenv(
+            "REQUEST_HISTORY_TTL_S", str(data["limits"]["request_history_ttl_s"])
+        )
+    )
+    assert constants.REQUEST_HISTORY_MAX == int(
+        os.getenv("REQUEST_HISTORY_MAX", str(data["limits"]["request_history_max"]))
+    )
     assert constants.WORKER_READY_TTL_S == data["limits"]["worker_ready_ttl_s"]
     assert constants.QUEUE_LIMIT == data["limits"]["queue_limit"]
     assert constants.PROMPT_MAX_CHARS == data["limits"]["prompt_max_chars"]
@@ -106,8 +131,10 @@ def test_worker_defines_the_same_pet_contract_values_for_now():
     assert worker.PET_TTS_KEY_PREFIX == data["key_prefixes"]["pet_tts"]
     assert worker.PET_TTS_QUEUE == data["queues"]["pet_tts"]
     assert worker.PET_CHECK_QUEUE == data["queues"]["pet_check"]
-    assert worker.PET_TTS_TTL_S == data["limits"]["pet_tts_ttl_s"]
-    assert worker._RESPONSE_TTL_S == data["limits"]["response_ttl_s"]
+    assert worker.PET_TTS_TTL_S == constants.PET_TTS_TTL_S
+    assert worker._RESPONSE_TTL_S == constants.RESPONSE_TTL_S
+    assert worker.REQUEST_STAGE_TTL_S == constants.REQUEST_STAGE_TTL_S
+    assert worker.REQUEST_CANCEL_TTL_S == constants.REQUEST_CANCEL_TTL_S
     assert worker._WORKER_READY_TTL_S == data["limits"]["worker_ready_ttl_s"]
     assert worker._JOB_ID.pattern == data["patterns"]["id"]
 

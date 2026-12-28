@@ -13,6 +13,7 @@ from matplotlib.figure import Figure
 
 import pandas as pd
 
+from bot import server_config
 from bot.constants import METRICS_DB, EMOJI_DB
 from bot.db import EventWriter, open_db
 from bot.migrations import METRICS_MIGRATIONS, migrate_database
@@ -21,6 +22,13 @@ from bot.guild_scope import GuildCog, in_configured_guild
 logger = logging.getLogger(__name__)
 _writer = EventWriter("metrics")
 _PLOT_LOCK = Lock()
+
+
+def _hidden_user_ids(ctx):
+    guild_id = getattr(getattr(ctx, "guild", None), "id", None)
+    if guild_id is None:
+        return frozenset()
+    return server_config.hidden_user_ids(guild_id)
 
 
 def _archive_usage(cutoff: str) -> None:
@@ -77,18 +85,36 @@ class Metrics(GuildCog):
     @commands.Cog.listener()
     async def on_message(self, message):
         if not message.author.bot and in_configured_guild(message.guild):
-            await _writer.run(self._record, "message", None, message.author.id, message.channel.id, message.guild.id)
+            guild_id = message.guild.id
+            channel = getattr(message, "channel", None)
+            if server_config.is_feature_ignored(guild_id, channel, "metrics"):
+                return
+            if server_config.is_user_opted_out(message.author.id, guild_id, "metrics"):
+                return
+            await _writer.run(self._record, "message", None, message.author.id, channel.id, guild_id)
 
     @commands.Cog.listener()
     async def on_command(self, ctx):
         if in_configured_guild(ctx.guild):
-            await _writer.run(self._record, "command", ctx.command.name, ctx.author.id, ctx.channel.id, ctx.guild.id)
+            guild_id = ctx.guild.id
+            channel = getattr(ctx, "channel", None)
+            if server_config.is_feature_ignored(guild_id, channel, "metrics"):
+                return
+            if server_config.is_user_opted_out(ctx.author.id, guild_id, "metrics"):
+                return
+            await _writer.run(self._record, "command", ctx.command.name, ctx.author.id, channel.id, guild_id)
 
     @commands.Cog.listener()
     async def on_reaction_add(self, reaction, user):
         message = reaction.message
         if not user.bot and in_configured_guild(message.guild):
-            await _writer.run(self._record, "reaction", str(reaction.emoji), user.id, message.channel.id, message.guild.id)
+            guild_id = message.guild.id
+            channel = getattr(message, "channel", None)
+            if server_config.is_feature_ignored(guild_id, channel, "metrics"):
+                return
+            if server_config.is_user_opted_out(user.id, guild_id, "metrics"):
+                return
+            await _writer.run(self._record, "reaction", str(reaction.emoji), user.id, channel.id, guild_id)
 
     @tasks.loop(hours=24)
     async def aggregate_metrics(self):
@@ -204,6 +230,9 @@ class Metrics(GuildCog):
                 conn,
                 params=(ctx.guild.id,),
             )
+        hidden = _hidden_user_ids(ctx)
+        if hidden:
+            df = df[~df["user_id"].isin(hidden)]
         if df.empty:
             await ctx.send("No activity recorded for this report yet.")
             return

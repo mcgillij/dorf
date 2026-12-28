@@ -78,6 +78,7 @@ def admin_env(tmp_path, monkeypatch):
         "VOICE_MUTED",
         "VOICE_SESSION_TTL_S",
         "VOICE_SPEECH_MAX_AGE_S",
+        "VOICE_BARGE_IN_MODE",
         "VOICE_WAKE_ALIASES_DERF",
         "VOICE_WAKE_ALIASES_NIC",
     ):
@@ -228,6 +229,8 @@ def test_status_reports_state_queues_tts_metrics_and_settings(admin_env, monkeyp
     assert "whisper=3" in text and "resp:derf=2" in text
     assert "playback_started=2" in text
     assert "session_ttl=60s" in text and "speech_max_age=300s" in text
+    assert "barge_in=stop_phrase_only (default)" in text
+    assert "barge_in_mode=stop_phrase_only" in text
     assert "wake_derf=derf,derfbot,dorf,dwarf" in text
     assert "model=`LM Studio default`" in text and "language=`en`" in text
     assert "private transcript words" not in text

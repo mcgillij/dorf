@@ -13,32 +13,46 @@ from main import app
 
 def _emulate_queue(script, count, *args, fake):
     retry, queue, stage, ready = args[:4]
-    digest, payload, uid, ttl, legacy_digest, limit = args[4:]
+    digest, payload, uid, ttl, legacy_digest, limit, *extra = args[4:]
+    caller = extra[0] if len(extra) > 0 else ""
+    client_limit = int(extra[1]) if len(extra) > 1 else 0
+    stage_ttl = int(extra[2]) if len(extra) > 2 else int(ttl)
     if not fake.exists(ready):
         return "offline"
     if fake.llen(queue) >= int(limit):
         return "busy"
+    if client_limit > 0 and caller:
+        owners = 0
+        for item in fake.lrange(queue, 0, main._QUEUE_SCAN_LIMIT - 1):
+            try:
+                job_id = json.loads(item).get("unique_id")
+            except (TypeError, ValueError):
+                continue
+            if job_id and fake.get(f"request_caller:{job_id}") == caller:
+                owners += 1
+        if owners >= client_limit:
+            return "busy_client"
     if stage:
-        fake.set(stage, "queued", ex=ttl)
+        fake.set(stage, "queued", ex=stage_ttl)
     fake.lpush(queue, payload)
     task = json.loads(payload)
     depth = fake.llen(queue)
-    fake.set(
-        f"request_stage:{uid}",
-        json.dumps({
-            "request_id": uid,
-            "stage": "queued",
-            "source": task.get("source"),
-            "client": task.get("source"),
-            "queue": queue,
-            "queued_at": task.get("queued_at"),
-            "updated_at": task.get("queued_at"),
-            "queue_position": depth,
-            "queue_depth": depth,
-            "cancelled": False,
-        }),
-        ex=ttl,
-    )
+    stage_data = {
+        "request_id": uid,
+        "stage": "queued",
+        "source": task.get("source"),
+        "client": task.get("source"),
+        "queue": queue,
+        "queued_at": task.get("queued_at"),
+        "updated_at": task.get("queued_at"),
+        "queue_position": depth,
+        "queue_depth": depth,
+        "cancelled": False,
+    }
+    if caller:
+        stage_data["caller"] = caller
+        fake.set(f"request_caller:{uid}", caller, ex=stage_ttl)
+    fake.set(f"request_stage:{uid}", json.dumps(stage_data), ex=stage_ttl)
     return uid
 
 
@@ -63,7 +77,7 @@ def _emulate_speech(script, count, *args, fake):
         stage["tts_status"] = "tts_queued"
         stage["tts_stage"] = "tts_queued"
         stage["updated_at"] = time.time()
-        fake.set(stage_key, json.dumps(stage), ex=main._RESPONSE_TTL_S)
+        fake.set(stage_key, json.dumps(stage), ex=main._REQUEST_STAGE_TTL_S)
     return 1
 
 

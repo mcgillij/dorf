@@ -13,14 +13,40 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   to retry the same submission. The server returns the same ID for one hour.
   Changing the client mode, question, context, or session ID on retry returns HTTP 409.
   Prompts are limited to 4,000 characters and request bodies to 128 KiB. An
-  unavailable worker or a queue with eight waiting jobs returns HTTP 503 for
-  new work. Retries of accepted submissions still return their original ID.
+  unavailable worker, a full global queue, or a full per-client queue returns
+  HTTP 503 with machine-readable codes `worker_offline` or `queue_full`. A
+  caller over the per-client rate limit receives HTTP 429 with code
+  `rate_limited`. All admission failures keep the uniform `{detail, code,
+  request_id}` body and include `Retry-After`, `X-Queue-Depth`, and
+  `X-Queue-Limit` headers (429 also includes `X-RateLimit-*`). Retries of
+  accepted submissions still return their original ID. Redis admission errors
+  return HTTP 503 with code `queue_unavailable`.
 - `POST /api/fetch_response` takes `{"unique_id": ...}` and returns `{"response": ...}`
   or HTTP 504 after 125 seconds. Pet answers can be fetched again for one hour.
 - Mobile results include `speech_on_demand: true`. **Service health** and **GPU load** also return a `card` with a Unix timestamp (`checked_at`) and labeled readings. Service health checks the worker’s `SERVICE_URLS`, or Dorf API/Redis and Whisper when the list is empty.
 - `GET /api/pet/requests/{unique_id}` reports the mobile request’s stage. While running, it can be `queued`, `working`, `checking_services`, `checking_gpu`, or `generating`; the published reply determines `ready`, `failed`, or `cancelled`. Expired or unknown IDs return HTTP 404. Existing mobile stage values stay compatible.
-- `GET /api/requests/{unique_id}` is the authenticated unified request view for desktop and mobile. It returns the stage plus `queued_at`, `started_at`, `updated_at`, `finished_at`, `elapsed_seconds`, `source`/`client`, `queue`, bounded `queue_position` and `queue_depth`, result readiness (`result_status`, `result_ready`, `result_available`), cancellation state, and TTS state (`tts_queued`, `tts_generating`, `tts_ready`, `tts_failed`, `tts_cancelled`). The worker writes rich timing to `request_stage:{id}`; mobile `pet_stage:{id}` keeps its plain string values.
-- `POST /api/pet/requests/{unique_id}/cancel` (aliases `POST /api/requests/{unique_id}/cancel` and `DELETE /api/requests/{unique_id}`) atomically removes a pending or in-flight job from the queue/inflight lists, stores `request_cancel:{id}` with a TTL, marks the stage `cancelled`, and writes a cancellation result (`pet_result` with `cancelled: true` or an empty `pet_response`) without overwriting a ready answer. It returns HTTP 202; repeating it returns HTTP 202 with `already_cancelled`. Ready/finished requests return HTTP 409, and unknown/expired IDs return HTTP 404. The bot worker checks the marker before the model call, before publishing, and before TTS synthesis, then cleans the marker.
+- `GET /api/requests` is the authenticated (legacy local mode allowed) recent
+  request history. `?limit=` defaults to 20 and is bounded to 1..50 (HTTP 422
+  outside the range). Entries are newest first, metadata only, and never include
+  prompts, follow-up context, or answers. Each entry returns `request_id`,
+  `stage`, `source`/`client`, `caller`, `queue`, cancellation/result/TTS status,
+  and timestamps, merged with the live `request_stage`/result/TTS keys. History
+  is bounded by `REQUEST_HISTORY_MAX` and expires with `REQUEST_HISTORY_TTL_S`.
+- `GET /api/requests/{unique_id}` is the authenticated unified request view for desktop and mobile. It returns the stage plus `queued_at`, `started_at`, `updated_at`, `finished_at`, `elapsed_seconds`, `source`/`client`, `caller`, `queue`, bounded `queue_position` and `queue_depth`, result readiness (`result_status`, `result_ready`, `result_available`), cancellation state, and TTS state (`tts_queued`, `tts_generating`, `tts_ready`, `tts_failed`, `tts_cancelled`). The worker writes rich timing to `request_stage:{id}`; mobile `pet_stage:{id}` keeps its plain string values.
+- `POST /api/pet/requests/{unique_id}/cancel` (alias `POST /api/requests/{unique_id}/cancel`) atomically removes a pending or in-flight job from the queue/inflight lists, stores `request_cancel:{id}` with a TTL, marks the stage `cancelled`, updates the request history entry, and writes a cancellation result (`pet_result` with `cancelled: true` or an empty `pet_response`) without overwriting a ready answer. It returns HTTP 202; repeating it returns HTTP 202 with `already_cancelled`. Ready/finished requests return HTTP 409, and unknown/expired IDs return HTTP 404. The bot worker checks the marker before the model call, before publishing, and before TTS synthesis, then cleans the marker.
+- `DELETE /api/requests/{unique_id}` keeps the R1 cancellation semantics for
+  pending and already-cancelled requests (HTTP 202), and purges completed
+  ready/failed requests (HTTP 200, `status: "purged"`).
+- `DELETE /api/requests/{unique_id}/purge` (alias `POST
+  /api/requests/{unique_id}/purge`) removes all stored state for one request:
+  `request_stage`, `pet_stage`, `pet_result`, `pet_response`, `response`,
+  `pet_tts`, `pet_tts_requested`, `pet_tts_error`, `request_cancel`,
+  `request_history`, `request_caller`, matching `pet_submission` is untouched,
+  queued/in-flight queue entries are removed, the history index entry is
+  removed, and the request's `pet_<id>.wav` is deleted from
+  `AUDIO_OUTPUT_DIR/pet-speech` with symlink/path-escape protection. Returns
+  HTTP 200 with counts, HTTP 404 for unknown IDs (a repeated purge is 404), 422
+  for invalid IDs, 503 on Redis failure.
 - `POST /api/pet/requests/{unique_id}/speech` schedules audio for a saved mobile reply and returns HTTP 202. Repeated requests share the pending job or cached audio. Unknown or expired replies return HTTP 404.
   A missing file can be regenerated. After synthesis fails, wait 15 seconds
   before retrying. Earlier retries receive HTTP 429 and a `Retry-After` header.
@@ -43,7 +69,7 @@ FastAPI shim between the Godot desktop pet and the Discord bot's Redis queues.
   HTTP 200 and `redis: true`. `just check` uses these deep checks and skips
   unconfigured optional components.
 - `GET /api/pet/status` checks access, Redis, and both pet reply workers for Android’s **Test** button. It returns HTTP 503 when authentication is unconfigured or a reply worker is unavailable.
-- `GET /api/version` (alias `GET /api/v1/version`) returns the API version, git SHA, contract schema version, and advertised features. `GET /api/capabilities` (alias `GET /api/v1/capabilities`) returns feature flags (`request_cancel`, `unified_stages`, `streaming: false`, `tts_on_demand`) and limits (prompt/body/follow-up limits, queue limits, TTLs) so clients can feature-gate new behavior without changing `/api/pet/status`. Existing `/api`, `/api/health`, and `/api/status` paths keep working.
+- `GET /api/version` (alias `GET /api/v1/version`) returns the API version, git SHA, contract schema version, and advertised features including effective limits, admission codes, rate limits, and request history settings. `GET /api/capabilities` (alias `GET /api/v1/capabilities`) returns feature flags (`request_cancel`, `unified_stages`, `streaming: false`, `tts_on_demand`, `request_history`, `request_purge`, `admission_feedback`, `scoped_clients`, `per_client_rate_limit`, `per_client_queue_limit`) plus limits (prompt/body/follow-up limits, queue limits, effective TTLs, rate-limit/quota values, history bounds), `admission`, `rate_limits`, `history`, `purge`, and `clients` metadata so clients can feature-gate new behavior without changing `/api/pet/status`. Existing `/api`, `/api/health`, and `/api/status` paths keep working.
 
 ## API contract
 
@@ -66,13 +92,28 @@ The API reads this file relative to `main.py`.
 | `REDIS_PORT` | no (default `6379`) | |
 | `REDIS_PASSWORD` | **yes** against the deployed Redis (`client/docker-compose.yml` sets `--requirepass`) | |
 | `REDIS_DB` | no (default `0`) | Must match the client. |
-| `DORF_API_TOKEN` | recommended | Set the same value for Godot, which sends it as `X-Dorf-Token`. Clients with this token can still use the API directly. |
-| `DORF_TAILSCALE_LOGIN` | for Android | Exact login of the allowed Tailscale user. Serve supplies the identity header. |
+| `DORF_API_TOKEN` | recommended | Set the same value for Godot, which sends it as `X-Dorf-Token`. Caller label defaults to `desktop`. Clients with this token can still use the API directly. |
+| `DORF_CLIENT_TOKENS` | no | Named client tokens for scoped clients and per-label quotas. Accepts a JSON object `{"phone":"token"}`, a JSON list of `"label:token"` / `{"label","token"}` entries, or a comma list `phone:token,tablet:token`. Labels use `[A-Za-z0-9._-]{1,64}`; token values are compared in constant time and never logged or returned. Labels appear in stage/history metadata as `caller`. Default labels are `desktop` (legacy token), `tailscale`, and `legacy` (unauthenticated local mode). |
+| `DORF_TAILSCALE_LOGIN` | for Android | Exact login of the allowed Tailscale user. Serve supplies the identity header. Caller label is `tailscale`. |
 | `DORF_API_VERSION` | no | Overrides the API version reported by `/api/health`, `/api/version`, and `/api/capabilities`. |
 | `GIT_SHA` / `DORF_GIT_SHA` | no | Overrides the git SHA reported by `/api/health` and `/api/version`; otherwise read best-effort from `.git`. |
 | `WHISPER_URL` | no | Enables the optional Whisper HTTP health component (short timeout). |
 | `LMSTUDIO_URL` / `LM_STUDIO_URL` / `LMSTUDIO_HOST` / `LLM_HOST` | no | Enables the optional model endpoint health component (short timeout). |
 | `TTS_PROVIDER` | no | Adds this provider name to the optional TTS readiness lookup (default `kokoro` from the shared contract). |
+| `RESPONSE_TTL_S` | no | Effective result/response TTL. Env override > shared contract `response_ttl_s` (default 3600); also read by the bot worker. |
+| `REQUEST_STAGE_TTL_S` | no | Effective request stage TTL (env > contract `request_stage_ttl_s`, default 3600). |
+| `REQUEST_CANCEL_TTL_S` | no | Cancel marker TTL (env > contract `request_cancel_ttl_s`, default 600). |
+| `PET_TTS_TTL_S` | no | Pet TTS result/marker TTL (env > contract `pet_tts_ttl_s`, default 600). |
+| `REQUEST_HISTORY_TTL_S` | no | Request history entry/index TTL (env > contract `request_history_ttl_s`, default 3600). |
+| `REQUEST_HISTORY_MAX` | no | Maximum retained history entries (env > contract `request_history_max`, default 100); overflow entries are trimmed oldest-first. |
+| `CLIENT_RATE_LIMIT_PER_MINUTE` | no | Per-caller fixed-window request limit (env > contract `client_rate_limit_per_minute`, default 60); `0` disables limiting. |
+| `CLIENT_RATE_WINDOW_S` | no | Fixed rate-limit window in seconds (env > contract `client_rate_window_s`, default 60). |
+| `CLIENT_QUEUE_LIMIT` | no | Per-caller queue cap inside the global queue limit (env > contract `client_queue_limit`, default 4); `0` disables the per-client cap. |
+| `ADMISSION_RETRY_AFTER_MIN_S` / `ADMISSION_RETRY_AFTER_MAX_S` | no | Bounds for adaptive `Retry-After` on queue admission failures (contract defaults 1 / 30). |
+
+Retention and quota values are resolved at startup with `env > shared
+contract`. Both `api/main.py` and `client/bot/constants.py` read the same
+variables and contract defaults so the API and response worker stay in sync.
 
 Bind the API to loopback when using Serve identity. Other processes on the server are trusted. A user-owned phone signed in to the allowed account can use the private HTTPS route. With this setting enabled, protected routes require that login or a valid desktop token. Leaving both settings empty retains the legacy unauthenticated local mode.
 

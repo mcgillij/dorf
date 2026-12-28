@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from http import HTTPStatus
 from pathlib import Path
+from stat import S_ISREG
 from typing import Annotated
 from urllib.parse import urljoin
 from urllib.request import urlopen
@@ -18,7 +20,7 @@ import redis
 from redis.backoff import NoBackoff
 from redis.retry import Retry
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Request
+from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import FileResponse, JSONResponse
@@ -45,6 +47,73 @@ REDIS_DB = int(os.getenv("REDIS_DB", "0"))
 # header. Mobile clients use the identity supplied by Tailscale Serve.
 DORF_API_TOKEN = os.getenv("DORF_API_TOKEN") or None
 DORF_TAILSCALE_LOGIN = os.getenv("DORF_TAILSCALE_LOGIN", "").strip()
+_CLIENT_LABEL_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_CALLER_LABELS = ("desktop", "tailscale", "legacy")
+
+
+def _env_positive_int(name: str, default: int, *, minimum: int = 1) -> int:
+    """Read an integer environment override, falling back to the contract."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        logger.warning("config.invalid_int name=%s", name)
+        return default
+    if value < minimum:
+        logger.warning("config.out_of_range name=%s minimum=%s", name, minimum)
+        return minimum
+    return value
+
+
+def _parse_client_tokens(raw: str | None) -> dict[str, str]:
+    """Parse DORF_CLIENT_TOKENS without ever logging token values.
+
+    Accepts a JSON object mapping label to token, a JSON array of
+    ``"label:token"`` strings or ``{"label", "token"}`` objects, or a comma
+    separated ``label:token`` / ``label=token`` list.
+    """
+    if not raw or not raw.strip():
+        return {}
+    text = raw.strip()
+    entries: list[tuple[object, object]] = []
+    parsed = None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        entries = list(parsed.items())
+    elif isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, dict):
+                entries.append((item.get("label"), item.get("token")))
+            elif isinstance(item, str) and ":" in item:
+                entries.append(tuple(item.split(":", 1)))
+    else:
+        for item in re.split(r"[,\n]", text):
+            item = item.strip()
+            if not item:
+                continue
+            separator = ":" if ":" in item else ("=" if "=" in item else "")
+            if not separator:
+                logger.warning("config.invalid_client_token_entry")
+                continue
+            entries.append(tuple(item.split(separator, 1)))
+    tokens: dict[str, str] = {}
+    for raw_label, raw_token in entries:
+        label = raw_label.strip() if isinstance(raw_label, str) else ""
+        token = raw_token.strip() if isinstance(raw_token, str) else ""
+        if not _CLIENT_LABEL_RE.fullmatch(label) or not token:
+            logger.warning("config.invalid_client_token_entry")
+            continue
+        tokens[label] = token
+    return tokens
+
+
+_INITIAL_CLIENT_TOKENS_ENV = os.getenv("DORF_CLIENT_TOKENS")
+CLIENT_TOKENS = _parse_client_tokens(_INITIAL_CLIENT_TOKENS_ENV)
 
 _QUEUES = CONTRACT["queues"]
 _KEY_PREFIXES = CONTRACT["key_prefixes"]
@@ -67,19 +136,55 @@ PET_STAGE_KEY_PREFIX = _KEY_PREFIXES["pet_stage"]
 PET_TTS_KEY_PREFIX = _KEY_PREFIXES["pet_tts"]
 PET_SUBMISSION_KEY_PREFIX = _KEY_PREFIXES["pet_submission"]
 PET_TTS_REQUESTED_KEY_PREFIX = _KEY_PREFIXES["pet_tts_requested"]
+PET_TTS_ERROR_KEY_PREFIX = _KEY_PREFIXES["pet_tts_error"]
 REQUEST_STAGE_KEY_PREFIX = _KEY_PREFIXES["request_stage"]
 REQUEST_CANCEL_KEY_PREFIX = _KEY_PREFIXES["request_cancel"]
+REQUEST_HISTORY_KEY_PREFIX = _KEY_PREFIXES["request_history"]
+REQUEST_HISTORY_INDEX_KEY = f"{_KEY_PREFIXES['request_history_index']}:recent"
+REQUEST_CALLER_KEY_PREFIX = _KEY_PREFIXES["request_caller"]
+CLIENT_RATE_KEY_PREFIX = _KEY_PREFIXES["client_rate"]
 WORKER_READY_KEY_PREFIX = _KEY_PREFIXES["worker_ready"]
 _SUBMISSION_TTL_S = _LIMITS["submission_ttl_s"]
 _QUEUE_LIMIT = _LIMITS["queue_limit"]
 _MAX_PROMPT_CHARS = _LIMITS["prompt_max_chars"]
 _MAX_QUERY_BODY_BYTES = _LIMITS["query_body_max_bytes"]
-_PET_TTS_TTL_S = _LIMITS["pet_tts_ttl_s"]
+_PET_TTS_TTL_S = _env_positive_int("PET_TTS_TTL_S", _LIMITS["pet_tts_ttl_s"])
 _PET_TTS_RETRY_COOLDOWN_S = _LIMITS["pet_tts_retry_cooldown_s"]
 _RESPONSE_JOB_DEADLINE_S = _LIMITS["response_job_deadline_s"]
-_RESPONSE_TTL_S = _LIMITS["response_ttl_s"]
-_REQUEST_STAGE_TTL_S = _LIMITS["request_stage_ttl_s"]
-_REQUEST_CANCEL_TTL_S = _LIMITS["request_cancel_ttl_s"]
+_RESPONSE_TTL_S = _env_positive_int("RESPONSE_TTL_S", _LIMITS["response_ttl_s"])
+_REQUEST_STAGE_TTL_S = _env_positive_int(
+    "REQUEST_STAGE_TTL_S", _LIMITS["request_stage_ttl_s"]
+)
+_REQUEST_CANCEL_TTL_S = _env_positive_int(
+    "REQUEST_CANCEL_TTL_S", _LIMITS["request_cancel_ttl_s"]
+)
+_REQUEST_HISTORY_TTL_S = _env_positive_int(
+    "REQUEST_HISTORY_TTL_S", _LIMITS["request_history_ttl_s"]
+)
+_REQUEST_HISTORY_MAX = _env_positive_int(
+    "REQUEST_HISTORY_MAX", _LIMITS["request_history_max"]
+)
+_REQUEST_HISTORY_LIST_LIMIT_MAX = _LIMITS["request_history_list_limit_max"]
+_CLIENT_RATE_LIMIT_PER_MINUTE = _env_positive_int(
+    "CLIENT_RATE_LIMIT_PER_MINUTE",
+    _LIMITS["client_rate_limit_per_minute"],
+    minimum=0,
+)
+_CLIENT_RATE_WINDOW_S = _env_positive_int(
+    "CLIENT_RATE_WINDOW_S", _LIMITS["client_rate_window_s"]
+)
+_CLIENT_QUEUE_LIMIT = _env_positive_int(
+    "CLIENT_QUEUE_LIMIT", _LIMITS["client_queue_limit"], minimum=0
+)
+_ADMISSION_RETRY_AFTER_MIN_S = _env_positive_int(
+    "ADMISSION_RETRY_AFTER_MIN_S", _LIMITS["admission_retry_after_min_s"]
+)
+_ADMISSION_RETRY_AFTER_MAX_S = max(
+    _ADMISSION_RETRY_AFTER_MIN_S,
+    _env_positive_int(
+        "ADMISSION_RETRY_AFTER_MAX_S", _LIMITS["admission_retry_after_max_s"]
+    ),
+)
 _WORKER_READY_TTL_S = _LIMITS["worker_ready_ttl_s"]
 _API_CONFIG = CONTRACT.get("api") or {}
 _QUEUE_SCAN_LIMIT = 128
@@ -100,7 +205,24 @@ if previous then
 end
 if redis.call('EXISTS', KEYS[4]) == 0 then return 'offline' end
 if redis.call('LLEN', KEYS[2]) >= tonumber(ARGV[6]) then return 'busy' end
-if KEYS[3] ~= '' then redis.call('SET', KEYS[3], 'queued', 'EX', ARGV[4]) end
+local caller = ARGV[7] or ''
+local client_limit = tonumber(ARGV[8] or '0')
+if client_limit > 0 and caller ~= '' then
+    local queued = redis.call('LRANGE', KEYS[2], 0, {_QUEUE_SCAN_LIMIT - 1})
+    local count = 0
+    for _, item in ipairs(queued) do
+        local ok, job = pcall(cjson.decode, item)
+        if ok and type(job) == 'table' and job.unique_id then
+            local owner = redis.call('GET', '{REQUEST_CALLER_KEY_PREFIX}:' .. tostring(job.unique_id))
+            if owner == caller then
+                count = count + 1
+                if count >= client_limit then return 'busy_client' end
+            end
+        end
+    end
+end
+local stage_ttl = ARGV[9] or ARGV[4]
+if KEYS[3] ~= '' then redis.call('SET', KEYS[3], 'queued', 'EX', stage_ttl) end
 redis.call('LPUSH', KEYS[2], ARGV[2])
 local ok, task = pcall(cjson.decode, ARGV[2])
 if ok and type(task) == 'table' and task.unique_id then
@@ -117,7 +239,11 @@ if ok and type(task) == 'table' and task.unique_id then
         queue_depth = depth,
         cancelled = false,
     }}
-    redis.call('SET', '{REQUEST_STAGE_KEY_PREFIX}:' .. tostring(task.unique_id), cjson.encode(stage), 'EX', ARGV[4])
+    if caller ~= '' then stage.caller = caller end
+    redis.call('SET', '{REQUEST_STAGE_KEY_PREFIX}:' .. tostring(task.unique_id), cjson.encode(stage), 'EX', stage_ttl)
+    if caller ~= '' then
+        redis.call('SET', '{REQUEST_CALLER_KEY_PREFIX}:' .. tostring(task.unique_id), caller, 'EX', stage_ttl)
+    end
 end
 if ARGV[1] ~= '' then redis.call('SET', KEYS[1], ARGV[1] .. ARGV[3], 'EX', ARGV[4]) end
 return ARGV[3]
@@ -322,6 +448,7 @@ class RequestStateResponse(BaseModel):
     stage: str
     source: str | None = None
     client: str | None = None
+    caller: str | None = None
     queue: str | None = None
     queue_position: int | None = None
     queue_depth: int | None = None
@@ -354,6 +481,52 @@ class CancelRequestResponse(BaseModel):
     removed_inflight: list[str] = Field(default_factory=list)
 
 
+class PurgeRequestResponse(BaseModel):
+    """Result of purging a request and its stored state."""
+
+    request_id: str
+    status: str = "purged"
+    removed: bool = True
+    removed_queues: list[str] = Field(default_factory=list)
+    removed_inflight: list[str] = Field(default_factory=list)
+    removed_keys: int = 0
+    removed_files: int = 0
+
+
+class RequestHistoryEntry(BaseModel):
+    """Bounded request metadata without prompt, context, or answer text."""
+
+    model_config = ConfigDict(extra="allow")
+
+    request_id: str
+    stage: str = "queued"
+    source: str | None = None
+    client: str | None = None
+    caller: str | None = None
+    queue: str | None = None
+    cancelled: bool = False
+    result_status: str = "pending"
+    result_ready: bool = False
+    result_available: bool = False
+    tts_status: str | None = None
+    queued_at: float | None = None
+    started_at: float | None = None
+    updated_at: float | None = None
+    finished_at: float | None = None
+    elapsed_seconds: float | None = None
+    error: str | None = None
+
+
+class RequestHistoryResponse(BaseModel):
+    """Recent accepted requests, newest first."""
+
+    requests: list[RequestHistoryEntry] = Field(default_factory=list)
+    count: int = 0
+    limit: int
+    max_limit: int
+    newest_first: bool = True
+
+
 class VersionResponse(BaseModel):
     """API version and discovery metadata."""
 
@@ -367,6 +540,10 @@ class VersionResponse(BaseModel):
     schema_version: int | None = None
     capabilities: dict[str, object] = Field(default_factory=dict)
     features: dict[str, object] = Field(default_factory=dict)
+    limits: dict[str, object] = Field(default_factory=dict)
+    admission: dict[str, object] = Field(default_factory=dict)
+    rate_limits: dict[str, object] = Field(default_factory=dict)
+    history: dict[str, object] = Field(default_factory=dict)
     uptime_seconds: float
     timestamp: str
 
@@ -383,16 +560,27 @@ class CapabilitiesResponse(BaseModel):
     capabilities: dict[str, object] = Field(default_factory=dict)
     features: dict[str, object] = Field(default_factory=dict)
     limits: dict[str, object] = Field(default_factory=dict)
+    admission: dict[str, object] = Field(default_factory=dict)
+    rate_limits: dict[str, object] = Field(default_factory=dict)
+    history: dict[str, object] = Field(default_factory=dict)
+    purge: dict[str, object] = Field(default_factory=dict)
+    ttls: dict[str, object] = Field(default_factory=dict)
+    error_codes: dict[str, int] = Field(default_factory=dict)
+    clients: dict[str, object] = Field(default_factory=dict)
     request_cancel: bool = True
     unified_stages: bool = True
     streaming: bool = False
     tts_on_demand: bool = True
+    request_history: bool = True
+    admission_feedback: bool = True
+    scoped_clients: bool = True
     max_prompt_chars: int
     queue_limit: int
     queue_limits: dict[str, int] = Field(default_factory=dict)
     models: dict[str, object] = Field(default_factory=dict)
     stages: dict[str, list[str]] = Field(default_factory=dict)
     cancel_status_codes: dict[str, int] = Field(default_factory=dict)
+    purge_status_codes: dict[str, int] = Field(default_factory=dict)
 
 
 class SpeechRequestResponse(BaseModel):
@@ -575,16 +763,65 @@ _ERROR_CODES = {
 }
 
 _ERROR_DESCRIPTIONS = {
-    401: "Missing or invalid credentials.",
-    403: "Credentials are not allowed to access this route.",
-    404: "Resource not found or expired.",
-    409: "Conflict: idempotency key reuse or a request that cannot be cancelled.",
-    413: "Request body exceeds the 128 KiB limit.",
-    422: "Request validation failed.",
-    429: "Speech retry is cooling down; see Retry-After.",
-    503: "Redis or the request worker is unavailable.",
-    504: "Timed out waiting for a response.",
+    401: "Missing or invalid credentials (code: unauthorized).",
+    403: "Credentials are not allowed to access this route (code: forbidden).",
+    404: "Resource not found or expired (code: not_found).",
+    409: "Conflict: idempotency key reuse or a request that cannot be cancelled (code: conflict).",
+    413: "Request body exceeds the 128 KiB limit (code: payload_too_large).",
+    422: "Request validation failed (code: unprocessable_entity).",
+    429: "Per-client admission rate limit exceeded (code: rate_limited) or speech retry cooling down (code: too_many_requests); see Retry-After and rate limit headers.",
+    503: "Request worker offline (code: worker_offline), queue full (code: queue_full), Redis/queue unavailable (code: queue_unavailable), or service unavailable.",
+    504: "Timed out waiting for a response (code: gateway_timeout).",
 }
+
+_ADMISSION_ERROR_CODES = {
+    "queue_full": 503,
+    "worker_offline": 503,
+    "queue_unavailable": 503,
+    "rate_limited": 429,
+}
+
+_ADMISSION_RESPONSE_HEADERS = {
+    "Retry-After": {
+        "description": "Seconds to wait before retrying; adaptive for queue admission.",
+        "schema": {"type": "string"},
+    },
+    "X-Queue-Depth": {
+        "description": "Observed queue depth for the failed admission check.",
+        "schema": {"type": "string"},
+    },
+    "X-Queue-Limit": {
+        "description": "Effective queue limit for the failed admission check.",
+        "schema": {"type": "string"},
+    },
+    "X-RateLimit-Limit": {
+        "description": "Per-client request limit in the current window.",
+        "schema": {"type": "string"},
+    },
+    "X-RateLimit-Remaining": {
+        "description": "Remaining per-client requests in the current window.",
+        "schema": {"type": "string"},
+    },
+    "X-RateLimit-Reset": {
+        "description": "Seconds until the per-client rate limit window resets.",
+        "schema": {"type": "string"},
+    },
+}
+
+
+class APIError(HTTPException):
+    """HTTP error with an explicit machine-readable ``code``."""
+
+    def __init__(
+        self,
+        status_code: int,
+        detail: str,
+        *,
+        code: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(status_code=status_code, detail=detail, headers=headers)
+        self.code = code
 
 
 def _error_code(status_code: int) -> str:
@@ -596,23 +833,26 @@ def _error_code(status_code: int) -> str:
         return f"http_{status_code}"
 
 
-def _error_document(request: Request, status_code: int, detail: str) -> dict:
+def _error_document(request: Request, status_code: int, detail: str, code: str | None = None) -> dict:
     return {
         "detail": detail,
-        "code": _error_code(status_code),
+        "code": code or _error_code(status_code),
         "request_id": getattr(request.state, "request_id", None),
     }
 
 
 def error_responses(*status_codes: int) -> dict:
     """OpenAPI response entries for uniform errors."""
-    return {
-        code: {
+    responses = {}
+    for code in status_codes:
+        entry = {
             "model": ErrorResponse,
             "description": _ERROR_DESCRIPTIONS.get(code, "Error response."),
         }
-        for code in status_codes
-    }
+        if code in (429, 503):
+            entry["headers"] = dict(_ADMISSION_RESPONSE_HEADERS)
+        responses[code] = entry
+    return responses
 
 
 app = FastAPI(
@@ -625,7 +865,7 @@ app = FastAPI(
     ),
     openapi_tags=[
         {"name": "queries", "description": "Submit prompts and fetch replies."},
-        {"name": "requests", "description": "Unified request stage, queue position, and cancellation."},
+        {"name": "requests", "description": "Unified request stage, queue position, history, cancellation, and purge."},
         {"name": "mobile", "description": "Mobile request status and speech scheduling."},
         {"name": "tts", "description": "Synthesized speech download, providers, and voices."},
         {"name": "avatar", "description": "Godot avatar state."},
@@ -671,7 +911,9 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
     detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
     response = JSONResponse(
         status_code=exc.status_code,
-        content=_error_document(request, exc.status_code, detail),
+        content=_error_document(
+            request, exc.status_code, detail, getattr(exc, "code", None)
+        ),
         headers=exc.headers,
     )
     request_id = getattr(request.state, "request_id", None)
@@ -700,22 +942,77 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
     return response
 
 
+def _effective_api_token() -> str | None:
+    return DORF_API_TOKEN
+
+
+def _effective_client_tokens() -> dict[str, str]:
+    raw = os.getenv("DORF_CLIENT_TOKENS")
+    if raw != _INITIAL_CLIENT_TOKENS_ENV:
+        return _parse_client_tokens(raw)
+    return CLIENT_TOKENS
+
+
+def _effective_tailscale_login() -> str:
+    return DORF_TAILSCALE_LOGIN
+
+
+def _token_matches(supplied: str, expected: str) -> bool:
+    if not supplied or not expected:
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _caller_for_token(token: str) -> str | None:
+    if not token:
+        return None
+    api_token = _effective_api_token()
+    if api_token and _token_matches(token, api_token):
+        return "desktop"
+    for label, expected in _effective_client_tokens().items():
+        if _token_matches(token, expected):
+            return label
+    return None
+
+
+def _authentication_configured() -> bool:
+    return bool(
+        _effective_api_token()
+        or _effective_tailscale_login()
+        or _effective_client_tokens()
+    )
+
+
 async def require_pet_access(request: Request) -> bool:
-    """Return False only for the legacy unauthenticated local mode."""
-    if DORF_API_TOKEN and request.headers.get("x-dorf-token") == DORF_API_TOKEN:
+    """Return False only for the legacy unauthenticated local mode.
+
+    The matched caller label is stored on ``request.state.caller_label`` for
+    per-client quotas, stage metadata, and request history. Token values are
+    never logged or returned.
+    """
+    token = request.headers.get("x-dorf-token") or ""
+    label = _caller_for_token(token)
+    if label is not None:
+        request.state.caller_label = label
+        request.state.authenticated = True
         return True
-    if DORF_TAILSCALE_LOGIN:
+    tailscale_login = _effective_tailscale_login()
+    if tailscale_login:
         # The local Serve proxy supplies this identity. ASGI's server address
         # comes from the accepted socket, independent of forwarded headers.
         listener = request.scope.get("server")
         logins = request.headers.getlist("tailscale-user-login")
         if listener and listener[0] in ("127.0.0.1", "::1") and logins:
-            if logins == [DORF_TAILSCALE_LOGIN]:
+            if logins == [tailscale_login]:
+                request.state.caller_label = "tailscale"
+                request.state.authenticated = True
                 return True
             raise HTTPException(status_code=403, detail="Tailscale account not allowed")
         raise HTTPException(status_code=401, detail="Tailscale login or pet API token required")
-    if DORF_API_TOKEN:
+    if _effective_api_token() or _effective_client_tokens():
         raise HTTPException(status_code=401, detail="Invalid or missing token")
+    request.state.caller_label = "legacy"
+    request.state.authenticated = False
     return False
 
 
@@ -1189,7 +1486,7 @@ async def health() -> HealthResponse:
 
 
 def require_mobile_configuration() -> None:
-    if not (DORF_API_TOKEN or DORF_TAILSCALE_LOGIN):
+    if not _authentication_configured():
         raise HTTPException(status_code=503, detail="Pet authentication is not configured")
 
 
@@ -1224,12 +1521,298 @@ def generate_unique_id() -> str:
     return uuid.uuid4().hex
 
 
+def _adaptive_retry_after(depth: int | None, limit: int | None) -> int:
+    """Clamp Retry-After between the configured bounds based on queue pressure."""
+    low = max(1, _ADMISSION_RETRY_AFTER_MIN_S)
+    high = max(low, _ADMISSION_RETRY_AFTER_MAX_S)
+    if depth is None or not limit or limit <= 0:
+        return low
+    ratio = max(0.0, min(1.0, float(depth) / float(limit)))
+    value = int(round(low + (high - low) * ratio))
+    return max(low, min(high, value))
+
+
+def _admission_headers(
+    *,
+    retry_after: int,
+    depth: int | None,
+    limit: int | None,
+    rate_limit: int | None = None,
+    rate_remaining: int | None = None,
+    rate_reset: int | None = None,
+) -> dict[str, str]:
+    headers = {
+        "Retry-After": str(max(1, int(retry_after))),
+        "X-Queue-Depth": str(max(0, int(depth or 0))),
+        "X-Queue-Limit": str(max(0, int(limit or 0))),
+    }
+    if rate_limit is not None:
+        headers["X-RateLimit-Limit"] = str(max(0, int(rate_limit)))
+    if rate_remaining is not None:
+        headers["X-RateLimit-Remaining"] = str(max(0, int(rate_remaining)))
+    if rate_reset is not None:
+        headers["X-RateLimit-Reset"] = str(max(0, int(rate_reset)))
+    return headers
+
+
+def _raise_admission_error(
+    status_code: int,
+    code: str,
+    detail: str,
+    *,
+    retry_after: int,
+    depth: int | None,
+    limit: int | None,
+    rate_limit: int | None = None,
+    rate_remaining: int | None = None,
+    rate_reset: int | None = None,
+) -> None:
+    raise APIError(
+        status_code,
+        detail,
+        code=code,
+        headers=_admission_headers(
+            retry_after=retry_after,
+            depth=depth,
+            limit=limit,
+            rate_limit=rate_limit,
+            rate_remaining=rate_remaining,
+            rate_reset=rate_reset,
+        ),
+    )
+
+
+def _queue_depth_sync(queue: str) -> int | None:
+    try:
+        return int(redis_client.llen(queue))
+    except Exception:
+        return None
+
+
+def _client_queue_depth_sync(queue: str, caller: str) -> int | None:
+    if not caller:
+        return None
+    try:
+        items = redis_client.lrange(queue, 0, _QUEUE_SCAN_LIMIT - 1)
+        ids = []
+        for item in items or []:
+            try:
+                job = json.loads(item)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(job, dict) and job.get("unique_id") is not None:
+                ids.append(str(job["unique_id"]))
+        if not ids:
+            return 0
+        owners = redis_client.mget(
+            [f"{REQUEST_CALLER_KEY_PREFIX}:{request_id}" for request_id in ids]
+        )
+        return sum(1 for owner in owners if owner == caller)
+    except Exception:
+        return None
+
+
+async def _enforce_client_rate_limit(caller: str, queue: str) -> None:
+    """Fixed-window per-caller limit backed by Redis INCR/EXPIRE.
+
+    Redis failures fail closed with the queue-unavailable code instead of
+    admitting unbounded work while Redis is unhealthy.
+    """
+    if _CLIENT_RATE_LIMIT_PER_MINUTE <= 0:
+        return
+    key = f"{CLIENT_RATE_KEY_PREFIX}:{caller}"
+    try:
+        count = await asyncio.to_thread(redis_client.incr, key)
+        if int(count) == 1:
+            await asyncio.to_thread(redis_client.expire, key, _CLIENT_RATE_WINDOW_S)
+        ttl = await asyncio.to_thread(redis_client.ttl, key)
+        if ttl is None or int(ttl) < 0:
+            await asyncio.to_thread(redis_client.expire, key, _CLIENT_RATE_WINDOW_S)
+            ttl = _CLIENT_RATE_WINDOW_S
+    except redis.exceptions.RedisError as exc:
+        _raise_admission_error(
+            503,
+            "queue_unavailable",
+            "Request queue is unavailable",
+            retry_after=_ADMISSION_RETRY_AFTER_MIN_S,
+            depth=0,
+            limit=_QUEUE_LIMIT,
+        )
+        raise AssertionError("unreachable") from exc
+    count = int(count)
+    ttl_seconds = max(0, int(ttl))
+    if count > _CLIENT_RATE_LIMIT_PER_MINUTE:
+        depth = await asyncio.to_thread(_queue_depth_sync, queue)
+        reset_after = max(1, ttl_seconds or _CLIENT_RATE_WINDOW_S)
+        retry_after = max(
+            _ADMISSION_RETRY_AFTER_MIN_S,
+            min(_ADMISSION_RETRY_AFTER_MAX_S, reset_after),
+        )
+        _raise_admission_error(
+            429,
+            "rate_limited",
+            "Request rate limit exceeded",
+            retry_after=retry_after,
+            depth=depth,
+            limit=_QUEUE_LIMIT,
+            rate_limit=_CLIENT_RATE_LIMIT_PER_MINUTE,
+            rate_remaining=0,
+            rate_reset=reset_after,
+        )
+
+
+def _record_request_history_sync(entry: dict) -> None:
+    request_id = entry["request_id"]
+    key = f"{REQUEST_HISTORY_KEY_PREFIX}:{request_id}"
+    score = float(entry.get("queued_at") or time.time())
+    redis_client.set(key, json.dumps(entry), ex=_REQUEST_HISTORY_TTL_S)
+    redis_client.zadd(REQUEST_HISTORY_INDEX_KEY, {request_id: score})
+    overflow = redis_client.zrange(
+        REQUEST_HISTORY_INDEX_KEY, 0, -(_REQUEST_HISTORY_MAX + 1)
+    )
+    if overflow:
+        redis_client.zremrangebyrank(REQUEST_HISTORY_INDEX_KEY, 0, len(overflow) - 1)
+        redis_client.delete(
+            *(f"{REQUEST_HISTORY_KEY_PREFIX}:{item}" for item in overflow)
+        )
+    redis_client.expire(REQUEST_HISTORY_INDEX_KEY, _REQUEST_HISTORY_TTL_S)
+
+
+async def _record_request_history(
+    request_id: str,
+    *,
+    source: str | None,
+    caller: str | None,
+    queue: str,
+    queued_at: float,
+) -> None:
+    entry = {
+        "request_id": request_id,
+        "stage": "queued",
+        "source": source,
+        "client": source,
+        "caller": caller,
+        "queue": queue,
+        "queued_at": queued_at,
+        "updated_at": queued_at,
+        "created_at": time.time(),
+        "cancelled": False,
+    }
+    try:
+        await asyncio.to_thread(_record_request_history_sync, entry)
+    except Exception:
+        logger.warning(
+            "request_history.write_failed request_id=%s", request_id, exc_info=True
+        )
+
+
+def _update_request_history_cancel_sync(request_id: str, now: float) -> None:
+    key = f"{REQUEST_HISTORY_KEY_PREFIX}:{request_id}"
+    raw = redis_client.get(key)
+    if raw is None:
+        return
+    entry = _decode_marker(raw)
+    if not entry:
+        return
+    entry.update(
+        {
+            "stage": "cancelled",
+            "cancelled": True,
+            "cancel_reason": "user_cancelled",
+            "updated_at": now,
+            "finished_at": now,
+        }
+    )
+    redis_client.set(key, json.dumps(entry), ex=_REQUEST_HISTORY_TTL_S)
+
+
+async def _update_request_history_cancel(request_id: str, now: float) -> None:
+    try:
+        await asyncio.to_thread(_update_request_history_cancel_sync, request_id, now)
+    except Exception:
+        logger.warning(
+            "request_history.cancel_update_failed request_id=%s",
+            request_id,
+            exc_info=True,
+        )
+
+
+def _merge_history_entry(request_id: str, meta: dict, state: dict | None) -> dict:
+    if state is not None:
+        source = state.get("source")
+        client = state.get("client")
+        queue = state.get("queue")
+        stage = state.get("stage", meta.get("stage", "queued"))
+        cancelled = bool(state.get("cancelled"))
+        result_status = state.get("result_status", "pending")
+        result_ready = bool(state.get("result_ready"))
+        result_available = bool(state.get("result_available"))
+        tts_status = state.get("tts_status")
+        queued_at = state.get("queued_at")
+        started_at = state.get("started_at")
+        updated_at = state.get("updated_at")
+        finished_at = state.get("finished_at")
+        elapsed_seconds = state.get("elapsed_seconds")
+        error = state.get("error")
+    else:
+        source = meta.get("source")
+        client = meta.get("client") or source
+        queue = meta.get("queue")
+        stage = meta.get("stage", "queued")
+        cancelled = bool(meta.get("cancelled"))
+        result_status = meta.get("result_status", "pending")
+        result_ready = bool(meta.get("result_ready"))
+        result_available = bool(meta.get("result_available"))
+        tts_status = meta.get("tts_status")
+        queued_at = meta.get("queued_at")
+        started_at = meta.get("started_at")
+        updated_at = meta.get("updated_at")
+        finished_at = meta.get("finished_at")
+        elapsed_seconds = meta.get("elapsed_seconds")
+        error = meta.get("error")
+    return {
+        "request_id": request_id,
+        "stage": stage,
+        "source": source,
+        "client": client,
+        "caller": (state or {}).get("caller") or meta.get("caller"),
+        "queue": queue,
+        "cancelled": cancelled,
+        "result_status": result_status,
+        "result_ready": result_ready,
+        "result_available": result_available,
+        "tts_status": tts_status,
+        "queued_at": queued_at,
+        "started_at": started_at,
+        "updated_at": updated_at,
+        "finished_at": finished_at,
+        "elapsed_seconds": elapsed_seconds,
+        "error": error,
+    }
+
+
+def _list_request_history_sync(limit: int) -> list[dict]:
+    ids = redis_client.zrevrange(REQUEST_HISTORY_INDEX_KEY, 0, limit - 1)
+    if not ids:
+        return []
+    keys = [f"{REQUEST_HISTORY_KEY_PREFIX}:{request_id}" for request_id in ids]
+    raws = redis_client.mget(keys)
+    entries = []
+    for request_id, raw in zip(ids, raws, strict=True):
+        meta = _decode_marker(raw)
+        if not meta:
+            continue
+        state = _read_request_state(request_id)
+        entries.append(_merge_history_entry(request_id, meta, state))
+    return entries
+
+
 @app.post(
     "/api/process_query",
     tags=["queries"],
     summary="Submit a query",
     response_model=ProcessQueryResponse,
-    responses=error_responses(401, 403, 409, 413, 422, 503),
+    responses=error_responses(401, 403, 409, 413, 422, 429, 503),
     openapi_extra={
         "requestBody": {
             "required": True,
@@ -1263,6 +1846,7 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
         raise HTTPException(status_code=422, detail="Invalid Idempotency-Key")
 
     unique_id = generate_unique_id()
+    generated_id = unique_id
     mobile = query.get("client") == "android"
     if mobile:
         require_mobile_configuration()
@@ -1271,6 +1855,7 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
     except ValidationError as exc:
         detail = "Invalid follow-up context" if query.get("context") is not None else "Invalid query request"
         raise HTTPException(status_code=422, detail=detail) from exc
+    caller_label = getattr(request.state, "caller_label", "legacy")
     task = {"unique_id": unique_id, "message": validated.query, "source": "android" if mobile else "godot"}
     if authenticated:
         task["allow_diagnostics"] = True
@@ -1279,9 +1864,10 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
         task["context"] = {"question": context.question, "answer": context.answer}
     if validated.session_id is not None:
         task["session_id"] = validated.session_id
+    queue = PET_CHECK_QUEUE if mobile and not context and text.strip().casefold() in PET_CHECKS else RESPONSE_QUEUE
+    await _enforce_client_rate_limit(caller_label, queue)
     queued = time.time()
     task.update(queued_at=queued, deadline=queued + _RESPONSE_JOB_DEADLINE_S)
-    queue = PET_CHECK_QUEUE if mobile and not context and text.strip().casefold() in PET_CHECKS else RESPONSE_QUEUE
     payload = json.dumps(task)
     identity = [text, task["context"]] if context is not None else text
     legacy_identity = identity
@@ -1302,15 +1888,59 @@ async def process_query(request: Request, authenticated: bool = Depends(require_
             f"{PET_STAGE_KEY_PREFIX}:{unique_id}" if mobile else "",
             f"{WORKER_READY_KEY_PREFIX}:{queue}",
             digest, payload, unique_id, _SUBMISSION_TTL_S, legacy_digest, _QUEUE_LIMIT,
+            caller_label, _CLIENT_QUEUE_LIMIT, _REQUEST_STAGE_TTL_S,
         )
     except redis.exceptions.RedisError as error:
-        raise HTTPException(status_code=503, detail="Request queue is unavailable") from error
-    if unique_id in ("offline", "busy"):
-        detail = "Request worker unavailable" if unique_id == "offline" else "Request queue is full"
-        raise HTTPException(status_code=503, detail=detail, headers={"Retry-After": "5"})
+        raise APIError(
+            503,
+            "Request queue is unavailable",
+            code="queue_unavailable",
+            headers=_admission_headers(
+                retry_after=_ADMISSION_RETRY_AFTER_MIN_S,
+                depth=0,
+                limit=_QUEUE_LIMIT,
+            ),
+        ) from error
+    if unique_id == "offline":
+        depth = await asyncio.to_thread(_queue_depth_sync, queue)
+        retry_after = _adaptive_retry_after(depth, _QUEUE_LIMIT)
+        _raise_admission_error(
+            503,
+            "worker_offline",
+            "Request worker unavailable",
+            retry_after=retry_after,
+            depth=depth,
+            limit=_QUEUE_LIMIT,
+        )
+    if unique_id in ("busy", "busy_client"):
+        if unique_id == "busy_client" and _CLIENT_QUEUE_LIMIT > 0:
+            depth = await asyncio.to_thread(
+                _client_queue_depth_sync, queue, caller_label
+            )
+            limit = _CLIENT_QUEUE_LIMIT
+        else:
+            depth = await asyncio.to_thread(_queue_depth_sync, queue)
+            limit = _QUEUE_LIMIT
+        retry_after = _adaptive_retry_after(depth, limit)
+        _raise_admission_error(
+            503,
+            "queue_full",
+            "Request queue is full",
+            retry_after=retry_after,
+            depth=depth,
+            limit=limit,
+        )
     if not unique_id:
         raise HTTPException(
             status_code=409, detail="Idempotency-Key already used for a different query"
+        )
+    if unique_id == generated_id:
+        await _record_request_history(
+            unique_id,
+            source=task["source"],
+            caller=caller_label,
+            queue=queue,
+            queued_at=queued,
         )
     return {"unique_id": unique_id}
 
@@ -1500,11 +2130,15 @@ def _read_request_state(request_id: str) -> dict | None:
     error = stage_data.get("error")
     if not isinstance(error, str) or not error:
         error = None
+    caller = stage_data.get("caller")
+    if not isinstance(caller, str) or not caller:
+        caller = None
     payload = {
         "request_id": request_id,
         "stage": stage,
         "source": source,
         "client": source,
+        "caller": caller,
         "queue": queue_name,
         "queue_position": queue_position,
         "queue_depth": queue_depth,
@@ -1530,6 +2164,97 @@ def _read_request_state(request_id: str) -> dict | None:
     return payload
 
 
+def _ttl_values() -> dict:
+    return {
+        "response_ttl_s": _RESPONSE_TTL_S,
+        "request_stage_ttl_s": _REQUEST_STAGE_TTL_S,
+        "request_cancel_ttl_s": _REQUEST_CANCEL_TTL_S,
+        "pet_tts_ttl_s": _PET_TTS_TTL_S,
+        "pet_tts_retry_cooldown_s": _PET_TTS_RETRY_COOLDOWN_S,
+        "request_history_ttl_s": _REQUEST_HISTORY_TTL_S,
+    }
+
+
+def _rate_limits_payload() -> dict:
+    return {
+        "per_client_per_minute": _CLIENT_RATE_LIMIT_PER_MINUTE,
+        "requests_per_minute": _CLIENT_RATE_LIMIT_PER_MINUTE,
+        "window_s": _CLIENT_RATE_WINDOW_S,
+        "enabled": _CLIENT_RATE_LIMIT_PER_MINUTE > 0,
+        "client_queue_limit": _CLIENT_QUEUE_LIMIT,
+        "adaptive_retry_after": {
+            "min_s": _ADMISSION_RETRY_AFTER_MIN_S,
+            "max_s": _ADMISSION_RETRY_AFTER_MAX_S,
+        },
+        "headers": [
+            "Retry-After",
+            "X-Queue-Depth",
+            "X-Queue-Limit",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-RateLimit-Reset",
+        ],
+    }
+
+
+def _history_payload() -> dict:
+    return {
+        "enabled": True,
+        "endpoint": "/api/requests",
+        "ttl_s": _REQUEST_HISTORY_TTL_S,
+        "max": _REQUEST_HISTORY_MAX,
+        "max_entries": _REQUEST_HISTORY_MAX,
+        "list_limit_max": _REQUEST_HISTORY_LIST_LIMIT_MAX,
+        "limit_max": _REQUEST_HISTORY_LIST_LIMIT_MAX,
+        "metadata_only": True,
+        "newest_first": True,
+    }
+
+
+def _admission_payload() -> dict:
+    return {
+        "codes": dict(_ADMISSION_ERROR_CODES),
+        "error_codes": dict(_ADMISSION_ERROR_CODES),
+        "status_codes": {
+            "queue_full": 503,
+            "worker_offline": 503,
+            "queue_unavailable": 503,
+            "rate_limited": 429,
+        },
+        "headers": [
+            "Retry-After",
+            "X-Queue-Depth",
+            "X-Queue-Limit",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-RateLimit-Reset",
+        ],
+        "retry_after": {
+            "min_s": _ADMISSION_RETRY_AFTER_MIN_S,
+            "max_s": _ADMISSION_RETRY_AFTER_MAX_S,
+            "adaptive": True,
+        },
+    }
+
+
+def _purge_payload() -> dict:
+    return {
+        "enabled": True,
+        "delete_terminal_method": "DELETE",
+        "delete_terminal_path": "/api/requests/{request_id}",
+        "endpoints": [
+            "DELETE /api/requests/{request_id}/purge",
+            "POST /api/requests/{request_id}/purge",
+        ],
+        "status_codes": {"purged": 200, "invalid": 422, "unknown": 404, "unavailable": 503},
+        "cleans": [
+            "pet_result", "pet_response", "response", "request_stage", "pet_stage",
+            "request_cancel", "pet_tts", "pet_tts_requested", "pet_tts_error",
+            "request_history", "request_caller", "queues", "inflight", "pet_wav",
+        ],
+    }
+
+
 def _capabilities_values() -> tuple[dict, dict]:
     configured = _API_CONFIG.get("capabilities")
     caps: dict[str, object] = {
@@ -1540,6 +2265,12 @@ def _capabilities_values() -> tuple[dict, dict]:
         "tts_states": True,
         "tts_on_demand": True,
         "streaming": False,
+        "request_history": True,
+        "request_purge": True,
+        "admission_feedback": True,
+        "scoped_clients": True,
+        "per_client_rate_limit": True,
+        "per_client_queue_limit": True,
     }
     if isinstance(configured, dict):
         caps.update(configured)
@@ -1556,6 +2287,14 @@ def _capabilities_values() -> tuple[dict, dict]:
         "request_cancel_ttl_s": _REQUEST_CANCEL_TTL_S,
         "pet_tts_ttl_s": _PET_TTS_TTL_S,
         "pet_tts_retry_cooldown_s": _PET_TTS_RETRY_COOLDOWN_S,
+        "request_history_ttl_s": _REQUEST_HISTORY_TTL_S,
+        "request_history_max": _REQUEST_HISTORY_MAX,
+        "request_history_list_limit_max": _REQUEST_HISTORY_LIST_LIMIT_MAX,
+        "client_rate_limit_per_minute": _CLIENT_RATE_LIMIT_PER_MINUTE,
+        "client_rate_window_s": _CLIENT_RATE_WINDOW_S,
+        "client_queue_limit": _CLIENT_QUEUE_LIMIT,
+        "admission_retry_after_min_s": _ADMISSION_RETRY_AFTER_MIN_S,
+        "admission_retry_after_max_s": _ADMISSION_RETRY_AFTER_MAX_S,
         "client_response_wait_max_s": _LIMITS["client_response_wait_max_s"],
         "api_response_max_wait_s": _LIMITS["api_response_max_wait_s"],
     }
@@ -1574,10 +2313,24 @@ def _capabilities_payload() -> dict:
         "capabilities": caps,
         "features": caps,
         "limits": limits,
+        "admission": _admission_payload(),
+        "rate_limits": _rate_limits_payload(),
+        "history": _history_payload(),
+        "purge": _purge_payload(),
+        "ttls": _ttl_values(),
+        "error_codes": dict(_ADMISSION_ERROR_CODES),
+        "clients": {
+            "scoped_tokens": True,
+            "named_token_count": len(_effective_client_tokens()),
+            "default_caller_labels": list(_CALLER_LABELS),
+        },
         "request_cancel": bool(caps.get("request_cancel", True)),
         "unified_stages": bool(caps.get("unified_stages", True)),
         "streaming": bool(caps.get("streaming", False)),
         "tts_on_demand": bool(caps.get("tts_on_demand", True)),
+        "request_history": bool(caps.get("request_history", True)),
+        "admission_feedback": bool(caps.get("admission_feedback", True)),
+        "scoped_clients": bool(caps.get("scoped_clients", True)),
         "max_prompt_chars": _MAX_PROMPT_CHARS,
         "queue_limit": _QUEUE_LIMIT,
         "queue_limits": dict(_QUEUE_LIMITS),
@@ -1592,6 +2345,12 @@ def _capabilities_payload() -> dict:
             "invalid": 422,
             "unknown": 404,
             "finished": 409,
+        },
+        "purge_status_codes": {
+            "purged": 200,
+            "invalid": 422,
+            "unknown": 404,
+            "unavailable": 503,
         },
     }
 
@@ -1616,7 +2375,7 @@ def _decode_lua_text(value: object) -> str:
 )
 async def version() -> VersionResponse:
     """Return version, git SHA, contract schema, and advertised features."""
-    caps, _ = _capabilities_values()
+    caps, limits = _capabilities_values()
     version_value = _runtime_version()
     return {
         "name": "DORF API",
@@ -1627,6 +2386,10 @@ async def version() -> VersionResponse:
         "schema_version": CONTRACT["schema_version"],
         "capabilities": caps,
         "features": caps,
+        "limits": limits,
+        "admission": _admission_payload(),
+        "rate_limits": _rate_limits_payload(),
+        "history": _history_payload(),
         "uptime_seconds": round(time.monotonic() - _PROCESS_START_MONOTONIC, 3),
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
@@ -1647,6 +2410,41 @@ async def version() -> VersionResponse:
 async def capabilities() -> CapabilitiesResponse:
     """Advertise feature flags and limits so clients can gate new behavior."""
     return _capabilities_payload()
+
+
+@app.get(
+    "/api/requests",
+    tags=["requests"],
+    summary="List recent request metadata, newest first",
+    response_model=RequestHistoryResponse,
+    responses=error_responses(401, 403, 422, 503),
+)
+async def list_requests(
+    limit: int = Query(
+        default=20,
+        ge=1,
+        le=_REQUEST_HISTORY_LIST_LIMIT_MAX,
+        description="Maximum number of recent request metadata entries to return.",
+    ),
+    _: bool = Depends(require_pet_access),
+) -> RequestHistoryResponse:
+    """Return bounded metadata for recent accepted requests.
+
+    Entries never include prompt, follow-up context, or answer text. Live stage,
+    result, and TTS state is merged from the request's current Redis keys. Recent
+    requests are ordered newest first and bounded by the contract history limit.
+    """
+    try:
+        entries = await asyncio.to_thread(_list_request_history_sync, limit)
+    except redis.exceptions.RedisError as exc:
+        raise HTTPException(status_code=503, detail="Response store unavailable") from exc
+    return {
+        "requests": entries,
+        "count": len(entries),
+        "limit": limit,
+        "max_limit": _REQUEST_HISTORY_LIST_LIMIT_MAX,
+        "newest_first": True,
+    }
 
 
 @app.get(
@@ -1675,7 +2473,9 @@ async def unified_request_status(
     return state
 
 
-async def _cancel_request_impl(request_id: str) -> CancelRequestResponse:
+async def _cancel_request_impl(
+    request_id: str, *, purge_terminal: bool = False
+) -> CancelRequestResponse | PurgeRequestResponse:
     if not _IDEMPOTENCY_KEY.fullmatch(request_id):
         raise HTTPException(status_code=422, detail="Invalid request ID")
     now = time.time()
@@ -1731,6 +2531,8 @@ async def _cancel_request_impl(request_id: str) -> CancelRequestResponse:
     if status == "unknown":
         raise HTTPException(status_code=404, detail="Request expired or unknown")
     if status in ("ready", "finished"):
+        if purge_terminal:
+            return await _purge_request_impl(request_id)
         raise HTTPException(status_code=409, detail="Request already completed or not cancellable")
     if status == "already_cancelled":
         return {
@@ -1744,6 +2546,7 @@ async def _cancel_request_impl(request_id: str) -> CancelRequestResponse:
         }
     if status != "cancelled":
         raise HTTPException(status_code=503, detail="Request cancellation unavailable")
+    await _update_request_history_cancel(request_id, now)
     removed_queues = [item for item in removed_queues_text.split(",") if item]
     removed_inflight = [item for item in removed_inflight_text.split(",") if item]
     return {
@@ -1765,14 +2568,6 @@ async def _cancel_request_impl(request_id: str) -> CancelRequestResponse:
     response_model=CancelRequestResponse,
     responses=error_responses(401, 403, 404, 409, 422, 503),
 )
-@app.delete(
-    "/api/requests/{request_id}",
-    status_code=202,
-    tags=["requests"],
-    summary="Cancel a pending request",
-    response_model=CancelRequestResponse,
-    responses=error_responses(401, 403, 404, 409, 422, 503),
-)
 async def cancel_request(
     request_id: str = PathParam(
         ...,
@@ -1788,6 +2583,61 @@ async def cancel_request(
     an unknown or expired ID returns HTTP 404.
     """
     return await _cancel_request_impl(request_id)
+
+
+@app.delete(
+    "/api/requests/{request_id}",
+    status_code=202,
+    tags=["requests"],
+    summary="Cancel pending work or purge a completed request",
+    response_model=CancelRequestResponse | PurgeRequestResponse,
+    responses=error_responses(401, 403, 404, 409, 422, 503),
+)
+async def delete_request(
+    response: Response,
+    request_id: str = PathParam(
+        ...,
+        pattern=_ID_PATTERN,
+        description="Request identifier returned by POST /api/process_query.",
+    ),
+    _: bool = Depends(require_pet_access),
+):
+    """Cancel pending/in-flight requests and purge completed ones.
+
+    Pending or already-cancelled requests keep the R1 cancellation semantics
+    (HTTP 202). Ready or failed terminal requests are purged and return HTTP 200
+    with ``status='purged'``. Use ``/purge`` to explicitly purge any state.
+    """
+    result = await _cancel_request_impl(request_id, purge_terminal=True)
+    if isinstance(result, PurgeRequestResponse):
+        response.status_code = 200
+    return result
+
+
+@app.delete(
+    "/api/requests/{request_id}/purge",
+    tags=["requests"],
+    summary="Purge a request and its stored result, stage, TTS, and history",
+    response_model=PurgeRequestResponse,
+    responses=error_responses(401, 403, 404, 422, 503),
+)
+@app.post(
+    "/api/requests/{request_id}/purge",
+    tags=["requests"],
+    summary="Purge a request and its stored result, stage, TTS, and history",
+    response_model=PurgeRequestResponse,
+    responses=error_responses(401, 403, 404, 422, 503),
+)
+async def purge_request(
+    request_id: str = PathParam(
+        ...,
+        pattern=_ID_PATTERN,
+        description="Request identifier returned by POST /api/process_query.",
+    ),
+    _: bool = Depends(require_pet_access),
+) -> PurgeRequestResponse:
+    """Remove all stored state for one request, including its pet WAV file."""
+    return await _purge_request_impl(request_id)
 
 
 @app.post(
@@ -1884,7 +2734,7 @@ if redis.call('SET', KEYS[3], ARGV[5], 'EX', {_PET_TTS_TTL_S}, 'NX') then
             stage['tts_stage'] = 'tts_queued'
             stage['tts_updated_at'] = stamp
             stage['updated_at'] = stamp
-            redis.call('SET', stage_key, cjson.encode(stage), 'EX', {_RESPONSE_TTL_S})
+            redis.call('SET', stage_key, cjson.encode(stage), 'EX', {_REQUEST_STAGE_TTL_S})
         end
     end
 end
@@ -2024,6 +2874,207 @@ return {
     table.concat(removed_inflight, ','),
 }
 """
+
+_PURGE_REQUEST = """
+local uid = ARGV[1]
+local scan_limit = tonumber(ARGV[2])
+local response_queue_name = ARGV[3]
+local check_queue_name = ARGV[4]
+local tts_queue_name = ARGV[5]
+
+local function decode(value)
+    if not value or value == false then return nil end
+    local ok, parsed = pcall(cjson.decode, value)
+    if ok and type(parsed) == 'table' then return parsed end
+    return nil
+end
+
+local removed_queued = {}
+local removed_inflight = {}
+local function scan_remove(list_key, label, destination)
+    if not list_key or list_key == '' then return false end
+    local items = redis.call('LRANGE', list_key, 0, scan_limit - 1)
+    for _, item in ipairs(items) do
+        local job = decode(item)
+        if job and tostring(job.unique_id) == uid then
+            if redis.call('LREM', list_key, 0, item) > 0 then
+                table.insert(destination, label)
+                return true
+            end
+        end
+    end
+    return false
+end
+
+scan_remove(KEYS[12], response_queue_name, removed_queued)
+scan_remove(KEYS[13], check_queue_name, removed_queued)
+scan_remove(KEYS[14], tts_queue_name, removed_queued)
+scan_remove(KEYS[15], response_queue_name .. ':inflight', removed_inflight)
+scan_remove(KEYS[16], check_queue_name .. ':inflight', removed_inflight)
+scan_remove(KEYS[17], tts_queue_name .. ':inflight', removed_inflight)
+
+local exists = false
+for i = 1, 11 do
+    if redis.call('EXISTS', KEYS[i]) == 1 then exists = true end
+end
+if redis.call('ZSCORE', KEYS[18], uid) then exists = true end
+if not exists and #removed_queued == 0 and #removed_inflight == 0 then
+    return {'unknown', '', '', '0', ''}
+end
+
+local pet_tts = redis.call('GET', KEYS[6])
+if pet_tts == false then pet_tts = '' end
+
+local deleted = 0
+for i = 1, 11 do
+    deleted = deleted + redis.call('DEL', KEYS[i])
+end
+redis.call('ZREM', KEYS[18], uid)
+return {
+    'purged',
+    table.concat(removed_queued, ','),
+    table.concat(removed_inflight, ','),
+    tostring(deleted),
+    pet_tts,
+}
+"""
+
+
+def _pet_audio_directory() -> Path:
+    return Path(os.getenv("AUDIO_OUTPUT_DIR", "output")).resolve() / "pet-speech"
+
+
+def _safe_pet_audio_files(request_id: str, stored_value: object) -> list[Path]:
+    if not _IDEMPOTENCY_KEY.fullmatch(request_id):
+        return []
+    directory = _pet_audio_directory()
+    try:
+        if directory.is_symlink():
+            return []
+    except OSError:
+        return []
+    candidates = [directory / f"pet_{request_id}.wav"]
+    if isinstance(stored_value, str) and stored_value and stored_value != "failed":
+        try:
+            candidate = Path(stored_value)
+            if not candidate.is_absolute():
+                candidate = Path.cwd() / candidate
+            resolved = candidate.resolve(strict=False)
+            if resolved.parent == directory:
+                candidates.append(resolved)
+        except OSError:
+            pass
+    files: list[Path] = []
+    seen: set[str] = set()
+    for path in candidates:
+        try:
+            if path.is_symlink():
+                continue
+            metadata = path.stat(follow_symlinks=False)
+            if not S_ISREG(metadata.st_mode):
+                continue
+            if path.parent.resolve() != directory:
+                continue
+            key = str(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            files.append(path)
+        except OSError:
+            continue
+    return files
+
+
+def _delete_pet_audio_files(request_id: str, stored_value: object) -> int:
+    removed = 0
+    for path in _safe_pet_audio_files(request_id, stored_value):
+        try:
+            path.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            logger.warning(
+                "request_purge.wav_unlink_failed request_id=%s", request_id, exc_info=True
+            )
+    return removed
+
+
+async def _purge_request_impl(request_id: str) -> PurgeRequestResponse:
+    if not _IDEMPOTENCY_KEY.fullmatch(request_id):
+        raise HTTPException(status_code=422, detail="Invalid request ID")
+    keys = [
+        f"{REQUEST_STAGE_KEY_PREFIX}:{request_id}",
+        f"{PET_STAGE_KEY_PREFIX}:{request_id}",
+        f"{PET_RESULT_KEY_PREFIX}:{request_id}",
+        f"{PET_RESPONSE_KEY_PREFIX}:{request_id}",
+        f"{RESPONSE_KEY_PREFIX}:{request_id}",
+        f"{PET_TTS_KEY_PREFIX}:{request_id}",
+        f"{PET_TTS_REQUESTED_KEY_PREFIX}:{request_id}",
+        f"{PET_TTS_ERROR_KEY_PREFIX}:{request_id}",
+        f"{REQUEST_CANCEL_KEY_PREFIX}:{request_id}",
+        f"{REQUEST_HISTORY_KEY_PREFIX}:{request_id}",
+        f"{REQUEST_CALLER_KEY_PREFIX}:{request_id}",
+        RESPONSE_QUEUE,
+        PET_CHECK_QUEUE,
+        PET_TTS_QUEUE,
+        f"{RESPONSE_QUEUE}:inflight",
+        f"{PET_CHECK_QUEUE}:inflight",
+        f"{PET_TTS_QUEUE}:inflight",
+        REQUEST_HISTORY_INDEX_KEY,
+    ]
+    arguments = [
+        request_id,
+        str(_QUEUE_SCAN_LIMIT),
+        RESPONSE_QUEUE,
+        PET_CHECK_QUEUE,
+        PET_TTS_QUEUE,
+    ]
+    try:
+        outcome = await asyncio.to_thread(
+            redis_client.eval, _PURGE_REQUEST, len(keys), *keys, *arguments
+        )
+    except redis.exceptions.RedisError as exc:
+        raise APIError(
+            503,
+            "Request queue is unavailable",
+            code="queue_unavailable",
+            headers=_admission_headers(
+                retry_after=_ADMISSION_RETRY_AFTER_MIN_S,
+                depth=0,
+                limit=_QUEUE_LIMIT,
+            ),
+        ) from exc
+    if isinstance(outcome, (list, tuple)):
+        status = _decode_lua_text(outcome[0]) if outcome else ""
+        removed_queues_text = _decode_lua_text(outcome[1]) if len(outcome) > 1 else ""
+        removed_inflight_text = _decode_lua_text(outcome[2]) if len(outcome) > 2 else ""
+        deleted_text = _decode_lua_text(outcome[3]) if len(outcome) > 3 else "0"
+        pet_tts_value = outcome[4] if len(outcome) > 4 else ""
+    else:
+        status = _decode_lua_text(outcome)
+        removed_queues_text = ""
+        removed_inflight_text = ""
+        deleted_text = "0"
+        pet_tts_value = ""
+    if status == "unknown":
+        raise HTTPException(status_code=404, detail="Request expired or unknown")
+    if status != "purged":
+        raise HTTPException(status_code=503, detail="Request purge unavailable")
+    try:
+        deleted_keys = int(deleted_text)
+    except (TypeError, ValueError):
+        deleted_keys = 0
+    removed_files = await asyncio.to_thread(
+        _delete_pet_audio_files, request_id, pet_tts_value
+    )
+    return PurgeRequestResponse(
+        request_id=request_id,
+        status="purged",
+        removed=True,
+        removed_queues=[item for item in removed_queues_text.split(",") if item],
+        removed_inflight=[item for item in removed_inflight_text.split(",") if item],
+        removed_keys=deleted_keys,
+        removed_files=removed_files,
+    )
 
 
 def _valid_wav(path: Path) -> bool:
@@ -2196,6 +3247,9 @@ _OPENAPI_MODELS = (
     RequestStatusResponse,
     RequestStateResponse,
     CancelRequestResponse,
+    PurgeRequestResponse,
+    RequestHistoryEntry,
+    RequestHistoryResponse,
     SpeechRequestResponse,
     PetStatusResponse,
     VersionResponse,

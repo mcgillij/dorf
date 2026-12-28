@@ -8,6 +8,7 @@ import emoji
 import discord
 from discord.ext import commands
 
+from bot import server_config
 from bot.constants import (
     EMOJI_DB,
 )
@@ -18,6 +19,13 @@ from bot.ui import PaginatedView
 
 logger = logging.getLogger(__name__)
 _writer = EventWriter("emoji")
+
+
+def _hidden_user_ids(ctx):
+    guild_id = getattr(getattr(ctx, "guild", None), "id", None)
+    if guild_id is None:
+        return frozenset()
+    return server_config.hidden_user_ids(guild_id)
 
 CUSTOM_EMOJI_REGEX = re.compile(r"<a?:\w+:\d+>")
 EMOJI_PAGE_SIZE = 10
@@ -124,6 +132,12 @@ class EmojiUsageCog(GuildCog):
     async def on_message(self, message):
         if message.author.bot or not in_configured_guild(message.guild):
             return
+        guild_id = message.guild.id
+        channel = getattr(message, "channel", None)
+        if server_config.is_feature_ignored(guild_id, channel, "emoji"):
+            return
+        if server_config.is_user_opted_out(message.author.id, guild_id, "emoji"):
+            return
 
         emojis = extract_emojis(message.content)
         if emojis:
@@ -132,6 +146,12 @@ class EmojiUsageCog(GuildCog):
     @commands.Cog.listener()
     async def on_reaction_add(self, reaction, user):
         if user.bot or not in_configured_guild(reaction.message.guild):
+            return
+        guild_id = reaction.message.guild.id
+        channel = getattr(reaction.message, "channel", None)
+        if server_config.is_feature_ignored(guild_id, channel, "emoji"):
+            return
+        if server_config.is_user_opted_out(user.id, guild_id, "emoji"):
             return
         await _writer.run(record_usage, user.id, [str(reaction.emoji)])
 
@@ -433,15 +453,22 @@ class EmojiUsageCog(GuildCog):
         # Bound the work: top_n is user-provided and drives the SQL LIMIT
         # plus per-row user lookups.
         top_n = max(1, min(top_n, MAX_EMOJI_LEADERS))
+        hidden = _hidden_user_ids(ctx)
+        params = tuple(sorted(hidden))
+        where = ""
+        if hidden:
+            placeholders = ", ".join("?" for _ in params)
+            where = f" WHERE user_id NOT IN ({placeholders})"
         with closing(open_db(EMOJI_DB)) as conn:
             server_total = conn.execute(
-                "SELECT COALESCE(SUM(usage_count), 0) FROM emoji_usage"
+                f"SELECT COALESCE(SUM(usage_count), 0) FROM emoji_usage{where}",
+                params,
             ).fetchone()[0]
             rows = conn.execute(
-                """
+                f"""
                 WITH leaders AS (
                     SELECT user_id, SUM(usage_count) AS total
-                    FROM emoji_usage GROUP BY user_id
+                    FROM emoji_usage{where} GROUP BY user_id
                     ORDER BY total DESC, user_id LIMIT ?
                 ), ranked AS (
                     SELECT u.user_id, l.total, u.emoji, u.usage_count,
@@ -453,7 +480,7 @@ class EmojiUsageCog(GuildCog):
                 SELECT user_id, total, emoji, usage_count FROM ranked
                 WHERE position <= 3 ORDER BY total DESC, user_id, position
                 """,
-                (top_n,),
+                (*params, top_n),
             ).fetchall()
 
         if not rows:

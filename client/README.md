@@ -421,3 +421,39 @@ and date-range `emojirange`/`er` (plus existing `emojistats`/`emojileaderboard`)
 all with pagination and exact share denominators. Per-user daily history starts
 with new events after emoji migration v3; legacy lifetime totals remain
 available.
+
+## Admission quotas, history, barge-in, data admin, and retention
+
+API admission now emits stable `code` values (`queue_full`, `worker_offline`,
+`queue_unavailable`, `rate_limited`) with adaptive/rate-limit `Retry-After`
+and queue/rate headers. `DORF_CLIENT_TOKENS` adds named client labels for
+per-client quotas, stage metadata, and history; legacy `DORF_API_TOKEN`,
+Tailscale, and local modes keep their labels and behavior. `GET /api/requests?limit=`
+lists recent metadata-only requests, `/purge` clears result/stage/TTS keys and
+pet WAVs, and `DELETE /api/requests/{id}` cancels pending work or purges
+terminal work. TTLs are configured by `RESPONSE_TTL_S`, `REQUEST_STAGE_TTL_S`,
+`REQUEST_CANCEL_TTL_S`, `PET_TTS_TTL_S`, `REQUEST_HISTORY_TTL_S`, and
+`REQUEST_HISTORY_MAX`; rate/queue settings use `CLIENT_RATE_LIMIT_PER_MINUTE`,
+`CLIENT_RATE_WINDOW_S`, `CLIENT_QUEUE_LIMIT`, and `ADMISSION_RETRY_AFTER_MIN_S`/
+`_MAX_S` (env overrides contract defaults).
+
+Voice barge-in is controlled by `VOICE_BARGE_IN_MODE` or `voice config set barge_in_mode`
+with `stop_phrase_only` (echo-safe default) and `barge_in` (stop playback and
+process speech as the next turn). Barge-in stop controls use the existing
+control queue/cutoff, preserve the new response, log metadata-only events, and
+record barge-in metrics.
+
+Data admin tooling: `python3 scripts/data_admin.py export|import|reset|status`
+supports JSON round-trips, guild filters, dry-runs, confirmation, SQLite
+backups under `client/backups/pre-data-admin/`, and transactional rollback.
+Both bots load `bot.data_admin_cog` (`data status|export|import|reset`, Manage
+Server/owner) with invoker-only confirmations and configured-guild defaults.
+`server_config.db` (both bots' `bot.server_config_cog`) adds admin
+`ignore_channel`/`ignore_category`/`unignore`/`ignored`, `retention
+show|set|reset`, and confirmed `sweep` (preview/dry-run; backups under
+`DORF_SWEEP_BACKUP_DIR`), plus user `privacy`/`tracking` opt-outs. Ignore rules
+and user opt-outs suppress XP, emoji, faction, and metrics recording; visibility
+opt-outs hide users from leaderboards/top-user reports. Retention defaults:
+metrics events 90d, weekly metrics 365d, emoji daily 180d, quotes/macros 0
+(forever), configurable 0–3650 days. Legacy rows without timestamps are
+preserved, and sweep logs counts only.

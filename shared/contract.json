@@ -41,7 +41,11 @@
     "discord_heartbeat": "discord_heartbeat",
     "voice_stop_before": "voice_stop_before",
     "request_stage": "request_stage",
-    "request_cancel": "request_cancel"
+    "request_cancel": "request_cancel",
+    "request_history": "request_history",
+    "request_history_index": "request_history_index",
+    "request_caller": "request_caller",
+    "client_rate": "client_rate"
   },
   "keys": {
     "avatar_state": "avatar_state"
@@ -72,7 +76,15 @@
     "pet_tts_error_ttl_s": 600,
     "dead_letter_limit": 200,
     "request_stage_ttl_s": 3600,
-    "request_cancel_ttl_s": 600
+    "request_cancel_ttl_s": 600,
+    "request_history_ttl_s": 3600,
+    "request_history_max": 100,
+    "request_history_list_limit_max": 50,
+    "client_rate_limit_per_minute": 60,
+    "client_rate_window_s": 60,
+    "client_queue_limit": 4,
+    "admission_retry_after_min_s": 1,
+    "admission_retry_after_max_s": 30
   },
   "queue_limits": {
     "response_queue": 8,
@@ -85,7 +97,13 @@
       "unified_stages": true,
       "stage_timestamps": true,
       "streaming": false,
-      "tts_on_demand": true
+      "tts_on_demand": true,
+      "request_history": true,
+      "request_purge": true,
+      "admission_feedback": true,
+      "scoped_clients": true,
+      "per_client_rate_limit": true,
+      "per_client_queue_limit": true
     },
     "request_stages": [
       "queued",

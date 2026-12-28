@@ -29,6 +29,10 @@ os.environ["NOTES_DB"] = os.path.join(_CHAT_HISTORY_DIR, "notes.db")
 os.environ["MODERATION_DB"] = os.path.join(_CHAT_HISTORY_DIR, "moderation.db")
 os.environ["REMINDERS_DB"] = os.path.join(_CHAT_HISTORY_DIR, "reminders.db")
 os.environ["NOTES_DB"] = os.path.join(_CHAT_HISTORY_DIR, "notes.db")
+os.environ["SERVER_CONFIG_DB"] = os.path.join(_CHAT_HISTORY_DIR, "server_config.db")
+os.environ["DORF_SWEEP_BACKUP_DIR"] = os.path.join(
+    _CHAT_HISTORY_DIR, "sweep-backups"
+)
 os.environ["VOICE_OPS_DB"] = os.path.join(_CHAT_HISTORY_DIR, "voice_ops.db")
 os.environ["VOICE_RESPONSES_DB"] = os.path.join(_CHAT_HISTORY_DIR, "voice_responses.db")
 os.environ["ADVENTURE_DB"] = os.path.join(_CHAT_HISTORY_DIR, "adventure.db")
@@ -195,6 +199,18 @@ class _FakeAsyncRedis:
 
     async def aclose(self):
         return None
+
+
+@pytest.fixture(autouse=True)
+def _isolate_server_config(tmp_path, monkeypatch):
+    """Give every test a fresh server-config database and drop cached rules."""
+    monkeypatch.setenv("SERVER_CONFIG_DB", str(tmp_path / "server_config.db"))
+    monkeypatch.setenv("DORF_SWEEP_BACKUP_DIR", str(tmp_path / "sweep-backups"))
+    from bot import server_config
+
+    server_config.clear_cache()
+    yield
+    server_config.clear_cache()
 
 
 @pytest.fixture(autouse=True)

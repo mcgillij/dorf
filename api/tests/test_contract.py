@@ -1,6 +1,7 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -42,7 +43,14 @@ def test_api_constants_come_from_the_contract():
     assert main.PET_TTS_KEY_PREFIX == data["key_prefixes"]["pet_tts"]
     assert main.PET_SUBMISSION_KEY_PREFIX == data["key_prefixes"]["pet_submission"]
     assert main.PET_TTS_REQUESTED_KEY_PREFIX == data["key_prefixes"]["pet_tts_requested"]
+    assert main.PET_TTS_ERROR_KEY_PREFIX == data["key_prefixes"]["pet_tts_error"]
     assert main.WORKER_READY_KEY_PREFIX == data["key_prefixes"]["worker_ready"]
+    assert main.REQUEST_HISTORY_KEY_PREFIX == data["key_prefixes"]["request_history"]
+    assert main.REQUEST_HISTORY_INDEX_KEY == (
+        f"{data['key_prefixes']['request_history_index']}:recent"
+    )
+    assert main.REQUEST_CALLER_KEY_PREFIX == data["key_prefixes"]["request_caller"]
+    assert main.CLIENT_RATE_KEY_PREFIX == data["key_prefixes"]["client_rate"]
     assert main.AVATAR_STATE_KEY == data["keys"]["avatar_state"]
     assert main._SUBMISSION_TTL_S == data["limits"]["submission_ttl_s"]
     assert main._QUEUE_LIMIT == data["limits"]["queue_limit"]
@@ -50,16 +58,65 @@ def test_api_constants_come_from_the_contract():
     assert main._MAX_QUERY_BODY_BYTES == data["limits"]["query_body_max_bytes"]
     assert main._MAX_FOLLOWUP_QUESTION_CHARS == data["limits"]["followup_question_max_chars"]
     assert main._MAX_FOLLOWUP_ANSWER_CHARS == data["limits"]["followup_answer_max_chars"]
-    assert main._PET_TTS_TTL_S == data["limits"]["pet_tts_ttl_s"]
     assert main._PET_TTS_RETRY_COOLDOWN_S == data["limits"]["pet_tts_retry_cooldown_s"]
     assert main._RESPONSE_JOB_DEADLINE_S == data["limits"]["response_job_deadline_s"]
     assert main._WORKER_READY_TTL_S == data["limits"]["worker_ready_ttl_s"]
+    assert main._RESPONSE_TTL_S == int(
+        os.getenv("RESPONSE_TTL_S", str(data["limits"]["response_ttl_s"]))
+    )
+    assert main._REQUEST_STAGE_TTL_S == int(
+        os.getenv("REQUEST_STAGE_TTL_S", str(data["limits"]["request_stage_ttl_s"]))
+    )
+    assert main._REQUEST_CANCEL_TTL_S == int(
+        os.getenv("REQUEST_CANCEL_TTL_S", str(data["limits"]["request_cancel_ttl_s"]))
+    )
+    assert main._PET_TTS_TTL_S == int(
+        os.getenv("PET_TTS_TTL_S", str(data["limits"]["pet_tts_ttl_s"]))
+    )
+    assert main._REQUEST_HISTORY_TTL_S == int(
+        os.getenv(
+            "REQUEST_HISTORY_TTL_S", str(data["limits"]["request_history_ttl_s"])
+        )
+    )
+    assert main._REQUEST_HISTORY_MAX == int(
+        os.getenv("REQUEST_HISTORY_MAX", str(data["limits"]["request_history_max"]))
+    )
+    assert main._REQUEST_HISTORY_LIST_LIMIT_MAX == data["limits"][
+        "request_history_list_limit_max"
+    ]
+    assert main._CLIENT_RATE_LIMIT_PER_MINUTE == int(
+        os.getenv(
+            "CLIENT_RATE_LIMIT_PER_MINUTE",
+            str(data["limits"]["client_rate_limit_per_minute"]),
+        )
+    )
+    assert main._CLIENT_QUEUE_LIMIT == int(
+        os.getenv(
+            "CLIENT_QUEUE_LIMIT", str(data["limits"]["client_queue_limit"])
+        )
+    )
+    assert main._ADMISSION_RETRY_AFTER_MIN_S == int(
+        os.getenv(
+            "ADMISSION_RETRY_AFTER_MIN_S",
+            str(data["limits"]["admission_retry_after_min_s"]),
+        )
+    )
+    assert main._ADMISSION_RETRY_AFTER_MAX_S == max(
+        main._ADMISSION_RETRY_AFTER_MIN_S,
+        int(
+            os.getenv(
+                "ADMISSION_RETRY_AFTER_MAX_S",
+                str(data["limits"]["admission_retry_after_max_s"]),
+            )
+        ),
+    )
     assert main._REQUEST_ID.pattern == data["patterns"]["request_id"]
     assert main._IDEMPOTENCY_KEY.pattern == data["patterns"]["idempotency_key"]
     assert main._ID_PATTERN == f"^{data['patterns']['id']}$"
     assert f"'{data['key_prefixes']['pet_stage']}:'" in main._QUEUE_IDEMPOTENT_QUERY
     assert f"'{data['key_prefixes']['pet_result']}:'" in main._QUEUE_IDEMPOTENT_QUERY
-    assert f"{data['limits']['pet_tts_ttl_s']} - {data['limits']['pet_tts_retry_cooldown_s']}" in main._REQUEST_SPEECH
+    pet_tts_ttl = main._PET_TTS_TTL_S
+    assert f"{pet_tts_ttl} - {data['limits']['pet_tts_retry_cooldown_s']}" in main._REQUEST_SPEECH
     assert main._HEALTH_CONFIG == data["health"]
 
 

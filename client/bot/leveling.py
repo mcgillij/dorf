@@ -10,6 +10,7 @@ import logging
 import discord
 from discord.ext import commands
 
+from bot import server_config
 from bot.constants import (
     XP_DB,
     XP_COOLDOWN_SECONDS,
@@ -25,6 +26,15 @@ from bot.utilities import split_message
 
 logger = logging.getLogger(__name__)
 _writer = EventWriter("leveling")
+
+
+def _hidden_user_ids(ctx):
+    guild_id = getattr(getattr(ctx, "guild", None), "id", None)
+    if guild_id is None:
+        return frozenset()
+    return server_config.hidden_user_ids(guild_id)
+
+
 LEADERBOARD_PAGE_SIZE = 10
 MAX_XP = 1_000_000_000
 MAX_XP_ADJUST = 1_000_000_000
@@ -583,16 +593,28 @@ class Leveling(GuildCog):
     async def on_message(self, message):
         if message.author.bot or not in_configured_guild(message.guild):
             return
+        guild_id = message.guild.id
+        channel = getattr(message, "channel", None)
+        if server_config.is_feature_ignored(guild_id, channel, "xp"):
+            return
+        if server_config.is_user_opted_out(message.author.id, guild_id, "xp"):
+            return
         await self.add_xp(
-            message.author.id, 10, guild=message.guild, channel=message.channel
+            message.author.id, 10, guild=message.guild, channel=channel
         )
 
     @commands.Cog.listener()
     async def on_reaction_add(self, reaction, user):
         if user.bot or not in_configured_guild(reaction.message.guild):
             return
+        guild_id = reaction.message.guild.id
+        channel = getattr(reaction.message, "channel", None)
+        if server_config.is_feature_ignored(guild_id, channel, "xp"):
+            return
+        if server_config.is_user_opted_out(user.id, guild_id, "xp"):
+            return
         await self.add_xp(
-            user.id, 5, guild=reaction.message.guild, channel=reaction.message.channel
+            user.id, 5, guild=reaction.message.guild, channel=channel
         )
 
     @commands.command(name="profile")
@@ -651,10 +673,11 @@ class Leveling(GuildCog):
     async def rank(self, ctx, user: discord.User = None):
         """Shows the rank of the user"""
         user = user or ctx.author
+        hidden = _hidden_user_ids(ctx)
         with open_db(XP_DB) as conn:
             c = conn.cursor()
             c.execute("SELECT user_id, xp, prestige FROM user_xp ORDER BY xp DESC")
-            rows = c.fetchall()
+            rows = [row for row in c.fetchall() if row[0] not in hidden]
 
         user_ids = [row[0] for row in rows]
         prestige_lookup = {row[0]: row[2] for row in rows}
@@ -681,9 +704,16 @@ class Leveling(GuildCog):
     @commands.command(name="leaderboard", aliases=["lb"])
     async def leaderboard(self, ctx, page: int = 1):
         """Show the level leaderboard (10 adventurers per page)."""
+        hidden = _hidden_user_ids(ctx)
+        params = tuple(sorted(hidden))
+        where = ""
+        if hidden:
+            placeholders = ", ".join("?" for _ in params)
+            where = f" WHERE user_id NOT IN ({placeholders})"
         with open_db(XP_DB) as conn:
             total_users, total_xp = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(xp), 0) FROM user_xp"
+                f"SELECT COUNT(*), COALESCE(SUM(xp), 0) FROM user_xp{where}",
+                params,
             ).fetchone()
 
         if not total_users:
@@ -700,9 +730,9 @@ class Leveling(GuildCog):
             offset = index * LEADERBOARD_PAGE_SIZE
             with open_db(XP_DB) as conn:
                 rows = conn.execute(
-                    "SELECT user_id, xp, level, prestige FROM user_xp "
-                    "ORDER BY xp DESC, user_id ASC LIMIT ? OFFSET ?",
-                    (LEADERBOARD_PAGE_SIZE, offset),
+                    "SELECT user_id, xp, level, prestige FROM user_xp"
+                    f"{where} ORDER BY xp DESC, user_id ASC LIMIT ? OFFSET ?",
+                    (*params, LEADERBOARD_PAGE_SIZE, offset),
                 ).fetchall()
 
             medals = ["🥇", "🥈", "🥉"]

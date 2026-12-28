@@ -7,6 +7,20 @@ _KEY_PREFIXES = CONTRACT["key_prefixes"]
 _KEYS = CONTRACT["keys"]
 _LIMITS = CONTRACT["limits"]
 
+
+def env_positive_int(name: str, default: int, *, minimum: int = 1) -> int:
+    """Read an integer override from the environment, falling back safely."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    if value < minimum:
+        return minimum
+    return value
+
 # Define constants for queue names. Values come from shared/contract.json so
 # the API and client cannot drift.
 DERF_RESPONSE_QUEUE = _QUEUES["voice_response"]
@@ -60,11 +74,32 @@ WORKER_READY_KEY_PREFIX = _KEY_PREFIXES["worker_ready"]
 TTS_READY_KEY_PREFIX = _KEY_PREFIXES["tts_ready"]
 TTS_ERROR_KEY_PREFIX = _KEY_PREFIXES["tts_error"]
 DISCORD_HEARTBEAT_KEY_PREFIX = _KEY_PREFIXES["discord_heartbeat"]
+REQUEST_STAGE_KEY_PREFIX = _KEY_PREFIXES["request_stage"]
+REQUEST_CANCEL_KEY_PREFIX = _KEY_PREFIXES["request_cancel"]
+REQUEST_HISTORY_KEY_PREFIX = _KEY_PREFIXES["request_history"]
+REQUEST_HISTORY_INDEX_KEY_PREFIX = _KEY_PREFIXES["request_history_index"]
+REQUEST_CALLER_KEY_PREFIX = _KEY_PREFIXES["request_caller"]
+CLIENT_RATE_KEY_PREFIX = _KEY_PREFIXES["client_rate"]
 AVATAR_STATE_KEY = _KEYS["avatar_state"]
 
-RESPONSE_TTL_S = _LIMITS["response_ttl_s"]
-PET_TTS_TTL_S = _LIMITS["pet_tts_ttl_s"]
-PET_TTS_ERROR_TTL_S = _LIMITS["pet_tts_error_ttl_s"]
+# Effective retention values: environment override > shared contract default.
+RESPONSE_TTL_S = env_positive_int("RESPONSE_TTL_S", _LIMITS["response_ttl_s"])
+PET_TTS_TTL_S = env_positive_int("PET_TTS_TTL_S", _LIMITS["pet_tts_ttl_s"])
+PET_TTS_ERROR_TTL_S = env_positive_int(
+    "PET_TTS_ERROR_TTL_S", _LIMITS["pet_tts_error_ttl_s"]
+)
+REQUEST_STAGE_TTL_S = env_positive_int(
+    "REQUEST_STAGE_TTL_S", _LIMITS["request_stage_ttl_s"]
+)
+REQUEST_CANCEL_TTL_S = env_positive_int(
+    "REQUEST_CANCEL_TTL_S", _LIMITS["request_cancel_ttl_s"]
+)
+REQUEST_HISTORY_TTL_S = env_positive_int(
+    "REQUEST_HISTORY_TTL_S", _LIMITS["request_history_ttl_s"]
+)
+REQUEST_HISTORY_MAX = env_positive_int(
+    "REQUEST_HISTORY_MAX", _LIMITS["request_history_max"]
+)
 TTS_READY_TTL_S = _LIMITS["tts_ready_ttl_s"]
 TTS_ERROR_TTL_S = _LIMITS["tts_error_ttl_s"]
 WORKER_READY_TTL_S = _LIMITS["worker_ready_ttl_s"]
