@@ -46,7 +46,7 @@ jobs:
           key: poetry-${{ runner.os }}-${{ env.POETRY_VERSION }}-${{ hashFiles('.python-version', 'client/poetry.lock') }}
 
       - name: Install system deps
-        run: sudo apt-get update && sudo apt-get install -y portaudio19-dev
+        run: sudo apt-get update && sudo apt-get install -y portaudio19-dev shellcheck
 
       - name: Install project dependencies
         working-directory: client
@@ -59,6 +59,31 @@ jobs:
         run: |
           bash scripts/verify.sh client-test
           bash scripts/verify.sh client-redis-test
+
+      - name: Upload client coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-coverage
+          if-no-files-found: ignore
+          retention-days: 14
+          path: client/coverage.xml
+
+      - name: Dependency audit (non-blocking)
+        working-directory: client
+        continue-on-error: true
+        run: |
+          poetry run python -m pip install --quiet pip-audit
+          poetry run pip-audit --format json --output ../client-audit.json || true
+
+      - name: Upload client audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-audit
+          if-no-files-found: ignore
+          retention-days: 14
+          path: client-audit.json
 
   api-test:
     runs-on: ubuntu-24.04
@@ -85,6 +110,31 @@ jobs:
         run: |
           bash scripts/verify.sh api-test
           bash scripts/verify.sh api-redis-test
+
+      - name: Upload API coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-coverage
+          if-no-files-found: ignore
+          retention-days: 14
+          path: api/coverage.xml
+
+      - name: Dependency audit (non-blocking)
+        working-directory: api
+        continue-on-error: true
+        run: |
+          poetry run python -m pip install --quiet pip-audit
+          poetry run pip-audit --format json --output ../api-audit.json || true
+
+      - name: Upload API audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-audit
+          if-no-files-found: ignore
+          retention-days: 14
+          path: api-audit.json
 
   scripts:
     runs-on: ubuntu-24.04
@@ -132,6 +182,26 @@ jobs:
           path: |
             android-app/app/build/outputs/apk/debug/app-debug.apk
             android-app/app/build/reports/
+
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Offline secret scan
+        run: python3 scripts/security_scan.py
+      - name: Optional Trivy filesystem scan
+        if: ${{ vars.ENABLE_TRIVY == 'true' }}
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: "0"
 
   godot-smoke:
     runs-on: ubuntu-24.04

@@ -857,7 +857,7 @@ def error_responses(*status_codes: int) -> dict:
 
 app = FastAPI(
     title="DORF API",
-    version="0.1.0",
+    version=CONTRACT["api"]["version"],
     description=(
         "FastAPI shim between the Godot desktop pet, the Android app, and the Discord bot's "
         "Redis queues. Errors keep the FastAPI `detail` field and add a stable `code` and the "

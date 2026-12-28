@@ -10,10 +10,13 @@ usage() {
 Usage: scripts/verify.sh [task ...]
 
 Tasks:
-  client-lint        ruff check on client, API, and root scripts
-  client-test        client pytest suite
+  client-lint        ruff check on client, API, root scripts/tests, and Android
+                     preflight; bash -n on shell scripts; optional shellcheck
+                     and optional gdtoolkit/ktlint/detekt when installed;
+                     version metadata and dependency drift checks
+  client-test        client pytest suite with coverage threshold/XML artifact
   client-redis-test  client disposable Redis integration tests
-  api-test           API pytest suite
+  api-test           API pytest suite with coverage threshold/XML artifact
   api-redis-test     API disposable Redis integration tests
   script-test        root scripts unittest suite
   godot              Godot version/import/smoke and desktop pet regression
@@ -31,12 +34,84 @@ task_client_lint() {
     cd "$repo_root/client"
     poetry run ruff check bot/ whisper_worker.py derfbot.py tests/ \
       scripts/check_stack.py scripts/manage_stack.py scripts/install_services.py \
-      scripts/capture_log.py ../api/main.py ../api/tests ../scripts
+      scripts/capture_log.py scripts/test_kokoro_tts.py \
+      ../api/main.py ../api/contract.py ../api/log_config.py ../api/tests \
+      ../scripts ../tests ../android-app/preflight.py ../android-app/tests
   )
+  task_shell_lint
+  task_version_check
+  task_deps_check
+  task_optional_extra_lint
+}
+
+task_shell_lint() {
+  local -a shell_files=()
+  local file
+  while IFS= read -r file; do
+    [[ -n "$file" ]] && shell_files+=("$repo_root/$file")
+  done < <(git -C "$repo_root" ls-files '*.sh' 'client/startup' 'client/kill' 'client/restart')
+  if [[ ${#shell_files[@]} -eq 0 ]]; then
+    echo "verify: no tracked shell scripts found"
+    return 0
+  fi
+  for file in "${shell_files[@]}"; do
+    bash -n "$file"
+  done
+  echo "verify: bash -n passed for ${#shell_files[@]} shell script(s)"
+  if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck -S error "${shell_files[@]}"
+    echo "verify: shellcheck passed"
+  else
+    echo "verify: shellcheck not found; skipped optional shellcheck"
+  fi
+}
+
+task_optional_extra_lint() {
+  local output
+  if command -v gdlint >/dev/null 2>&1; then
+    if output="$(cd "$repo_root" && gdlint bot.gd animated_sprite_2d.gd EventBus.gd prefab tests/desktop_pet.gd 2>&1)"; then
+      echo "verify: gdlint passed"
+    else
+      echo "verify: gdlint reported issues (optional; not blocking; run gdlint for details)"
+    fi
+  else
+    echo "verify: gdlint not found; skipped optional GDScript lint"
+  fi
+  if command -v ktlint >/dev/null 2>&1; then
+    if git -C "$repo_root" ls-files 'android-app/**/*.kt' | grep -q .; then
+      if output="$(cd "$repo_root" && ktlint "android-app/app/src/**/*.kt" 2>&1)"; then
+        echo "verify: ktlint passed"
+      else
+        echo "verify: ktlint reported issues (optional; not blocking; run ktlint for details)"
+      fi
+    fi
+  else
+    echo "verify: ktlint not found; skipped optional Kotlin lint"
+  fi
+  if command -v detekt >/dev/null 2>&1; then
+    if git -C "$repo_root" ls-files 'android-app/**/*.kt' | grep -q .; then
+      if output="$(cd "$repo_root" && detekt --input android-app/app/src 2>&1)"; then
+        echo "verify: detekt passed"
+      else
+        echo "verify: detekt reported issues (optional; not blocking; run detekt for details)"
+      fi
+    fi
+  else
+    echo "verify: detekt not found; skipped optional Kotlin static analysis"
+  fi
+}
+
+task_version_check() {
+  python3 "$repo_root/scripts/version.py" --root "$repo_root" check
+}
+
+task_deps_check() {
+  python3 "$repo_root/scripts/deps_check.py" --root "$repo_root"
 }
 
 task_client_test() {
-  (cd "$repo_root/client" && poetry run python -m pytest tests/ -q)
+  (cd "$repo_root/client" && poetry run python -m pytest tests/ -q \
+    --cov --cov-report=term-missing --cov-report=xml:coverage.xml)
 }
 
 task_client_redis_test() {
@@ -44,7 +119,8 @@ task_client_redis_test() {
 }
 
 task_api_test() {
-  (cd "$repo_root/api" && poetry run python -m pytest tests/ -q)
+  (cd "$repo_root/api" && poetry run python -m pytest tests/ -q \
+    --cov --cov-report=term-missing --cov-report=xml:coverage.xml)
 }
 
 task_api_redis_test() {
@@ -146,6 +222,9 @@ fi
 for task in "$@"; do
   case "$task" in
     client-lint | lint) task_client_lint ;;
+    shell-lint) task_shell_lint ;;
+    version-check) task_version_check ;;
+    deps-check) task_deps_check ;;
     client-test) task_client_test ;;
     client-redis-test) task_client_redis_test ;;
     api-test) task_api_test ;;

@@ -4,6 +4,14 @@ DORF runs two Discord bots with a shared voice pipeline and a Godot desktop pet.
 The bots and Whisper worker live in `client/`. The pet talks to the FastAPI
 service in `api/`, and both Python projects use the same Redis database.
 
+Documentation: [architecture](docs/architecture.md) ·
+[environment reference](docs/environment.md) ·
+[runbook](docs/runbook.md) · [upgrade and rollback](docs/upgrade.md) ·
+[Discord setup](docs/discord-setup.md) · [voice pipeline](docs/voice-pipeline.md) ·
+[contributing](CONTRIBUTING.md) · [changelog](CHANGELOG.md) · [MIT license](LICENSE).
+The running API serves interactive OpenAPI docs at
+`http://127.0.0.1:8100/docs` and the schema at `/openapi.json`.
+
 ## Set up a checkout
 
 Use Python 3.13.11, Poetry 2.2.1, and `just`. The Discord client build needs a C
@@ -26,7 +34,9 @@ configured chat and voice channels and enable the Message Content, Server
 Members, and Presence intents for both Discord applications. Set a Redis
 password in `client/.env`
 and use the same password, host, port, and database in `api/.env`. The sample
-files use Redis database `0`.
+files use Redis database `0`. See the [environment reference](docs/environment.md)
+for every variable/default and the [Discord setup guide](docs/discord-setup.md)
+for application/intents/permissions.
 
 On the Arch/ROCm setup, run `just tts-deps` from `client/` to install Kokoro
 with system ROCm PyTorch and run its synthesis smoke test. See the
@@ -113,5 +123,10 @@ once from `client/` and once from `api/`.
 Each run starts a disposable Docker container on a random loopback port
 and stops it on exit. The ordinary pytest runs skip these checks.
 
-See the [Android checks](android-app/README.md#checks-without-a-device) and
-the [review plan](docs/review-plan.md) for test results and rollout details.
+See the [Android checks](android-app/README.md#checks-without-a-device),
+[contributing guide](CONTRIBUTING.md) (pre-commit, lint/security hooks),
+[upgrade runbook](docs/upgrade.md), and [review plan](docs/review-plan.md) for
+test results and rollout details. `just deps-check` verifies pinned/shared
+dependency bounds and lock consistency; `just version-check` checks the root
+`VERSION` metadata; `python3 scripts/security_scan.py` runs the offline secret
+scan. The current release is defined in `VERSION` and tracked in `CHANGELOG.md`.

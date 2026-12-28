@@ -10,6 +10,7 @@ config_version=5
 
 [application]
 
+config/version="0.1.0"
 config/name="DORF"
 run/main_scene="res://bot.tscn"
 config/features=PackedStringArray("4.8", "Mobile")
